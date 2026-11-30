@@ -8,7 +8,9 @@ import com.aeroportal.portal.Pose;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.UUID;
+import java.io.File;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.Screenshot;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.AccessibilityOnboardingScreen;
@@ -108,7 +110,8 @@ public final class ClientSmokeHarness {
             Files.writeString(MARKER, "ok level=" + minecraft.level.dimension().location()
                     + " ticks=" + ticks
                     + " renderedFrames=" + PortalRenderHook.framesWithPortals
-                    + " lastFramePortals=" + PortalRenderHook.lastFramePortals);
+                    + " reentrantRenders=" + PortalRenderHook.reentrantRenders
+                    + " lastFailure=" + PortalRenderHook.lastFailure);
             finish(minecraft, null);
         } catch (Throwable t) {
             finish(minecraft, t);
@@ -166,6 +169,21 @@ public final class ClientSmokeHarness {
         if (PortalRenderHook.framesWithPortals <= 0) {
             throw new IllegalStateException("render hook never drew a portal frame");
         }
-        LOGGER.info("camera ok at {}, rendered frames={}", virtual.position(), PortalRenderHook.framesWithPortals);
+        // 探针 A：二次世界渲染必须成功过，且没有抛异常
+        if (PortalRenderHook.lastFailure != null) {
+            throw new IllegalStateException("reentrant render failed: " + PortalRenderHook.lastFailure);
+        }
+        if (PortalRenderHook.reentrantRenders <= 0) {
+            throw new IllegalStateException("reentrant renderLevel never succeeded");
+        }
+        LOGGER.info("camera ok at {}, frames={}, reentrant={}",
+                virtual.position(), PortalRenderHook.framesWithPortals, PortalRenderHook.reentrantRenders);
+
+        try {
+            Screenshot.grab(new File("."), minecraft.getMainRenderTarget(), message -> { });
+            LOGGER.info("screenshot written");
+        } catch (Throwable t) {
+            LOGGER.warn("screenshot failed", t);
+        }
     }
 }

@@ -4,6 +4,8 @@ import com.aeroportal.AeroPortals;
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.Pose;
+import com.mojang.blaze3d.platform.GlStateManager;
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import java.util.List;
@@ -18,32 +20,43 @@ import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import org.joml.Matrix4f;
 import org.joml.Vector3d;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
- * 门面渲染（M3b 第一步）：在真实客户端里把门画出来。
+ * 门面渲染 + 二次世界渲染探针。
  *
- * <p>当前只画半透明四边形占位，用来证明"渲染挂载点在真实客户端里被调用到"。
- * 真正的二次世界渲染（斜裁剪面 + scissor）在下一步接进同一个挂载点。
+ * <p>当前阶段（M3b 探针 A）只回答一个问题：<b>能不能在 {@code RenderLevelStageEvent} 里重入
+ * {@code LevelRenderer.renderLevel}</b>。因此这一步故意用同一个相机、只加 scissor，
+ * 不引入相机姿态，把风险隔离成单一变量。
+ *
+ * <p>递归保护是必须的：重入会再次触发同一个 stage 事件。
  */
 @EventBusSubscriber(modid = AeroPortals.MODID, value = Dist.CLIENT)
 public final class PortalRenderHook {
 
-    /** 至少成功画过一帧门面的次数，供冒烟 harness 断言。 */
+    private static final Logger LOGGER = LoggerFactory.getLogger("aeroportal-render");
+
+    /** 至少成功画过一帧门面的帧数。 */
     public static volatile int framesWithPortals;
-    /** 最近一帧画出的门数量。 */
-    public static volatile int lastFramePortals;
+    /** 成功完成的重入渲染次数（探针 A 的核心指标）。 */
+    public static volatile int reentrantRenders;
+    /** 最近一次重入渲染抛出的异常（null 表示没有）。 */
+    public static volatile String lastFailure;
+
+    private static boolean rendering;
+    private static boolean reentrancySupported = true;
 
     private PortalRenderHook() {
     }
 
     @SubscribeEvent
     public static void onRenderLevel(RenderLevelStageEvent event) {
-        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS || rendering) {
             return;
         }
         List<PortalLink> links = ClientPortalCache.links();
         if (links.isEmpty()) {
-            lastFramePortals = 0;
             return;
         }
         Minecraft minecraft = Minecraft.getInstance();
@@ -60,6 +73,7 @@ public final class PortalRenderHook {
         poseStack.translate(-camera.x, -camera.y, -camera.z);
         Matrix4f matrix = poseStack.last().pose();
 
+        PortalGeometry first = null;
         int drawn = 0;
         for (PortalLink link : links) {
             if (!link.dimA().equals(minecraft.level.dimension())) {
@@ -67,15 +81,59 @@ public final class PortalRenderHook {
             }
             PortalGeometry geometry = link.a().resolve(space -> Optional.of(Pose.IDENTITY));
             drawQuad(consumer, matrix, geometry);
+            if (first == null) {
+                first = geometry;
+            }
             drawn++;
         }
-
         buffers.endBatch(RenderType.debugQuads());
         poseStack.popPose();
 
-        lastFramePortals = drawn;
         if (drawn > 0) {
             framesWithPortals++;
+        }
+
+        if (first != null && reentrancySupported) {
+            probeReentrantRender(minecraft, event, first);
+        }
+    }
+
+    /** 探针 A：同相机、只加 scissor，验证 renderLevel 能否在 stage 事件里重入。 */
+    private static void probeReentrantRender(Minecraft minecraft, RenderLevelStageEvent event, PortalGeometry portal) {
+        rendering = true;
+        boolean scissor = false;
+        try {
+            int screenW = minecraft.getWindow().getWidth();
+            int screenH = minecraft.getWindow().getHeight();
+            Matrix4f viewProjection = new Matrix4f(event.getProjectionMatrix()).mul(event.getModelViewMatrix());
+            Optional<PortalScreenBounds.Bounds> bounds =
+                    PortalScreenBounds.compute(viewProjection, portal, screenW, screenH);
+            if (bounds.isEmpty()) {
+                return;
+            }
+            PortalScreenBounds.Bounds b = bounds.get();
+            RenderSystem.enableScissor(b.x(), screenH - b.y() - b.height(), b.width(), b.height());
+            scissor = true;
+
+            minecraft.levelRenderer.renderLevel(
+                    event.getPartialTick(),
+                    false,
+                    event.getCamera(),
+                    minecraft.gameRenderer,
+                    minecraft.gameRenderer.lightTexture(),
+                    event.getModelViewMatrix(),
+                    event.getProjectionMatrix());
+
+            reentrantRenders++;
+        } catch (Throwable t) {
+            reentrancySupported = false;
+            lastFailure = t.toString();
+            LOGGER.error("reentrant renderLevel failed, disabling portal pass", t);
+        } finally {
+            if (scissor) {
+                RenderSystem.disableScissor();
+            }
+            rendering = false;
         }
     }
 
@@ -96,7 +154,6 @@ public final class PortalRenderHook {
         float hy = (float) h.y * height;
         float hz = (float) h.z * height;
 
-        // 两个三角形，颜色青蓝半透明
         vertex(consumer, matrix, x0, y0, z0);
         vertex(consumer, matrix, x0 + wx, y0 + wy, z0 + wz);
         vertex(consumer, matrix, x0 + wx + hx, y0 + wy + hy, z0 + wz + hz);
