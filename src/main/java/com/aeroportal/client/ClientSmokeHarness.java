@@ -170,13 +170,22 @@ public final class ClientSmokeHarness {
         PortalGeometry ga = link.a().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
         PortalGeometry gb = link.b().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
 
-        Pose cam = new Pose(new Vector3d(ga.origin().x + 1, ga.origin().y + 1, ga.origin().z + 2), new Quaterniond());
+        // 相机必须放在门的"进入侧"：沿门的法向偏移，而不是假定门朝 +Z
+        Vector3d camPos = new Vector3d(ga.origin())
+                .fma(1.0, ga.axisW())
+                .fma(1.0, ga.axisH())
+                .fma(2.0, ga.normal());
+        Pose cam = new Pose(camPos, new Quaterniond());
         Pose virtual = PortalCameraMath.virtualCamera(ga, gb, cam);
         if (virtual == null) {
             throw new IllegalStateException("virtual camera was rejected");
         }
-        if (Math.abs(virtual.position().x - (ga.origin().x + 8 + 1)) > 1e-6) {
-            throw new IllegalStateException("virtual camera x mismatch: " + virtual.position());
+        // 虚拟相机应在门 B 的局部坐标里镜像：u -> width-u, d -> -d
+        Vector3d expectedLocal = new Vector3d(gb.width() - 1.0, 1.0, -2.0);
+        Vector3d actualLocal = gb.toLocal(virtual.position());
+        if (actualLocal.distance(expectedLocal) > 1e-6) {
+            throw new IllegalStateException("virtual camera local mismatch: expected "
+                    + expectedLocal + " got " + actualLocal);
         }
 
         PortalScreenBounds.compute(new org.joml.Matrix4f(), ga, 1280, 720);
