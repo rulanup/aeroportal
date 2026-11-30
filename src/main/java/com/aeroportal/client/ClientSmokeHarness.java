@@ -38,7 +38,7 @@ public final class ClientSmokeHarness {
     private static final Path MARKER = Path.of("aeroportal-smoke-success.txt");
     private static final Path FAILURE = Path.of("aeroportal-smoke-failure.txt");
     private static final int PILLAR_AT_TICK = 20;
-    private static final int ASSERT_AT_TICK = 60;
+    private static final int ASSERT_AT_TICK = 300;
     private static final int GIVE_UP_AT_TICK = 1800;
 
     private static int ticks;

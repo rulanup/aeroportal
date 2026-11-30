@@ -93,7 +93,8 @@ public class AeroPortals {
             // 目标区块未生成时 getHeight 返回 0，必须先强制生成
             nether.getChunk(nx >> 4, nz >> 4);
             int surfaceY = nether.getHeight(
-                    net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, nx, nz);
+                    net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, nx, nz);
+            surfaceY = Math.max(32, Math.min(96, surfaceY));
             Vector3d netherOrigin = new Vector3d(origin.x, surfaceY, origin.z);
             links.create(
                     PortalEndpoint.world(origin, axisW, axisH, 2, 3),
