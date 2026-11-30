@@ -274,7 +274,8 @@ public final class ClientSmokeHarness {
                     int r = (argb) & 0xFF;
                     int g = (argb >> 8) & 0xFF;
                     int b2 = (argb >> 16) & 0xFF;
-                    if (r > 150 && b2 > 150 && g < 110) {
+                    // 洋红混凝土在阴影里是暗紫，阈值必须容许暗色
+                    if (r > 70 && b2 > 60 && g < 60 && (r - g) > 30 && (b2 - g) > 20) {
                         boolean inRectFlipped = x >= rect.x() && x < rect.x() + rect.width()
                                 && (h - 1 - y) >= rect.y() && (h - 1 - y) < rect.y() + rect.height();
                         boolean inRectDirect = x >= rect.x() && x < rect.x() + rect.width()
