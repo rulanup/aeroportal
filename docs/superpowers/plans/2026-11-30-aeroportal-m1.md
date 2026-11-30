@@ -456,3 +456,16 @@ public static void testStaticPortalTeleportsEntity(GameTestHelper helper) {
 - `./gradlew runGameTestServer` 至少 1 个 required 测试通过（任务 8）；
 - 调试命令可在单人世界手工验证：建一对门、丢一个物品过去、看它出现在对侧；
 - 代码中 `grep -r "ryanhcode" src/` 无结果。
+
+---
+
+## 实现偏差记录（M1 落地后回填，2026-11-30）
+
+执行过程中与计划不符、且已确认更正确的部分：
+
+1. **`FrameVelocity` 放在 `com.aeroportal.portal` 而不是 `teleport`**。放在 teleport 会让 `PortalTransform` 反向依赖 teleport，破坏 §4.2 的单向依赖约束。
+2. **`mapVelocity` 签名改为两侧参考系**：`mapVelocity(src, dst, p, v, srcFrame, dstFrame)`，语义是 `v' = R(v - srcFrame.at(p)) + dstFrame.at(p')`。原计划的单参数写法在物理上少减了出发侧参考系速度，会表现为"船在飞、人过门后仍带着船速"。
+3. **GameTest 结构文件名必须带测试类前缀**：Minecraft 把 `@GameTest(template = "x")` 解析为 `<modid>:<testclass 小写>.<x>`，所以文件是 `data/aeroportal/structure/portalteleportgametest.portal_platform.nbt`。
+4. **NBT 手写要点**：`ListTag` 的元素只写 payload（无 type 字节、无名字），根标签才带 type+name。写错会得到 `ReportedNbtException: Loading NBT data`。
+5. **构建脚本需要两处补充**：`neoForge { unitTest { enable(); testedMod = mods."aeroportal" } }` 让 test 源集拿到 Minecraft classpath；`runs { gameTestServer { type = "gameTestServer" } }` 才会生成 `runGameTestServer` 任务。
+6. **GameTest 里不要依赖 `spawnItem` 的相对坐标**：实测位置与预期不符；改为先 `spawnItem` 再 `setPos` 到由 `absolutePos` 推导的绝对坐标，并用 `succeedWhen` 轮询而不是 `runAfterDelay`。

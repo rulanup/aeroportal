@@ -39,11 +39,20 @@ neoForge {
         data {
             data()
         }
+        gameTestServer {
+            type = "gameTestServer"
+        }
     }
     mods {
         "${mod_id}" {
             sourceSet sourceSets.main
         }
+    }
+
+    // 让 test 源集拿到 Minecraft/NeoForge 的 classpath（否则 CompoundTag / BlockPos 之类无法编译）
+    unitTest {
+        enable()
+        testedMod = mods."${mod_id}"
     }
 }
 
