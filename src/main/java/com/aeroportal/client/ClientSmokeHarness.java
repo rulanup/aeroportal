@@ -3,6 +3,7 @@ package com.aeroportal.client;
 import com.aeroportal.AeroPortals;
 import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.PortalGeometry;
+import com.aeroportal.portal.Pose;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import net.minecraft.client.Minecraft;
