@@ -4,47 +4,49 @@ import com.aeroportal.AeroPortals;
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.Pose;
-import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import java.util.List;
 import java.util.Optional;
+import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import org.joml.Matrix4f;
+import org.joml.Quaternionf;
 import org.joml.Vector3d;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * 门面渲染 + 二次世界渲染探针。
+ * 门面渲染 + 二次世界渲染。
  *
- * <p>当前阶段（M3b 探针 A）只回答一个问题：<b>能不能在 {@code RenderLevelStageEvent} 里重入
- * {@code LevelRenderer.renderLevel}</b>。因此这一步故意用同一个相机、只加 scissor，
- * 不引入相机姿态，把风险隔离成单一变量。
- *
- * <p>递归保护是必须的：重入会再次触发同一个 stage 事件。
+ * <p>探针 A 已确认 {@code LevelRenderer.renderLevel} 可以在 stage 事件里重入。
+ * 探针 B 在此之上摆一个虚拟相机（ghost entity 方案，避免 mixin 访问 protected 的
+ * {@code Camera#setPosition}）。
  */
 @EventBusSubscriber(modid = AeroPortals.MODID, value = Dist.CLIENT)
 public final class PortalRenderHook {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("aeroportal-render");
 
-    /** 至少成功画过一帧门面的帧数。 */
     public static volatile int framesWithPortals;
-    /** 成功完成的重入渲染次数（探针 A 的核心指标）。 */
     public static volatile int reentrantRenders;
-    /** 最近一次重入渲染抛出的异常（null 表示没有）。 */
+    public static volatile int cameraMovedRenders;
     public static volatile String lastFailure;
-    /** 最近一次算出的 scissor 包围盒（诊断用）。 */
     public static volatile String lastBounds;
+    /** 最近一帧缓存里的门数量（诊断双四边形用）。 */
+    public static volatile int lastLinkCount;
 
     private static boolean rendering;
     private static boolean reentrancySupported = true;
@@ -58,6 +60,7 @@ public final class PortalRenderHook {
             return;
         }
         List<PortalLink> links = ClientPortalCache.links();
+        lastLinkCount = links.size();
         if (links.isEmpty()) {
             return;
         }
@@ -66,13 +69,13 @@ public final class PortalRenderHook {
             return;
         }
 
-        Vec3 camera = event.getCamera().getPosition();
+        Vec3 cameraPos = event.getCamera().getPosition();
         PoseStack poseStack = event.getPoseStack();
         MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
         VertexConsumer consumer = buffers.getBuffer(RenderType.debugQuads());
 
         poseStack.pushPose();
-        poseStack.translate(-camera.x, -camera.y, -camera.z);
+        poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
         Matrix4f matrix = poseStack.last().pose();
 
         PortalGeometry first = null;
@@ -82,7 +85,9 @@ public final class PortalRenderHook {
                 continue;
             }
             PortalGeometry geometry = link.a().resolve(space -> Optional.of(Pose.IDENTITY));
-            drawQuad(consumer, matrix, geometry);
+            // 每扇门不同颜色：两个青色四边形说明是重复绘制，两色说明是两条 link
+            float[] color = drawn == 0 ? new float[]{0.2f, 0.8f, 1.0f} : new float[]{1.0f, 0.2f, 0.2f};
+            drawQuad(consumer, matrix, geometry, color);
             if (first == null) {
                 first = geometry;
             }
@@ -96,25 +101,24 @@ public final class PortalRenderHook {
         }
 
         if (first != null && reentrancySupported) {
-            probeReentrantRender(minecraft, event, first);
+            renderPortalView(minecraft, event, first);
         }
     }
 
-    /** 探针 A：同相机、只加 scissor，验证 renderLevel 能否在 stage 事件里重入。 */
-    private static void probeReentrantRender(Minecraft minecraft, RenderLevelStageEvent event, PortalGeometry portal) {
+    /** 探针 B：摆虚拟相机 + 重入 renderLevel。 */
+    private static void renderPortalView(Minecraft minecraft, RenderLevelStageEvent event, PortalGeometry portal) {
         rendering = true;
         boolean scissor = false;
         try {
             int screenW = minecraft.getWindow().getWidth();
             int screenH = minecraft.getWindow().getHeight();
             Matrix4f viewProjection = new Matrix4f(event.getProjectionMatrix()).mul(event.getModelViewMatrix());
-            Optional<PortalScreenBounds.Bounds> bounds =
+            Optional<PortalScreenBounds.Bounds> computed =
                     PortalScreenBounds.compute(viewProjection, portal, screenW, screenH);
-            // 探针 A 的变量是"能不能重入 renderLevel"，不是"包围盒算得对不对"。
-            // 包围盒为空时退化成屏幕中央的固定矩形，保证重入一定会被触发。
+
             PortalScreenBounds.Bounds b;
-            if (bounds.isPresent()) {
-                b = bounds.get();
+            if (computed.isPresent()) {
+                b = computed.get();
                 lastBounds = b.x() + "," + b.y() + " " + b.width() + "x" + b.height();
             } else {
                 int w = Math.max(1, screenW / 3);
@@ -123,23 +127,46 @@ public final class PortalRenderHook {
                 lastBounds = "fallback " + b.x() + "," + b.y() + " " + b.width() + "x" + b.height()
                         + " (portal bounds empty, screen=" + screenW + "x" + screenH + ")";
             }
+
             RenderSystem.enableScissor(b.x(), screenH - b.y() - b.height(), b.width(), b.height());
             scissor = true;
 
-            minecraft.levelRenderer.renderLevel(
-                    event.getPartialTick(),
-                    false,
-                    event.getCamera(),
-                    minecraft.gameRenderer,
-                    minecraft.gameRenderer.lightTexture(),
-                    event.getModelViewMatrix(),
-                    event.getProjectionMatrix());
+            Camera camera = event.getCamera();
+            // ghost entity：Camera 的 setPosition/setRotation 是 protected，用 setup() 绕开
+            Vector3d target = new Vector3d(portal.origin())
+                    .fma(portal.width() / 2.0, portal.axisW())
+                    .fma(portal.height() / 2.0, portal.axisH())
+                    .fma(3.0, portal.normal());
+            ItemEntity ghost = new ItemEntity(minecraft.level, target.x, target.y - 0.2, target.z,
+                    new ItemStack(Items.STONE));
+            ghost.setYRot(minecraft.player == null ? 0.0f : minecraft.player.getYRot());
+            ghost.setXRot(minecraft.player == null ? 0.0f : minecraft.player.getXRot());
+            ghost.setOldPosAndRot();
 
-            reentrantRenders++;
+            float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);
+            camera.setup(minecraft.level, ghost, true, false, partialTick);
+            try {
+                Matrix4f view = new Matrix4f().rotation(new Quaternionf(camera.rotation()).conjugate());
+                minecraft.levelRenderer.renderLevel(
+                        event.getPartialTick(),
+                        false,
+                        camera,
+                        minecraft.gameRenderer,
+                        minecraft.gameRenderer.lightTexture(),
+                        view,
+                        event.getProjectionMatrix());
+                reentrantRenders++;
+                cameraMovedRenders++;
+            } finally {
+                Entity player = minecraft.player;
+                if (player != null) {
+                    camera.setup(minecraft.level, player, false, false, partialTick);
+                }
+            }
         } catch (Throwable t) {
             reentrancySupported = false;
             lastFailure = t.toString();
-            LOGGER.error("reentrant renderLevel failed, disabling portal pass", t);
+            LOGGER.error("portal view render failed, disabling portal pass", t);
         } finally {
             if (scissor) {
                 RenderSystem.disableScissor();
@@ -148,7 +175,7 @@ public final class PortalRenderHook {
         }
     }
 
-    private static void drawQuad(VertexConsumer consumer, Matrix4f matrix, PortalGeometry geometry) {
+    private static void drawQuad(VertexConsumer consumer, Matrix4f matrix, PortalGeometry geometry, float[] color) {
         Vector3d o = geometry.origin();
         Vector3d w = geometry.axisW();
         Vector3d h = geometry.axisH();
@@ -165,13 +192,13 @@ public final class PortalRenderHook {
         float hy = (float) h.y * height;
         float hz = (float) h.z * height;
 
-        vertex(consumer, matrix, x0, y0, z0);
-        vertex(consumer, matrix, x0 + wx, y0 + wy, z0 + wz);
-        vertex(consumer, matrix, x0 + wx + hx, y0 + wy + hy, z0 + wz + hz);
-        vertex(consumer, matrix, x0 + hx, y0 + hy, z0 + hz);
+        vertex(consumer, matrix, x0, y0, z0, color);
+        vertex(consumer, matrix, x0 + wx, y0 + wy, z0 + wz, color);
+        vertex(consumer, matrix, x0 + wx + hx, y0 + wy + hy, z0 + wz + hz, color);
+        vertex(consumer, matrix, x0 + hx, y0 + hy, z0 + hz, color);
     }
 
-    private static void vertex(VertexConsumer consumer, Matrix4f matrix, float x, float y, float z) {
-        consumer.addVertex(matrix, x, y, z).setColor(0.2f, 0.8f, 1.0f, 0.45f);
+    private static void vertex(VertexConsumer consumer, Matrix4f matrix, float x, float y, float z, float[] color) {
+        consumer.addVertex(matrix, x, y, z).setColor(color[0], color[1], color[2], 0.45f);
     }
 }
