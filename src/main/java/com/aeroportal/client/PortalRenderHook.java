@@ -80,7 +80,7 @@ public final class PortalRenderHook {
         Vec3 cameraPos = event.getCamera().getPosition();
         PoseStack poseStack = event.getPoseStack();
         MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
-        VertexConsumer consumer = buffers.getBuffer(RenderType.debugQuads());
+        VertexConsumer consumer = buffers.getBuffer(RenderType.lines());
 
         poseStack.pushPose();
         poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
@@ -95,16 +95,16 @@ public final class PortalRenderHook {
             }
             PortalGeometry geometry = link.a().resolve(space -> Optional.of(Pose.IDENTITY));
             PortalGeometry mirror = link.b().resolve(space -> Optional.of(Pose.IDENTITY));
-            // 每扇门不同颜色：两个青色四边形说明是重复绘制，两色说明是两条 link
-            float[] color = drawn == 0 ? new float[]{0.2f, 0.8f, 1.0f} : new float[]{1.0f, 0.2f, 0.2f};
-            drawQuad(consumer, matrix, geometry, color);
+            // 只画门框描边：门面本身由透视渲染填充
+            float[] color = drawn == 0 ? new float[]{0.35f, 0.85f, 1.0f} : new float[]{1.0f, 0.35f, 0.35f};
+            drawOutline(consumer, matrix, geometry, color);
             if (first == null) {
                 first = geometry;
                 firstMirror = mirror;
             }
             drawn++;
         }
-        buffers.endBatch(RenderType.debugQuads());
+        buffers.endBatch(RenderType.lines());
         poseStack.popPose();
 
         if (drawn > 0) {
@@ -247,7 +247,8 @@ public final class PortalRenderHook {
                 new Vector4f((float) normal.x, (float) normal.y, (float) normal.z, (float) d));
     }
 
-    private static void drawQuad(VertexConsumer consumer, Matrix4f matrix, PortalGeometry geometry, float[] color) {
+    /** 画门框：四条边，用 lines 渲染类型。 */
+    private static void drawOutline(VertexConsumer consumer, Matrix4f matrix, PortalGeometry geometry, float[] color) {
         Vector3d o = geometry.origin();
         Vector3d w = geometry.axisW();
         Vector3d h = geometry.axisH();
@@ -264,13 +265,24 @@ public final class PortalRenderHook {
         float hy = (float) h.y * height;
         float hz = (float) h.z * height;
 
-        vertex(consumer, matrix, x0, y0, z0, color);
-        vertex(consumer, matrix, x0 + wx, y0 + wy, z0 + wz, color);
-        vertex(consumer, matrix, x0 + wx + hx, y0 + wy + hy, z0 + wz + hz, color);
-        vertex(consumer, matrix, x0 + hx, y0 + hy, z0 + hz, color);
+        float ax = x0, ay = y0, az = z0;
+        float bx = x0 + wx, by = y0 + wy, bz = z0 + wz;
+        float cx = x0 + wx + hx, cy = y0 + wy + hy, cz = z0 + wz + hz;
+        float dx = x0 + hx, dy = y0 + hy, dz = z0 + hz;
+
+        line(consumer, matrix, ax, ay, az, bx, by, bz, color);
+        line(consumer, matrix, bx, by, bz, cx, cy, cz, color);
+        line(consumer, matrix, cx, cy, cz, dx, dy, dz, color);
+        line(consumer, matrix, dx, dy, dz, ax, ay, az, color);
+    }
+
+    private static void line(VertexConsumer consumer, Matrix4f matrix,
+                             float x1, float y1, float z1, float x2, float y2, float z2, float[] color) {
+        vertex(consumer, matrix, x1, y1, z1, color);
+        vertex(consumer, matrix, x2, y2, z2, color);
     }
 
     private static void vertex(VertexConsumer consumer, Matrix4f matrix, float x, float y, float z, float[] color) {
-        consumer.addVertex(matrix, x, y, z).setColor(color[0], color[1], color[2], 0.45f);
+        consumer.addVertex(matrix, x, y, z).setColor(color[0], color[1], color[2], 1.0f);
     }
 }
