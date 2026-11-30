@@ -45,6 +45,34 @@ class RemoteTerrainMathTest {
     }
 
     @Test
+    void testColumnGeometryHasVerticalExtent() {
+        // 水平高度场若没有裙边，投影后只有一条线；这里断言竖直方向确有延伸
+        Vector3d[] column = RemoteTerrainMath.columnGeometry(a(), b(), 0, 8, 0, 0, 0, 0, 6.0, 1.0);
+        assertNotNull(column);
+        assertEquals(5, column.length);
+        double topY = column[0].y;
+        double bottomY = column[4].y;
+        assertEquals(6.0, Math.abs(topY - bottomY), 1e-9,
+                "裙边必须给出 6 格竖直延伸，否则地形在视平线附近不可见");
+    }
+
+    @Test
+    void testColumnGeometryCellSizeScalesFootprint() {
+        Vector3d[] small = RemoteTerrainMath.columnGeometry(a(), b(), 0, 8, 0, 0, 0, 0, 6.0, 1.0);
+        Vector3d[] large = RemoteTerrainMath.columnGeometry(a(), b(), 0, 8, 0, 0, 0, 0, 6.0, 2.0);
+        assertNotNull(small);
+        assertNotNull(large);
+        double smallSpan = small[1].x - small[0].x;
+        double largeSpan = large[1].x - large[0].x;
+        assertEquals(2.0 * smallSpan, largeSpan, 1e-9);
+    }
+
+    @Test
+    void testColumnGeometryRejectsMissingFrames() {
+        assertNull(RemoteTerrainMath.columnGeometry(null, b(), 0, 8, 0, 0, 0, 0, 6.0, 1.0));
+    }
+
+    @Test
     void testNullGeometryIsSafe() {
         assertNull(RemoteTerrainMath.toSourceFrame(null, b(), 0, 0, 0));
         assertNull(RemoteTerrainMath.toSourceFrame(a(), null, 0, 0, 0));

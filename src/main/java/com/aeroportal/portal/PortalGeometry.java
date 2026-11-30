@@ -57,8 +57,15 @@ public record PortalGeometry(Vector3d origin, Vector3d axisW, Vector3d axisH, do
                 .fma(local.z, normal());
     }
 
-    /** 局部 {@code (u, v)} 是否落在门面矩形内（含边界）。 */
+    /**
+     * 浮点容差：门被旋转后 {@code toLocal} 的点积会有 ~1e-16 量级的误差，
+     * 精确比较会把"正好落在边界上"的点判成框外。方块尺度下 1e-12 完全可忽略。
+     */
+    private static final double BOUNDS_EPSILON = 1e-12;
+
+    /** 局部 {@code (u, v)} 是否落在门面矩形内（含边界，容差 {@link #BOUNDS_EPSILON}）。 */
     public boolean containsLocal(double u, double v) {
-        return u >= 0.0 && u <= width && v >= 0.0 && v <= height;
+        return u >= -BOUNDS_EPSILON && u <= width + BOUNDS_EPSILON
+                && v >= -BOUNDS_EPSILON && v <= height + BOUNDS_EPSILON;
     }
 }

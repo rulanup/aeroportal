@@ -1,0 +1,230 @@
+# 踩坑记录
+
+每个坑按 **现象 → 根因 → 修法** 记。这些都是已经修掉的，留着是为了别踩第二次 ——
+其中好几条的"现象"和"根因"几乎没有因果关系，光看报错永远猜不到。
+
+## 1. 重入渲染后，门框里只剩天空
+
+**现象**：透视渲染报告成功（`reentrantRenders` 在涨、没有异常），但门框内就是一片天空，
+对侧的方块和地形一个都不出现。冒烟断言因此失败。
+
+**根因**：`LevelRenderer.renderLevel` 不自己算视锥，它用的是帧开始时
+`prepareCullFrustum` 预备好的 `cullingFrustum`。重入时如果沿用这个视锥，它仍是**主相机**的：
+虚拟相机明明看得见的区块，按主相机判断全被判成不可见，剔除得干干净净。
+
+最坑的地方是它看起来像"区块没加载"或"虚拟相机位置算错了"，实际上区块都在、相机也对，
+只是被剔了。
+
+**修法**：重入前用虚拟相机重算视锥，`finally` 里恢复主相机参数：
+
+```java
+minecraft.levelRenderer.prepareCullFrustum(virtualPos, view, projection);
+try {
+    minecraft.levelRenderer.renderLevel(...);
+} finally {
+    minecraft.levelRenderer.prepareCullFrustum(savedCameraPos, savedView, savedProjection);
+}
+```
+
+相关代码：`client/PortalRenderHook#renderPortalView`。
+
+## 2. 斜裁剪面完全不生效
+
+**现象**：改了投影矩阵去替换近平面，结果门框外的东西照样画出来，像根本没开；换一种写法
+又变成整屏消失。
+
+**根因**：JOML 的矩阵字段命名是 `m<col><row>` —— `m10` 是"第 0 列第 1 行"，不是"第 1 行第 0 列"。
+Lengyel 公式写的是 `P[row][col]`，直接照抄成 `m<row><col>` 会把修改落到错误的矩阵元素上。
+矩阵是个合法的矩阵，GL 也不报错，只是裁剪切换到了一个无关平面上。
+
+**修法**：按列优先索引写。第三行 = `c - 第四行`，对应 JOML 的
+`m02`(`P[2][0]`)、`m12`(`P[2][1]`)、`m22`(`P[2][2]`)、`m32`(`P[3][2]`)。
+
+`ObliqueProjection` 的头注释把这个约定写死了，`ObliqueProjectionTest` 用 `ndcZ` 断言
+"平面内保留 / 平面外裁掉 / 退化不改矩阵"三件事，改错索引立刻红。
+
+相关代码：`client/ObliqueProjection`。
+
+## 3. JOML 的 add / mul 是原地修改
+
+**现象**：算过一次变换之后，源向量被悄悄改掉了；后面再用同一个对象算出越来越离谱的结果
+（典型表现：门的位置每帧漂移几厘米，或者法向慢慢偏斜）。
+
+**根因**：`Vector3d` 的 `add` / `sub` / `mul` / `normalize` 和 `Matrix4f` 的 `mul` 都是
+**原地修改并返回 this**，不是纯函数。写成 `a.add(b)` 之后 `a` 已经变了。
+
+**修法**：调用方显式复制 —— `new Vector3d(v).sub(...)`、`new Matrix4f(a).mul(b)`、
+`new Vector3d(axisW).cross(axisH, new Vector3d())`。
+
+record 的构造器里一律做防御性拷贝（`PortalGeometry`、`Pose`、`FrameVelocity`、
+`PortalEndpoint` 都这么做），否则传入的 `Vector3d` 被外部继续修改会破坏不可变假设。
+`PortalGeometry.normal()` 每次返回新对象也是同一个原因。
+
+## 4. `RenderType.lines()` 缺 `setNormal` 会崩
+
+**现象**：画门框时客户端崩溃 / 顶点格式校验失败。
+
+**根因**：`RenderType.lines()` 的顶点格式是 `POSITION_COLOR_NORMAL`，三个元素一个都不能少。
+只写 `addVertex(...).setColor(...)` 时缓冲里每个顶点少一个元素，步长和格式对不上。
+
+**修法**：统一一个 `vertex()` 辅助方法，三步齐全：
+
+```java
+consumer.addVertex(matrix, x, y, z)
+        .setColor(r, g, b, 1.0f)
+        .setNormal(nx, ny, nz);
+```
+
+门框描边用门法向，跨维度地形网格用 `(0, 1, 0)`（它只是个占位，`lines` 不做光照）。
+另外画完必须 `buffers.endBatch(RenderType.lines())`，否则这批线要等到下一次同类型 flush 才出现，
+表现为"偶尔有一帧看不到门框"。
+
+相关代码：`client/PortalRenderHook#vertex`。
+
+## 5. `ClientLevel` 构造强依赖 `ClientPacketListener`
+
+**现象**：在客户端构造远端维度的 `ClientLevel`，`registryAccess` 上 NPE；
+`RemoteLevelCache.lastResult` 记成 `failed NullPointerException`。
+
+**根因**：`ClientLevel` 的构造函数虽然接受一个 `ClientPacketListener` 参数，但内部并不"容忍 null" ——
+它要通过这个 listener 拿注册表上下文。传 null 只是把 NPE 推迟到构造体里面。
+
+**修法**：不在客户端伪造 `ClientLevel`。
+
+- 跨维度画面改用服务端下发的高度场（`PortalTerrainPayload`）+ 客户端线框网格；
+- `RemoteLevelCache` 保留成**探针**：失败就返回 `null` 并记录原因，不抛异常，不阻塞渲染；
+- 真正的 `ClientLevel` 路线需要伪造连接上下文（chunk source、实体、光照），留作后续。
+
+相关代码：`client/RemoteLevelCache`、`client/PortalRenderHook#drawRemoteTerrain`。
+
+## 6. 客户端 `setPos` / `setYRot` 会被服务端同步覆盖
+
+**现象**：冒烟 harness 在客户端把玩家挪到门前面、转向门，结果下一个 tick 玩家又回到原处，
+透视包围盒永远算不出来。
+
+**根因**：客户端玩家位置是服务端状态的副本。本地 `setPos` / `setYRot` 改的只是这份副本，
+下一个位置同步包一到就被覆盖。客户端根本没有权限决定自己在哪。
+
+**修法**：定位一律在服务端做：
+
+```java
+player.teleportTo(serverLevel, x, y, z, yaw, pitch);
+```
+
+冒烟建门 + 摆放相机都放在 `AeroPortals#createSmokePortal`（服务端、`PlayerLoggedInEvent`），
+客户端只负责渲染与断言。
+
+相关代码：`AeroPortals#createSmokePortal`。
+
+## 7. payload 注册了但不生效
+
+**现象**：门数据发不出去也收不到，客户端 `synced` 恒为 0；日志里没有任何注册错误，
+服务端也"正常"发着包。
+
+**根因**：`RegisterPayloadHandlersEvent` 在 **MOD 总线**上；`@EventBusSubscriber` 的默认
+`bus` 是 **GAME 总线**。挂错总线不会报错，只是这个监听器永远不会被调用。
+
+**修法**：注册类显式声明总线：
+
+```java
+@EventBusSubscriber(modid = AeroPortals.MODID, bus = EventBusSubscriber.Bus.MOD)
+```
+
+其余运行时事件（`ServerTickEvent`、`RenderLevelStageEvent`、`ClientTickEvent`、
+`PlayerLoggedInEvent`）仍然在 GAME 总线上，用 `NeoForge.EVENT_BUS` 手动注册或让
+`@EventBusSubscriber` 用默认值。
+
+相关代码：`AeroPortalsNetwork`。
+
+## 8. 区块订阅送出去 0 个区块
+
+**现象**：服务端日志 `sent 0 chunks + terrain`，客户端 `remoteChunks=0`。
+跨维度目标区块明明存在。
+
+**根因**：`serverLevel.getChunk(x, z, ChunkStatus.FULL, false)` 对**未加载**的区块返回 `null`
+（`false` = 不允许同步加载）。循环里每个 `null` 都 `continue`，于是一个都不发。
+
+**修法**：
+
+- 订阅时用 `true` 允许同步加载：`getChunk(cx, cz, ChunkStatus.FULL, true)`；
+- 取高度之前还要先 `getChunk(x >> 4, z >> 4)` 强制生成，否则 `getHeight` 对未生成区块返回 0，
+  门会被建在基岩底下（跨维度演示门就踩过这个）。
+
+相关代码：`AeroPortalsNetwork#handleSubscribe`、`AeroPortals#createSmokePortal`。
+
+## 9. 场景里多一扇门之后，"取最近的门"假设失效
+
+**现象**：加入跨维度演示门之后，冒烟突然变红：洋红塔不被渲染、像素断言 `inside=0`；
+把演示门关掉又恢复。
+
+**根因**：harness 原来按"离玩家最近的门"选目标。门数量一变，选中的门就漂移了 ——
+而洋红塔的摆放位置是相对**玩家朝向**算的，两者一对不上，塔就落到了镜像相机看不到的地方
+（甚至落在未加载区块里）。
+
+**修法**：把场景确定化，不依赖"最近"这种隐式假设：
+
+- 服务端只造**一扇**同维度门，跨维度演示挪到 `-Daeroportal.crossDimDemo=true` 后面；
+- harness 用 `sameDimensionLink()` 按"两侧维度都等于当前维度"显式挑门，挑不到就直接失败
+  并打日志，而不是退化成"随便取一扇"。
+
+相关代码：`client/ClientSmokeHarness#sameDimensionLink`。
+
+## 10. 相机贴在门平面上会让软光栅卡死
+
+**现象**：客户端 hang 住直到超时被杀，没有异常栈，日志停在某一帧。
+只有用 Mesa 软光栅（`LIBGL_ALWAYS_SOFTWARE=1`）时明显，真实 GPU 上可能只是闪一下。
+
+**根因**：相机到门平面的距离为 0 时，斜裁剪面退化成过原点的平面，投影矩阵分母趋近 0，
+视锥彻底退化。软光栅实现会在这个退化矩阵上做极端的三角形遍历，实际表现是卡死。
+
+**修法**：三重保护，缺一不可：
+
+1. 渲染前跳过贴面的门：`abs(signedDistance(cameraPos)) < 0.75` 就不画它的透视；
+2. `PortalCameraMath.virtualCamera` 在 `signedDistance <= 0` 时返回 `null`（语义是"这一帧不画"，
+   不是失败）；
+3. 建门时把相机放到门的**进入侧**、沿法向前移 4 格，而不是放在门平面上。
+
+相关代码：`client/PortalRenderHook#onRenderLevel`、`client/PortalCameraMath`。
+
+## 11. 旋转门的方向差 180°：`Matrix3d` 9 参构造是列主序
+
+**现象**：轴对齐门的传送、透视、速度继承全部正常，测试全绿；但把门旋转 45° 或让两侧门互相垂直后，
+穿门后的朝向、速度方向、以及透视画面都绕 `axisH` 多转 180°。
+
+**根因**：JOML 的矩阵字段是 `m<col><row>`（类注释把第一行写成 `m00 m10 m20`），而
+`new Matrix3d(a,b,c, d,e,f, g,h,i)` 按字段顺序赋值，等于**前三个参数填第 0 列**。
+如果按"向量分量连续"的习惯写成
+
+```java
+new Matrix3d(w.x, h.x, n.x, w.y, h.y, n.y, w.z, h.z, n.z)   // 本意：[W H N] 三列
+```
+
+实际建出的矩阵是它的**转置**（行为 W/H/N）。于是 `R = D·Sᵀ` 变成 `R = Dᵀ·S`，方向差 180°。
+
+**为什么之前所有测试都没抓到**：轴对齐门两侧基底都是对角阵，单位门又是单位阵，转置是空操作。
+只有非对角配对才能区分——而这恰好是本项目的主用例（船载门任意朝向）。
+
+**修法**：不依赖参数顺序，显式设列，让代码自己表达语义。
+
+```java
+Matrix3d s = new Matrix3d()
+        .setColumn(0, g.axisW())
+        .setColumn(1, g.axisH())
+        .setColumn(2, g.normal());
+```
+
+**配套断言**（缺了它就还会复发）：直接验证 `rotationBetween` 把 src 基底映射成
+`W→-W'`、`H→H'`、`N→-N'`，并且必须覆盖**非对角配对**（45° 偏航、互相垂直）与一个对角线对照。
+只测"往返恒等"是不够的——转置矩阵同样满足 `RᵀR = I`。
+
+相关代码：`portal/PortalTransform#rotationBetween`、`portal/PortalTransform#basis`、
+测试 `PortalTransformRotationTest#rotationMapsSourceBasisOntoDeclaredTargetBasis`。
+
+## 附：冒烟红灯时的排查顺序
+
+1. 看 `run/aeroportal-smoke-failure.txt` 里的第一句异常，比控制台日志精确；
+2. `synced=0` → 先怀疑第 7 条（总线），再看服务端有没有 `synced N link(s)` 日志；
+3. `bounds=fallback` / `rejected` → 第 5.4 节的 view 矩阵问题，或相机压根不在门的进入侧；
+4. `reentrant=0` → 第 1 条（视锥没重算）或第 4 条（顶点格式）；
+5. `remoteChunks=0` → 第 8 条（`getChunk` 的 `false`）；
+6. 框内有像素但框外也有 → 第 2 条（斜裁剪索引）。

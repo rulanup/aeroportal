@@ -51,6 +51,8 @@ public final class PortalRenderHook {
     public static volatile int lastLinkCount;
     /** 跨维度地形渲染的帧数（探针指标）。 */
     public static volatile int crossDimensionFrames;
+    /** 最近一帧映射后地形顶点的包围盒（诊断用）。 */
+    public static volatile String lastTerrainBox = "none";
     /** 最近一次虚拟相机姿态（诊断用）。 */
     public static volatile String lastCamera = "none";
     /** 最近一次 scissor 矩形（像素断言用）。 */
@@ -60,6 +62,8 @@ public final class PortalRenderHook {
     private static boolean reentrancySupported = true;
     /** 门到相机的最大渲染距离（方块）。 */
     private static final double MAX_RENDER_DISTANCE = 128.0;
+    /** 跨维度地形每列向下画的裙边高度（方块）。 */
+    private static final double SKIRT_DEPTH = 6.0;
     private static final boolean PORTAL_VIEW_ENABLED =
             !"false".equals(System.getProperty("aeroportal.portalView"));
 
@@ -288,37 +292,47 @@ public final class PortalRenderHook {
         }
         int size = terrain.size();
         boolean drew = false;
+        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, minZ = Double.MAX_VALUE;
+        double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE, maxZ = -Double.MAX_VALUE;
 
-        // 把 B 维度的顶点映射回 A 维度：玩家在 A 侧看到的，正是 B 侧几何经逆镜像后的样子
-        Vector3d[] corners = new Vector3d[4];
         for (int i = 0; i < size; i++) {
             for (int j = 0; j < size; j++) {
-                int h = terrain.heights()[i * size + j];
-                double bx = terrain.baseX() + i;
-                double by = terrain.baseY() + h + 1.0;
-                double bz = terrain.baseZ() + j;
-                corners[0] = mapToSource(portalA, portalB, bx, by, bz);
-                corners[1] = mapToSource(portalA, portalB, bx + 1, by, bz);
-                corners[2] = mapToSource(portalA, portalB, bx + 1, by, bz + 1);
-                corners[3] = mapToSource(portalA, portalB, bx, by, bz + 1);
-                if (corners[0] == null || corners[1] == null || corners[2] == null || corners[3] == null) {
+                int height = terrain.heights()[i * size + j];
+                Vector3d[] column = RemoteTerrainMath.columnGeometry(
+                        portalA, portalB,
+                        terrain.baseX(), terrain.baseY(), terrain.baseZ(),
+                        i, j, height, SKIRT_DEPTH, 1.0);
+                if (column == null) {
                     continue;
                 }
-                float shade = 0.35f + Math.min(0.65f, Math.max(0f, h / 40.0f));
-                float[] c = new float[]{0.15f, shade * 0.6f, 1.0f};
+                float shade = 0.35f + Math.min(0.65f, Math.max(0f, height / 40.0f));
+                float[] colour = new float[]{0.15f, shade * 0.6f, 1.0f};
                 for (int k = 0; k < 4; k++) {
-                    Vector3d p1 = corners[k];
-                    Vector3d p2 = corners[(k + 1) % 4];
+                    Vector3d p1 = column[k];
+                    Vector3d p2 = column[(k + 1) % 4];
                     line(consumer, matrix,
                             (float) p1.x, (float) p1.y, (float) p1.z,
                             (float) p2.x, (float) p2.y, (float) p2.z,
-                            0, 1, 0, c);
+                            0, 1, 0, colour);
+                }
+                Vector3d top = column[0];
+                Vector3d bottom = column[4];
+                line(consumer, matrix,
+                        (float) top.x, (float) top.y, (float) top.z,
+                        (float) bottom.x, (float) bottom.y, (float) bottom.z,
+                        0, 1, 0, colour);
+                for (Vector3d corner : column) {
+                    minX = Math.min(minX, corner.x); maxX = Math.max(maxX, corner.x);
+                    minY = Math.min(minY, corner.y); maxY = Math.max(maxY, corner.y);
+                    minZ = Math.min(minZ, corner.z); maxZ = Math.max(maxZ, corner.z);
                 }
                 drew = true;
             }
         }
         if (drew) {
             crossDimensionFrames++;
+            lastTerrainBox = String.format("x[%.1f,%.1f] y[%.1f,%.1f] z[%.1f,%.1f]",
+                    minX, maxX, minY, maxY, minZ, maxZ);
         }
     }
 

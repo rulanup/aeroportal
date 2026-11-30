@@ -32,6 +32,35 @@ public final class RemoteTerrainMath {
         }
     }
 
+    /**
+     * 一列地形在 A 侧对应的几何：4 个顶面角点 + 1 个裙边底点。
+     *
+     * <p>之所以要裙边：高度场是水平面，玩家眼高与它几乎同高时，投影出来只有一条线，
+     * 看上去"什么都没有"。裙边给出竖直方向的延伸，让高度差在门框里真正可见。
+     *
+     * @return 长度为 5 的数组（顺序：<0> 左上、<1> 右上、<2> 右下、<3> 左下、<4> 裙边底点），
+     *         任一点映射失败则返回 null
+     */
+    public static Vector3d[] columnGeometry(PortalGeometry portalA, PortalGeometry portalB,
+                                            int baseX, int baseY, int baseZ, int i, int j,
+                                            int height, double skirtDepth, double cellSize) {
+        double bx = baseX + i * cellSize;
+        double by = baseY + height + 1.0;
+        double bz = baseZ + j * cellSize;
+        Vector3d[] out = new Vector3d[5];
+        out[0] = toSourceFrame(portalA, portalB, bx, by, bz);
+        out[1] = toSourceFrame(portalA, portalB, bx + cellSize, by, bz);
+        out[2] = toSourceFrame(portalA, portalB, bx + cellSize, by, bz + cellSize);
+        out[3] = toSourceFrame(portalA, portalB, bx, by, bz + cellSize);
+        out[4] = toSourceFrame(portalA, portalB, bx, by - skirtDepth, bz);
+        for (Vector3d v : out) {
+            if (v == null) {
+                return null;
+            }
+        }
+        return out;
+    }
+
     /** 往返一致性：B→A→B 应回到原点。 */
     public static boolean isReversible(PortalGeometry portalA, PortalGeometry portalB,
                                        double x, double y, double z) {

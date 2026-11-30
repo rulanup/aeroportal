@@ -97,8 +97,9 @@ public final class AeroPortalsNetwork {
                 heights[i * size + j] = (byte) (h - (int) origin.y);
             }
         }
+        // baseY 用门 B 的 Y：heights 已经是相对它的偏移，客户端还原时不会再错位
         PacketDistributor.sendToPlayer(player, new PortalTerrainPayload(
-                link.dimB().location().toString(), baseX, (int) origin.y, baseZ, size, heights));
+                link.dimB().location().toString(), baseX, (int) Math.floor(origin.y), baseZ, size, heights));
 
         com.aeroportal.AeroPortals.LOGGER.info("sent {} chunks + terrain for portal {} in {}",
                 sent, link.id(), link.dimB().location());

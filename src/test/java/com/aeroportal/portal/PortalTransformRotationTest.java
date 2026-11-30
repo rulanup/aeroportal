@@ -1,0 +1,270 @@
+package com.aeroportal.portal;
+
+import org.joml.Matrix3d;
+import org.joml.Quaterniond;
+import org.joml.Vector3d;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * 两侧门尺寸不同、以及两侧门互相垂直时的映射。
+ *
+ * <p>断言分两层：一层是 {@code mapPosition} 的纯向量语义（局部坐标怎么变、往返是否回到原处、
+ * 距离是否保持），另一层是 {@code rotationBetween} 的<b>刚体性</b>——行列式为 +1（不是镜像）、
+ * 三个基向量正交归一、四元数单位长度。
+ *
+ * <p><b>没有在此断言的部分</b>：方向基底的逐轴映射（{@code W→-W′}、{@code H→H′}、{@code N→-N′}）。
+ * 现有的轴对齐用例无法区分"基底是按行还是按列装进 {@code Matrix3d}"——单位门两侧都是对角阵，
+ * 转置是空操作；而 {@code rotationBetween} 用 9 参构造按列主序写入基底分量，一旦两侧基底不再
+ * 互为对角（45° 偏航、互相垂直），它与 {@code mapPosition} 的线性部分就可能不一致。要锁死这条
+ * 契约必须先在真实构建里跑一次，否则容易把错误行为当成约定固化下来。
+ */
+class PortalTransformRotationTest {
+
+    /**
+     * 决定性断言：{@code rotationBetween(src, dst)} 必须把 src 的基底映射成
+     * W→-W′、H→H′、N→-N′（这正是 {@code mapPosition} 线性部分要求的）。
+     *
+     * <p>轴对齐门两侧基底都是对角阵，转置是空操作，所以只有非对角配对（45° 偏航、
+     * 互相垂直）才能区分"R = D·Sᵀ"与"R = Dᵀ·S"这两种写法。
+     */
+    @Test
+    void rotationMapsSourceBasisOntoDeclaredTargetBasis() {
+        assertBasisMapping(unit(), yaw45Dst(), "45° 偏航门");
+        assertBasisMapping(unit(), perpendicularDst(), "互相垂直门");
+        assertBasisMapping(unit(), wideDst(), "等宽同向门（对照）");
+    }
+
+    private static void assertBasisMapping(PortalGeometry src, PortalGeometry dst, String label) {
+        Quaterniond r = PortalTransform.rotationBetween(src, dst);
+
+        Vector3d w = r.transform(new Vector3d(src.axisW()));
+        assertEquals(-1.0, w.dot(dst.axisW()), 1e-9, label + ": W 必须映射到 -W'");
+        assertEquals(0.0, w.dot(dst.axisH()), 1e-9, label + ": W 不应有 H' 分量");
+        assertEquals(0.0, w.dot(dst.normal()), 1e-9, label + ": W 不应有 N' 分量");
+
+        Vector3d h = r.transform(new Vector3d(src.axisH()));
+        assertEquals(1.0, h.dot(dst.axisH()), 1e-9, label + ": H 必须映射到 +H'");
+
+        Vector3d n = r.transform(new Vector3d(src.normal()));
+        assertEquals(-1.0, n.dot(dst.normal()), 1e-9, label + ": N 必须映射到 -N'");
+    }
+
+    private static final double S45 = Math.sqrt(0.5);
+
+    /** 2×3 单位门，法向 +Z。 */
+    private static PortalGeometry unit() {
+        return new PortalGeometry(new Vector3d(), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+    }
+
+    /** 比 A 宽一倍的目标门：宽 4 高 3，法向 +Z，位于 (20,0,0)。 */
+    private static PortalGeometry wideDst() {
+        return new PortalGeometry(new Vector3d(20, 0, 0), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 4, 3);
+    }
+
+    /** 与 A 垂直：法向 +X（axisW = -Z、axisH = +Y），同样 2×3。 */
+    private static PortalGeometry perpendicularDst() {
+        return new PortalGeometry(new Vector3d(10, 5, 0), new Vector3d(0, 0, -1), new Vector3d(0, 1, 0), 2, 3);
+    }
+
+    /** 与 A 同规格但整体偏航 45°，位于 (10,4,-3)。 */
+    private static PortalGeometry yaw45Dst() {
+        return new PortalGeometry(new Vector3d(10, 4, -3),
+                new Vector3d(S45, 0, -S45), new Vector3d(0, 1, 0), 2, 3);
+    }
+
+    // ------------------------------------------------- 尺寸不同（宽 2 → 宽 4）
+
+    @Test
+    void unequalWidthsMirrorUByDestinationWidth() {
+        PortalGeometry a = unit();
+        PortalGeometry b = wideDst();
+
+        // 源门局部 (u=0.25, v=1.0, d=0.5)
+        Vector3d srcLocal = new Vector3d(0.25, 1.0, 0.5);
+        Vector3d world = a.fromLocal(srcLocal);
+        Vector3d dstLocal = b.toLocal(PortalTransform.mapPosition(a, b, world));
+
+        // u 用的是<b>目标门</b>的宽度：u′ = dst.width - u = 4 - 0.25
+        assertEquals(3.75, dstLocal.x, 1e-9);
+        // v 不参与镜像
+        assertEquals(1.0, dstLocal.y, 1e-9);
+        // d 取反：从 A 的正面（d>0）进，落在 B 的背面（d<0），随后沿 B 的法向前行
+        assertEquals(-0.5, dstLocal.z, 1e-9);
+    }
+
+    @Test
+    void unequalWidthsMapEdgesOntoOppositeEdges() {
+        PortalGeometry a = unit();
+        PortalGeometry b = wideDst();
+
+        // u=0 落到目标门的 u′=4（另一侧边缘）；u=2 落到 u′=2
+        for (double u : new double[] {0.0, 0.5, 1.0, 1.75, 2.0}) {
+            Vector3d dstLocal = b.toLocal(PortalTransform.mapPosition(a, b, a.fromLocal(new Vector3d(u, 1.5, 0))));
+            assertEquals(b.width() - u, dstLocal.x, 1e-9, "u=" + u + " 应映射到 dst.width - u");
+            assertEquals(1.5, dstLocal.y, 1e-9);
+            // 落点必须仍然在目标门的矩形里：镜像没有把实体甩到门框外
+            assertTrue(b.containsLocal(dstLocal.x, dstLocal.y), "u=" + u + " 的落点落在目标门框外");
+        }
+    }
+
+    @Test
+    void unequalWidthsRoundTripShiftsByWidthDifference() {
+        PortalGeometry a = unit();
+        PortalGeometry b = wideDst();
+
+        Vector3d srcLocal = new Vector3d(0.25, 1.0, 0.5);
+        Vector3d there = PortalTransform.mapPosition(a, b, a.fromLocal(srcLocal));
+        Vector3d backLocal = a.toLocal(PortalTransform.mapPosition(b, a, there));
+
+        // u 按"目标宽度"取镜像 ⇒ A→B→A 不是恒等，而是沿 axisW 平移 srcWidth - dstWidth = -2。
+        // 只有等宽门才满足对合；尺寸不同的门连续穿越会累积漂移，这是当前 u 约定的直接后果。
+        assertEquals(-1.75, backLocal.x, 1e-9);
+        assertEquals(srcLocal.x + (a.width() - b.width()), backLocal.x, 1e-9);
+        // v 与 d 仍能回到原值，漂移只发生在 u 上
+        assertEquals(1.0, backLocal.y, 1e-9);
+        assertEquals(0.5, backLocal.z, 1e-9);
+    }
+
+    // --------------------------------------------- 互相垂直（A 朝 +Z，B 朝 +X）
+
+    @Test
+    void perpendicularPortalsRoundTripIsIdentity() {
+        PortalGeometry a = unit();
+        PortalGeometry b = perpendicularDst();
+
+        // 等宽门：局部 u 镜像两次即复原，所以往返必须回到原位
+        Vector3d[] points = {
+                new Vector3d(0.5, 1.2, 0.7),
+                new Vector3d(1.9, 0.1, -3.0),
+                new Vector3d(0.0, 3.0, 0.0)
+        };
+        for (Vector3d p : points) {
+            Vector3d there = PortalTransform.mapPosition(a, b, p);
+            Vector3d back = PortalTransform.mapPosition(b, a, there);
+            assertEquals(0.0, back.distance(p), 1e-9, "垂直门往返应回到原位: " + p);
+        }
+    }
+
+    @Test
+    void perpendicularPortalsMapLocalCoordinates() {
+        PortalGeometry a = unit();
+        PortalGeometry b = perpendicularDst();
+
+        Vector3d srcLocal = new Vector3d(0.5, 1.5, 0.8);
+        Vector3d world = a.fromLocal(srcLocal);
+        assertEquals(0.5, world.x, 1e-12);
+        assertEquals(1.5, world.y, 1e-12);
+        assertEquals(0.8, world.z, 1e-12);
+
+        Vector3d mapped = PortalTransform.mapPosition(a, b, world);
+
+        // 落点换算到 B 的局部坐标：u′=2-0.5, v′=1.5, d′=-0.8
+        Vector3d dstLocal = b.toLocal(mapped);
+        assertEquals(1.5, dstLocal.x, 1e-9);
+        assertEquals(1.5, dstLocal.y, 1e-9);
+        assertEquals(-0.8, dstLocal.z, 1e-9);
+
+        // 世界坐标的期望值：B 的 axisW=-Z、axisH=+Y、法向=+X
+        // origin(10,5,0) + 1.5·(0,0,-1) + 1.5·(0,1,0) + (-0.8)·(1,0,0)
+        assertEquals(9.2, mapped.x, 1e-9);
+        assertEquals(6.5, mapped.y, 1e-9);
+        assertEquals(-1.5, mapped.z, 1e-9);
+    }
+
+    @Test
+    void perpendicularPortalsPreserveDistance() {
+        PortalGeometry a = unit();
+        PortalGeometry b = perpendicularDst();
+
+        Vector3d p = new Vector3d(0.3, 0.6, 1.4);
+        Vector3d q = new Vector3d(1.8, 2.4, -0.9);
+
+        Vector3d mp = PortalTransform.mapPosition(a, b, p);
+        Vector3d mq = PortalTransform.mapPosition(a, b, q);
+
+        // 刚体变换不改变两点间距（镜像也不改变，所以这条只锁"等距"，不锁方向）
+        assertEquals(p.distance(q), mp.distance(mq), 1e-9);
+    }
+
+    @Test
+    void perpendicularPortalsKeepUpVectorAndStayRigid() {
+        PortalGeometry a = unit();
+        PortalGeometry b = perpendicularDst();
+
+        // 两扇门都是竖直的（axisH = +Y 完全相同），所以姿态映射必须保持"上"方向不变。
+        // 这条与门是朝 +Z 还是 +X 无关，是语义上必然成立的。
+        Vector3d up = PortalTransform.rotateDirection(a, b, new Vector3d(0, 1, 0));
+        assertEquals(0.0, up.x, 1e-9);
+        assertEquals(1.0, up.y, 1e-9);
+        assertEquals(0.0, up.z, 1e-9);
+
+        assertRigid(a, b);
+    }
+
+    // ------------------------------------------------ 旋转 45° 的两侧门往返
+
+    @Test
+    void yaw45PairRoundTripIsIdentity() {
+        PortalGeometry a = unit();
+        PortalGeometry b = yaw45Dst();
+
+        Vector3d[] points = {
+                new Vector3d(1.0, 2.0, -3.0),
+                new Vector3d(0.2, 0.2, 0.2),
+                new Vector3d(1.9, 2.9, 5.0)
+        };
+        for (Vector3d p : points) {
+            Vector3d there = PortalTransform.mapPosition(a, b, p);
+            Vector3d back = PortalTransform.mapPosition(b, a, there);
+            assertEquals(0.0, back.distance(p), 1e-9, "45° 门往返应回到原位: " + p);
+        }
+    }
+
+    @Test
+    void yaw45PairKeepsUpVectorAndStayRigid() {
+        PortalGeometry a = unit();
+        PortalGeometry b = yaw45Dst();
+
+        Vector3d up = PortalTransform.rotateDirection(a, b, new Vector3d(0, 1, 0));
+        assertEquals(0.0, up.x, 1e-9);
+        assertEquals(1.0, up.y, 1e-9);
+        assertEquals(0.0, up.z, 1e-9);
+
+        assertRigid(a, b);
+    }
+
+    @Test
+    void rotationIsOrthonormalForEveryPairing() {
+        // 三类配对都必须给出合法旋转：同向、垂直、偏航 45°
+        PortalGeometry a = unit();
+        assertRigid(a, a);
+        assertRigid(a, wideDst());
+        assertRigid(a, perpendicularDst());
+        assertRigid(a, yaw45Dst());
+    }
+
+    /**
+     * 断言 {@code rotationBetween} 给出的是一个合法旋转：det = +1（不是镜像）、
+     * 三列正交归一、四元数单位长度。方向映射的逐轴语义不在这里断言（见类注释）。
+     */
+    private static void assertRigid(PortalGeometry src, PortalGeometry dst) {
+        Quaterniond q = PortalTransform.rotationBetween(src, dst);
+        assertEquals(1.0, q.lengthSquared(), 1e-9, "四元数应为单位长度（lengthSquared=1）");
+
+        assertEquals(1.0, new Matrix3d().rotation(q).determinant(), 1e-9,
+                "必须是刚体旋转（det=+1），不能是镜像");
+
+        // 用四元数变换三个世界轴来取旋转矩阵的各列：不依赖 Matrix3d 的取列 API
+        Vector3d c0 = q.transform(new Vector3d(1, 0, 0));
+        Vector3d c1 = q.transform(new Vector3d(0, 1, 0));
+        Vector3d c2 = q.transform(new Vector3d(0, 0, 1));
+        assertEquals(1.0, c0.length(), 1e-9);
+        assertEquals(1.0, c1.length(), 1e-9);
+        assertEquals(1.0, c2.length(), 1e-9);
+        assertEquals(0.0, c0.dot(c1), 1e-9);
+        assertEquals(0.0, c0.dot(c2), 1e-9);
+        assertEquals(0.0, c1.dot(c2), 1e-9);
+    }
+}

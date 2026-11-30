@@ -117,7 +117,8 @@ public final class ClientSmokeHarness {
                     + " remoteChunks=" + RemoteChunkStorage.size()
                     + " remoteLevel=" + RemoteLevelCache.lastResult
                     + " terrain=" + RemoteTerrainCache.size()
-                    + " crossDimFrames=" + PortalRenderHook.crossDimensionFrames);
+                    + " crossDimFrames=" + PortalRenderHook.crossDimensionFrames
+                    + " terrainBox=" + PortalRenderHook.lastTerrainBox);
             finish(minecraft, null);
         } catch (Throwable t) {
             finish(minecraft, t);
