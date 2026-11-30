@@ -116,6 +116,7 @@ public final class ClientSmokeHarness {
                     + " lastFailure=" + PortalRenderHook.lastFailure
                     + " bounds=" + PortalRenderHook.lastBounds
                     + " links=" + PortalRenderHook.lastLinkCount
+                    + " synced=" + ClientPortalCache.syncedCount()
                     + " cameraMoved=" + PortalRenderHook.cameraMovedRenders
                     + " vcam=" + PortalRenderHook.lastCamera);
             finish(minecraft, null);
@@ -152,7 +153,7 @@ public final class ClientSmokeHarness {
         PortalEndpoint b = PortalEndpoint.world(bOrigin, axisW, axisH, 2, 3);
 
         link = new PortalLink(UUID.randomUUID(), a, b, minecraft.level.dimension(), minecraft.level.dimension());
-        ClientPortalCache.add(link);
+        ClientPortalCache.addLocal(link);
 
         // 洋红光塔：原版 UI/地形里没有这个颜色，像素断言不会误报
         int placed = 0;
@@ -214,6 +215,11 @@ public final class ClientSmokeHarness {
         }
 
         PortalScreenBounds.compute(new org.joml.Matrix4f(), camPos, new org.joml.Quaternionf(), ga, 1280, 720);
+
+        // 服务端必须通过 PortalLinkSyncPayload 把门推下来
+        if (ClientPortalCache.syncedCount() <= 0) {
+            throw new IllegalStateException("no links synced from server");
+        }
 
         // scissor 必须真的落在门框上（fallback 说明包围盒算错了）
         String bounds = PortalRenderHook.lastBounds;
