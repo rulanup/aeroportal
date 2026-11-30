@@ -4,6 +4,7 @@ import com.aeroportal.AeroPortals;
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.Pose;
+import com.aeroportal.portal.PortalTransform;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
@@ -79,17 +80,20 @@ public final class PortalRenderHook {
         Matrix4f matrix = poseStack.last().pose();
 
         PortalGeometry first = null;
+        PortalGeometry firstMirror = null;
         int drawn = 0;
         for (PortalLink link : links) {
             if (!link.dimA().equals(minecraft.level.dimension())) {
                 continue;
             }
             PortalGeometry geometry = link.a().resolve(space -> Optional.of(Pose.IDENTITY));
+            PortalGeometry mirror = link.b().resolve(space -> Optional.of(Pose.IDENTITY));
             // 每扇门不同颜色：两个青色四边形说明是重复绘制，两色说明是两条 link
             float[] color = drawn == 0 ? new float[]{0.2f, 0.8f, 1.0f} : new float[]{1.0f, 0.2f, 0.2f};
             drawQuad(consumer, matrix, geometry, color);
             if (first == null) {
                 first = geometry;
+                firstMirror = mirror;
             }
             drawn++;
         }
@@ -101,20 +105,24 @@ public final class PortalRenderHook {
         }
 
         if (first != null && reentrancySupported) {
-            renderPortalView(minecraft, event, first);
+            renderPortalView(minecraft, event, first, firstMirror);
         }
     }
 
     /** 探针 B：摆虚拟相机 + 重入 renderLevel。 */
-    private static void renderPortalView(Minecraft minecraft, RenderLevelStageEvent event, PortalGeometry portal) {
+    private static void renderPortalView(Minecraft minecraft, RenderLevelStageEvent event,
+                                         PortalGeometry portal, PortalGeometry mirrorTarget) {
         rendering = true;
         boolean scissor = false;
         try {
             int screenW = minecraft.getWindow().getWidth();
             int screenH = minecraft.getWindow().getHeight();
-            Matrix4f viewProjection = new Matrix4f(event.getProjectionMatrix()).mul(event.getModelViewMatrix());
-            Optional<PortalScreenBounds.Bounds> computed =
-                    PortalScreenBounds.compute(viewProjection, portal, screenW, screenH);
+            Vector3d cameraPos = new Vector3d(
+                    event.getCamera().getPosition().x,
+                    event.getCamera().getPosition().y,
+                    event.getCamera().getPosition().z);
+            Optional<PortalScreenBounds.Bounds> computed = PortalScreenBounds.compute(
+                    event.getProjectionMatrix(), cameraPos, event.getCamera().rotation(), portal, screenW, screenH);
 
             PortalScreenBounds.Bounds b;
             if (computed.isPresent()) {
@@ -132,15 +140,27 @@ public final class PortalRenderHook {
             scissor = true;
 
             Camera camera = event.getCamera();
+            // 虚拟相机 = 真实相机经门的镜像变换；没有对侧几何时退化为沿法向前移 3 格
+            Pose real = new Pose(cameraPos, new org.joml.Quaterniond(camera.rotation()));
+            Pose virtual = mirrorTarget == null
+                    ? new Pose(new Vector3d(portal.origin())
+                            .fma(portal.width() / 2.0, portal.axisW())
+                            .fma(portal.height() / 2.0, portal.axisH())
+                            .fma(3.0, portal.normal()), new org.joml.Quaterniond(camera.rotation()))
+                    : PortalCameraMath.virtualCamera(portal, mirrorTarget, real);
+            if (virtual == null) {
+                return;
+            }
+            Vector3d forward = virtual.rotate(new Vector3d(0, 0, -1));
+            float yaw = (float) Math.toDegrees(Math.atan2(-forward.x, forward.z));
+            float pitch = (float) Math.toDegrees(-Math.asin(Math.max(-1.0, Math.min(1.0, forward.y))));
+
             // ghost entity：Camera 的 setPosition/setRotation 是 protected，用 setup() 绕开
-            Vector3d target = new Vector3d(portal.origin())
-                    .fma(portal.width() / 2.0, portal.axisW())
-                    .fma(portal.height() / 2.0, portal.axisH())
-                    .fma(3.0, portal.normal());
-            ItemEntity ghost = new ItemEntity(minecraft.level, target.x, target.y - 0.2, target.z,
+            ItemEntity ghost = new ItemEntity(minecraft.level,
+                    virtual.position().x, virtual.position().y, virtual.position().z,
                     new ItemStack(Items.STONE));
-            ghost.setYRot(minecraft.player == null ? 0.0f : minecraft.player.getYRot());
-            ghost.setXRot(minecraft.player == null ? 0.0f : minecraft.player.getXRot());
+            ghost.setYRot(yaw);
+            ghost.setXRot(pitch);
             ghost.setOldPosAndRot();
 
             float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);

@@ -190,7 +190,7 @@ public final class ClientSmokeHarness {
                     + expectedLocal + " got " + actualLocal);
         }
 
-        PortalScreenBounds.compute(new org.joml.Matrix4f(), ga, 1280, 720);
+        PortalScreenBounds.compute(new org.joml.Matrix4f(), camPos, new org.joml.Quaternionf(), ga, 1280, 720);
 
         // 渲染挂载点必须真的在客户端里被调用过
         if (PortalRenderHook.framesWithPortals <= 0) {
