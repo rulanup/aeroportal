@@ -265,24 +265,33 @@ public final class PortalRenderHook {
         float hy = (float) h.y * height;
         float hz = (float) h.z * height;
 
+        Vector3d n = geometry.normal();
+        float nx = (float) n.x;
+        float ny = (float) n.y;
+        float nz = (float) n.z;
+
         float ax = x0, ay = y0, az = z0;
         float bx = x0 + wx, by = y0 + wy, bz = z0 + wz;
         float cx = x0 + wx + hx, cy = y0 + wy + hy, cz = z0 + wz + hz;
         float dx = x0 + hx, dy = y0 + hy, dz = z0 + hz;
 
-        line(consumer, matrix, ax, ay, az, bx, by, bz, color);
-        line(consumer, matrix, bx, by, bz, cx, cy, cz, color);
-        line(consumer, matrix, cx, cy, cz, dx, dy, dz, color);
-        line(consumer, matrix, dx, dy, dz, ax, ay, az, color);
+        line(consumer, matrix, ax, ay, az, bx, by, bz, nx, ny, nz, color);
+        line(consumer, matrix, bx, by, bz, cx, cy, cz, nx, ny, nz, color);
+        line(consumer, matrix, cx, cy, cz, dx, dy, dz, nx, ny, nz, color);
+        line(consumer, matrix, dx, dy, dz, ax, ay, az, nx, ny, nz, color);
     }
 
     private static void line(VertexConsumer consumer, Matrix4f matrix,
-                             float x1, float y1, float z1, float x2, float y2, float z2, float[] color) {
-        vertex(consumer, matrix, x1, y1, z1, color);
-        vertex(consumer, matrix, x2, y2, z2, color);
+                             float x1, float y1, float z1, float x2, float y2, float z2,
+                             float nx, float ny, float nz, float[] color) {
+        vertex(consumer, matrix, x1, y1, z1, nx, ny, nz, color);
+        vertex(consumer, matrix, x2, y2, z2, nx, ny, nz, color);
     }
 
-    private static void vertex(VertexConsumer consumer, Matrix4f matrix, float x, float y, float z, float[] color) {
-        consumer.addVertex(matrix, x, y, z).setColor(color[0], color[1], color[2], 1.0f);
+    private static void vertex(VertexConsumer consumer, Matrix4f matrix, float x, float y, float z,
+                               float nx, float ny, float nz, float[] color) {
+        consumer.addVertex(matrix, x, y, z)
+                .setColor(color[0], color[1], color[2], 1.0f)
+                .setNormal(nx, ny, nz);
     }
 }
