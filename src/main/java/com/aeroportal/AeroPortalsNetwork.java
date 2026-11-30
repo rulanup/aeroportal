@@ -12,7 +12,7 @@ import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import net.neoforged.neoforge.network.registration.PayloadRegistrar;
 
 /** 网络注册与服务端广播。 */
-@EventBusSubscriber(modid = AeroPortals.MODID)
+@EventBusSubscriber(modid = AeroPortals.MODID, bus = EventBusSubscriber.Bus.MOD)
 public final class AeroPortalsNetwork {
 
     private AeroPortalsNetwork() {
