@@ -53,7 +53,7 @@ public class AeroPortals {
             return;
         }
         // 冒烟环境：按玩家当前朝向把门造在他前方 4 格，客户端只负责渲染与断言
-        if ("1".equals(System.getenv("AEROPORTAL_SMOKE")) && links != null && links.all().isEmpty()) {
+        if ("1".equals(System.getenv("AEROPORTAL_SMOKE")) && links != null) {
             createSmokePortal(player);
         }
         AeroPortalsNetwork.syncTo(player);
@@ -83,7 +83,15 @@ public class AeroPortals {
                 PortalEndpoint.world(origin, axisW, axisH, 2, 3),
                 PortalEndpoint.world(bOrigin, axisW, axisH, 2, 3),
                 player.level().dimension(), player.level().dimension());
-        LOGGER.info("{} created smoke portal at {}", MODID, origin);
+
+        // 客户端 setPos/setYRot 会被服务端同步覆盖，所以位置必须在这里定
+        Vector3d camera = new Vector3d(center.x, center.y, center.z).fma(-1.0, axisW).fma(-0.0, axisH);
+        Vector3d forward = new Vector3d(normal).negate();
+        float yaw = (float) Math.toDegrees(Math.atan2(-forward.x, forward.z));
+        if (player.level() instanceof net.minecraft.server.level.ServerLevel serverLevel) {
+            player.teleportTo(serverLevel, camera.x, camera.y - 1.62, camera.z, yaw, 0.0f);
+        }
+        LOGGER.info("{} created smoke portal at {} and moved player to {}", MODID, origin, camera);
     }
 
     @SubscribeEvent

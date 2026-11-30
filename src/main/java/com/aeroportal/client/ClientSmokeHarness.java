@@ -97,7 +97,6 @@ public final class ClientSmokeHarness {
 
         ticks++;
         if (ticks == PILLAR_AT_TICK) {
-            positionPlayerAtPortal(minecraft);
             placePillar(minecraft);
         }
         if (ticks < ASSERT_AT_TICK) {
@@ -185,7 +184,18 @@ public final class ClientSmokeHarness {
         if (ClientPortalCache.syncedCount() <= 0) {
             throw new IllegalStateException("no links synced from server");
         }
+        // 存档里可能还有别的门，取离玩家最近的那扇
+        var playerPos = minecraft.player.position();
         PortalLink link = links.get(0);
+        double best = Double.MAX_VALUE;
+        for (PortalLink candidate : links) {
+            PortalGeometry g = candidate.a().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
+            double d = g.origin().distance(playerPos.x, playerPos.y, playerPos.z);
+            if (d < best) {
+                best = d;
+                link = candidate;
+            }
+        }
         PortalGeometry ga = link.a().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
 
         String bounds = PortalRenderHook.lastBounds;
