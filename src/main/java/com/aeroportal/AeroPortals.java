@@ -3,7 +3,9 @@ package com.aeroportal;
 import com.aeroportal.command.AeroPortalsCommand;
 import com.aeroportal.config.AeroPortalsConfig;
 import com.aeroportal.frame.WorldFrameProvider;
+import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.PortalLinkManager;
+import org.joml.Vector3d;
 import com.aeroportal.teleport.PortalTeleportService;
 import com.aeroportal.teleport.TeleportCooldown;
 import com.mojang.logging.LogUtils;
@@ -42,27 +44,46 @@ public class AeroPortals {
                 new TeleportCooldown(AeroPortalsConfig.TELEPORT_COOLDOWN_TICKS.get())));
         LOGGER.info("{} loaded {} portal link(s)", MODID, links.all().size());
 
-        // 冒烟环境下由服务端造一扇门：客户端应当通过 PortalLinkSyncPayload 收到它
-        if ("1".equals(System.getenv("AEROPORTAL_SMOKE")) && links.all().isEmpty()) {
-            var spawn = event.getServer().overworld().getSharedSpawnPos();
-            var origin = new org.joml.Vector3d(spawn.getX(), spawn.getY(), spawn.getZ());
-            var endpointA = com.aeroportal.portal.PortalEndpoint.world(origin,
-                    new org.joml.Vector3d(1, 0, 0), new org.joml.Vector3d(0, 1, 0), 2, 3);
-            var endpointB = com.aeroportal.portal.PortalEndpoint.world(
-                    new org.joml.Vector3d(origin).fma(-8.0, new org.joml.Vector3d(0, 0, -1)),
-                    new org.joml.Vector3d(1, 0, 0), new org.joml.Vector3d(0, 1, 0), 2, 3);
-            links.create(endpointA, endpointB,
-                    event.getServer().overworld().dimension(), event.getServer().overworld().dimension());
-            LOGGER.info("{} created smoke demo link at {}", MODID, origin);
-        }
+
     }
 
     @SubscribeEvent
     public void onPlayerLogin(PlayerEvent.PlayerLoggedInEvent event) {
-        if (event.getEntity() instanceof net.minecraft.server.level.ServerPlayer player) {
-            AeroPortalsNetwork.syncTo(player);
-            LOGGER.info("{} synced links to {}", MODID, player.getGameProfile().getName());
+        if (!(event.getEntity() instanceof net.minecraft.server.level.ServerPlayer player)) {
+            return;
         }
+        // 冒烟环境：按玩家当前朝向把门造在他前方 4 格，客户端只负责渲染与断言
+        if ("1".equals(System.getenv("AEROPORTAL_SMOKE")) && links != null && links.all().isEmpty()) {
+            createSmokePortal(player);
+        }
+        AeroPortalsNetwork.syncTo(player);
+        LOGGER.info("{} synced {} link(s) to {}", MODID,
+                links == null ? 0 : links.all().size(), player.getGameProfile().getName());
+    }
+
+    private void createSmokePortal(net.minecraft.server.level.ServerPlayer player) {
+        var look = player.getLookAngle();
+        var flat = new net.minecraft.world.phys.Vec3(look.x, 0.0, look.z);
+        if (flat.lengthSqr() < 1e-6) {
+            flat = new net.minecraft.world.phys.Vec3(0.0, 0.0, 1.0);
+        }
+        flat = flat.normalize();
+        var eye = player.getEyePosition();
+        var center = eye.add(flat.scale(4.0));
+
+        Vector3d axisH = new Vector3d(0, 1, 0);
+        Vector3d normal = new Vector3d(-flat.x, 0, -flat.z).normalize();
+        Vector3d axisW = new Vector3d(axisH).cross(normal).normalize();
+        Vector3d origin = new Vector3d(center.x, center.y, center.z)
+                .fma(-1.0, axisW)
+                .fma(-1.5, axisH);
+        Vector3d bOrigin = new Vector3d(origin).fma(-8.0, normal);
+
+        links.create(
+                PortalEndpoint.world(origin, axisW, axisH, 2, 3),
+                PortalEndpoint.world(bOrigin, axisW, axisH, 2, 3),
+                player.level().dimension(), player.level().dimension());
+        LOGGER.info("{} created smoke portal at {}", MODID, origin);
     }
 
     @SubscribeEvent
