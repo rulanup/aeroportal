@@ -97,7 +97,7 @@ public final class ClientSmokeHarness {
 
         ticks++;
         if (ticks == PILLAR_AT_TICK) {
-            placePillar(minecraft);
+            verifyPillar(minecraft);
             subscribeToNearestPortal(minecraft);
             // 探针：能否在没有 ClientPacketListener 的情况下造出远端 ClientLevel
             RemoteLevelCache.getOrCreate(minecraft, minecraft.level.dimension().location().toString());
@@ -171,7 +171,37 @@ public final class ClientSmokeHarness {
         LOGGER.info("player moved to portal front at ({},{},{}) yaw={}", eye.x, eye.y, eye.z, yaw);
     }
 
+    /** 塔由服务端摆好；客户端只确认它真的存在（服务端日志已给出 blocks=N）。 */
+    private static void verifyPillar(Minecraft minecraft) {
+        var look = minecraft.player.getLookAngle();
+        var flat = new net.minecraft.world.phys.Vec3(look.x, 0.0, look.z);
+        if (flat.lengthSqr() < 1e-6) {
+            flat = new net.minecraft.world.phys.Vec3(0.0, 0.0, 1.0);
+        }
+        flat = flat.normalize();
+        var eye = minecraft.player.getEyePosition();
+        var center = eye.subtract(flat.scale(25.0));
+        int present = 0;
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                for (int dy = 0; dy < 6; dy++) {
+                    var pos = net.minecraft.core.BlockPos.containing(
+                            center.x + dx, Math.floor(eye.y) - 1.0 + dy, center.z + dz);
+                    if (minecraft.level.getBlockState(pos).is(net.minecraft.world.level.block.Blocks.MAGENTA_CONCRETE)) {
+                        present++;
+                    }
+                }
+            }
+        }
+        LOGGER.info("pillar verification: {} magenta blocks present at ({},{},{})",
+                present, center.x, center.y, center.z);
+        if (present == 0) {
+            LOGGER.warn("pillar missing on the client; the pixel assertion will have nothing to find");
+        }
+    }
+
     /** 在玩家背后 25 格落地摆一座洋红塔：主相机看不到，镜像相机（透过门看）看得到。 */
+    @Deprecated
     private static void placePillar(Minecraft minecraft) {
         var look = minecraft.player.getLookAngle();
         var flat = new net.minecraft.world.phys.Vec3(look.x, 0.0, look.z);

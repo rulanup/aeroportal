@@ -114,6 +114,23 @@ public class AeroPortals {
         if (player.level() instanceof net.minecraft.server.level.ServerLevel serverLevel) {
             player.teleportTo(serverLevel, camera.x, camera.y - 1.62, camera.z, yaw, 0.0f);
         }
+        // 判据用的洋红塔也由服务端摆：客户端在未加载区块上 setBlockAndUpdate 会静默失败（blocks=0）
+        int placed = 0;
+        Vector3d behind = new Vector3d(center.x, center.y, center.z).fma(-25.0, forward);
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                for (int dy = 0; dy < 6; dy++) {
+                    var pos = net.minecraft.core.BlockPos.containing(
+                            behind.x + dx, Math.floor(eye.y) - 1.0 + dy, behind.z + dz);
+                    if (player.level().setBlockAndUpdate(pos,
+                            net.minecraft.world.level.block.Blocks.MAGENTA_CONCRETE.defaultBlockState())) {
+                        placed++;
+                    }
+                }
+            }
+        }
+        LOGGER.info("{} smoke pillar placed {} blocks at {}", MODID, placed, behind);
+
         LOGGER.info("{} created smoke portal at {} and moved player to {}", MODID, origin, camera);
     }
 
