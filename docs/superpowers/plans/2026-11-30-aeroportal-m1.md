@@ -173,6 +173,23 @@ public record PortalGeometry(Vector3d origin, Vector3d axisW, Vector3d axisH, do
     var out = PortalTransform.mapVelocity(a, b, v, FrameVelocity.ZERO);
     assertEquals(10.0, out.length(), 1e-9);
 }
+@Test void testRotationIsProper() {
+    // 必须是刚体旋转（det == +1），不能是镜像（det == -1）
+    var a = new PortalGeometry(new Vector3d(), new Vector3d(1,0,0), new Vector3d(0,1,0), 2, 3);
+    var b = new PortalGeometry(new Vector3d(10,0,0), new Vector3d(-1,0,0), new Vector3d(0,1,0), 2, 3);
+    var m = new Matrix3d().rotation(PortalTransform.rotationBetween(a, b));
+    assertEquals(1.0, m.determinant(), 1e-9);
+}
+@Test void testWidthMirrorSemantics() {
+    // 从 A 正面进、从 B 正面出：u' = width - u，v' = v，d' = -d
+    var a = new PortalGeometry(new Vector3d(0,0,0), new Vector3d(1,0,0), new Vector3d(0,1,0), 2, 3);
+    var b = new PortalGeometry(new Vector3d(10,0,0), new Vector3d(1,0,0), new Vector3d(0,1,0), 2, 3);
+    var local = new Vector3d(0.25, 1.0, 0.5);          // u=0.25, v=1, d=0.5
+    var mapped = b.toLocal(PortalTransform.mapPosition(a, b, a.fromLocal(local)));
+    assertEquals(1.75, mapped.x, 1e-9);                 // width - u
+    assertEquals(1.0,  mapped.y, 1e-9);                 // v 不变
+    assertEquals(-0.5, mapped.z, 1e-9);                 // d 取反
+}
 @Test void testFrameVelocityIsAdded() {
     var a = new PortalGeometry(new Vector3d(), new Vector3d(1,0,0), new Vector3d(0,1,0), 2, 3);
     var b = new PortalGeometry(new Vector3d(0,0,0), new Vector3d(1,0,0), new Vector3d(0,1,0), 2, 3);
@@ -199,7 +216,10 @@ public record FrameVelocity(Vector3d linear, Vector3d angular, Vector3d center) 
 }
 ```
 
-映射规则（规格 §3.3）：`(u,v,d) → (u,v,-d)`；速度先在本侧参考系叠加 `frame.at(p)`，再整体旋转到目标侧。
+映射规则（规格 §3.3，已按评审修正）：`(u,v,d) → (width-u, v, -d)`，即绕 `axisH` 旋转 180°。
+**为什么不是 `(u,v,-d)`**：两侧基底都按右手系定义时，`(u,v,d)→(u,v,-d)` 的线性部分行列式为 `-1`，是镜像反射而非刚体旋转——玩家过门后左右手会互换。绕 `axisH` 转 180°（`W→-W, H→H, N→-N`）行列式为 `+1`，且满足「从 A 正面进、从 B 正面出」。
+速度先在本侧参考系叠加 `frame.at(p)`，再整体旋转到目标侧。
+`rotationBetween(a, b)` 返回的四元数必须与位置映射使用同一个旋转，三者（位置/速度/朝向）共用一套基底，不允许各算各的。
 
 - [ ] **步骤 4：运行测试验证通过**
 
@@ -268,7 +288,7 @@ public final class PortalCrossingDetector {
     var link = PortalLink.of(UUID.fromString("00000000-0000-0000-0000-000000000001"),
         PortalEndpoint.world(new Vector3d(1,2,3), new Vector3d(1,0,0), new Vector3d(0,1,0), 2, 3),
         PortalEndpoint.world(new Vector3d(9,2,3), new Vector3d(1,0,0), new Vector3d(0,1,0), 2, 3),
-        Level.OVERWORLD, Level.NETHER);
+        OVERWORLD_KEY, NETHER_KEY);
     var tag = link.toTag();
     assertEquals(link, PortalLink.fromTag(tag));
 }
@@ -277,6 +297,8 @@ public final class PortalCrossingDetector {
 - [ ] **步骤 2：运行测试验证失败**
 
 - [ ] **步骤 3：实现**
+
+测试里的维度键必须用 `ResourceKey.create(Registries.DIMENSION, ResourceLocation.withDefaultNamespace("overworld"))` 构造，**不能直接引用 `Level.OVERWORLD`**——纯 JUnit 环境没有跑 `Bootstrap`，加载 `Level` 类会触发静态初始化并抛 `ExceptionInInitializerError`。
 
 ```java
 public sealed interface FrameSpace { record World() implements FrameSpace {} record SubLevel(UUID id) implements FrameSpace {} }
@@ -340,11 +362,14 @@ public final class PortalTeleportService {
 ```
 
 要点（每条都是规格要求）：
-- 上一 tick 位置存在 `Map<UUID, Vector3d>`，实体移除时清理；
-- 冷却统一走 `TeleportCooldown`（本任务已实现并有单测），不要在 service 里再写一份；
-- 跨维度时先 `ServerLevel.getChunkSource().addRegionTicket` 预载目标区块，再 `entity.changeDimension`；
-- 传送后按 `PortalTransform` 结果写回 `setPos` / `setDeltaMovement` / 朝向；
-- **乘客与坐骑**：先对 `entity.getPassengers()` 递归传送，再传送本体，保持 `startRiding` 关系（规格 §7.3）；
+
+- **首次采样**：`Map<UUID, Vector3d>` 里没有该实体时，只记录当前位置并 `continue`，**不得**用 `(0,0,0)` 当上一 tick 位置——否则世界原点附近的门会把全图新生成实体吸过去。
+- **传送后立刻刷新缓存**：把该 UUID 的「上一 tick 位置」改成 B 侧新坐标（或直接移除条目让下一 tick 重新采样）。不刷新的话，下一 tick 的线段会横跨半个世界，中途穿过别的门就会产生幽灵传送。
+- **冷却**统一走 `TeleportCooldown`（本任务已实现并有单测），不要在 service 里再写一份。
+- **剪枝**：不要全量扫 `level.getAllEntities()`。每 tick 对每扇门取一个 AABB（门包围盒按最大实体速度外扩，至少 1 格），用 `level.getEntitiesOfClass(Entity.class, aabb)` 取候选，再做精确求交。这比建 ChunkPos 索引简单、同样有效；M1 不引入空间索引结构。
+- **跨维度**：用 `entity.changeDimension(new DimensionTransition(serverLevel, pos, velocity, yRot, xRot, PostDimensionTransition.DO_NOTHING))`（`net.minecraft.world.level.portal.DimensionTransition`，1.21.1 已核对存在），位置与速度一步到位，不用传送后再 `setPos`。传送前先 `getChunkSource().addRegionTicket` 预载目标区块。
+- **朝向写回**：四元数转 `(yRot, xRot)` 欧拉角后再写。`LivingEntity` 还要 `setYHeadRot` / `setYBodyRot`；`ServerPlayer` 走 `teleportTo(ServerLevel, x, y, z, yRot, xRot)`（1.21.1 签名已核对），否则客户端视角不会瞬间转向。
+- **乘客与坐骑**：先递归传送 `entity.getPassengers()`，再传送本体，保持 `startRiding` 关系（规格 §7.3）。
 - 实体尺寸大于门时仍传送，但记录一次 debug 日志（规格 §7.3，v1 不做体积裁剪）。
 
 - [ ] **步骤 4：运行 `./gradlew compileJava` 验证编译通过**
@@ -375,7 +400,9 @@ public final class PortalTeleportService {
 
 - [ ] **步骤 3：实现**
 
-子命令：`/aeroportal create <x1> <y1> <z1> <x2> <y2> <z2>`（在两点之间建立一对门，同维度）、`/aeroportal list`、`/aeroportal remove <id>`。注册到 `RegisterCommandsEvent`，权限等级 2。
+子命令：`/aeroportal create <x1> <y1> <z1> <x2> <y2> <z2> [facing]`、`/aeroportal list`、`/aeroportal remove <id>`。注册到 `RegisterCommandsEvent`，权限等级 2。
+
+**朝向**：`facing` 省略时取执行者当前水平朝向（`Direction.fromYRot(player.getYRot())`）作为门法向，`axisH` 固定为世界 `+Y`，`axisW = axisH × normal`。两扇门默认都朝北会让手工测试时“从哪面进”难以判断，因此 create 时在聊天栏回显每扇门的法向与中心坐标。
 
 - [ ] **步骤 4：运行测试验证通过**
 
@@ -391,7 +418,7 @@ public final class PortalTeleportService {
 
 - [ ] **步骤 1：生成结构文件**
 
-`scripts/gen_structure.py` 用 `gzip` + 手写 NBT 生成 5×5×5 石台：根 compound 含 `size`（`[5,5,5]`）、`palette`（一项 `minecraft:stone`）、`blocks`（25 个位于 y=0 的方块）、`DataVersion`。若加载报版本不匹配，改用游戏内结构方块导出一份真实模板替换。
+`scripts/gen_structure.py` 用 `gzip` + 手写 NBT 生成 5×5×5 石台：根 compound 含 `size`（`[5,5,5]`）、`palette`（一项 `minecraft:stone`）、`blocks`（25 个位于 y=0 的方块）、`DataVersion=3955`（1.21.1 的数据版本，已核对：1.21.1 = 3955）。
 
 - [ ] **步骤 2：编写失败的 GameTest**
 
