@@ -111,7 +111,8 @@ public final class ClientSmokeHarness {
                     + " ticks=" + ticks
                     + " renderedFrames=" + PortalRenderHook.framesWithPortals
                     + " reentrantRenders=" + PortalRenderHook.reentrantRenders
-                    + " lastFailure=" + PortalRenderHook.lastFailure);
+                    + " lastFailure=" + PortalRenderHook.lastFailure
+                    + " bounds=" + PortalRenderHook.lastBounds);
             finish(minecraft, null);
         } catch (Throwable t) {
             finish(minecraft, t);
@@ -119,17 +120,32 @@ public final class ClientSmokeHarness {
     }
 
     private static void setupPortal(Minecraft minecraft) {
-        BlockPos base = minecraft.player.blockPosition();
-        Vector3d origin = new Vector3d(base.getX() + 2, base.getY() + 1, base.getZ());
-        // JOML 的 add 是原地修改，必须复制后再偏移
-        Vector3d bOrigin = new Vector3d(origin).add(8, 0, 0);
+        // 门必须摆在玩家视线正前方，否则四角全在相机后方、包围盒为空，二次渲染根本不会触发
+        var look = minecraft.player.getLookAngle();
+        var flat = new net.minecraft.world.phys.Vec3(look.x, 0.0, look.z);
+        if (flat.lengthSqr() < 1e-6) {
+            flat = new net.minecraft.world.phys.Vec3(0.0, 0.0, 1.0);
+        }
+        flat = flat.normalize();
+        var eye = minecraft.player.getEyePosition();
+        var center = eye.add(flat.scale(4.0));
 
-        PortalEndpoint a = PortalEndpoint.world(origin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
-        PortalEndpoint b = PortalEndpoint.world(bOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        Vector3d axisH = new Vector3d(0, 1, 0);
+        Vector3d normal = new Vector3d(-flat.x, 0, -flat.z).normalize();
+        Vector3d axisW = new Vector3d(axisH).cross(normal).normalize();
+        Vector3d origin = new Vector3d(center.x, center.y, center.z)
+                .fma(-1.0, axisW)
+                .fma(-1.5, axisH);
+
+        // JOML 的 add 是原地修改，必须复制后再偏移
+        Vector3d bOrigin = new Vector3d(origin).add(0, 0, 8);
+
+        PortalEndpoint a = PortalEndpoint.world(origin, axisW, axisH, 2, 3);
+        PortalEndpoint b = PortalEndpoint.world(bOrigin, axisW, axisH, 2, 3);
 
         link = new PortalLink(UUID.randomUUID(), a, b, minecraft.level.dimension(), minecraft.level.dimension());
         ClientPortalCache.add(link);
-        LOGGER.info("registered test portal at {}", origin);
+        LOGGER.info("registered test portal at {} center={}", origin, center);
     }
 
     private static void finish(Minecraft minecraft, Throwable failure) {

@@ -43,6 +43,8 @@ public final class PortalRenderHook {
     public static volatile int reentrantRenders;
     /** 最近一次重入渲染抛出的异常（null 表示没有）。 */
     public static volatile String lastFailure;
+    /** 最近一次算出的 scissor 包围盒（诊断用）。 */
+    public static volatile String lastBounds;
 
     private static boolean rendering;
     private static boolean reentrancySupported = true;
@@ -109,9 +111,11 @@ public final class PortalRenderHook {
             Optional<PortalScreenBounds.Bounds> bounds =
                     PortalScreenBounds.compute(viewProjection, portal, screenW, screenH);
             if (bounds.isEmpty()) {
+                lastBounds = "empty(screen=" + screenW + "x" + screenH + ")";
                 return;
             }
             PortalScreenBounds.Bounds b = bounds.get();
+            lastBounds = b.x() + "," + b.y() + " " + b.width() + "x" + b.height();
             RenderSystem.enableScissor(b.x(), screenH - b.y() - b.height(), b.width(), b.height());
             scissor = true;
 
