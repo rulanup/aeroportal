@@ -35,13 +35,15 @@ jobs:
           mkdir -p run/saves
           rm -rf run/saves/smoke
           cp -a "$WORLD_DIR" run/saves/smoke
+          rm -f run/saves/smoke/session.lock
+          test -f run/saves/smoke/level.dat
           cat > run/options.txt <<'EOF'
           version:3955
           tutorialStep:none
           skipMultiplayerWarning:true
           pauseOnLostFocus:false
           renderDistance:2
-          simulationDistance:4
+          simulationDistance:5
           maxFps:30
           guiScale:2
           narrator:0
@@ -61,10 +63,10 @@ jobs:
 
           echo "--- markers ---"
           ls -la run/aeroportal-smoke-*.txt 2>/dev/null || true
-          test -s run/aeroportal-smoke-success.txt
           if [ -s run/aeroportal-smoke-failure.txt ]; then
             echo "smoke failure:"; cat run/aeroportal-smoke-failure.txt; exit 1
           fi
+          test -s run/aeroportal-smoke-success.txt
 
       - uses: actions/upload-artifact@v4
         if: always()
