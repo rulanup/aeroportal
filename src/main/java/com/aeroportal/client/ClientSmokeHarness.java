@@ -144,27 +144,9 @@ public final class ClientSmokeHarness {
 
         // B 必须沿门的法向摆放，才能与 A 构成镜像关系（沿世界 Z 偏移在门不朝 Z 时没有意义）
         Vector3d bOrigin = new Vector3d(origin).fma(-8.0, normal);
-        // 虚拟相机目标：与 PortalCameraMath 一致，塔必须摆在这个方向上才可能出现在门框里
-        // 用 look 方向构造旋转：q * (0,0,-1) == look，与 PortalCameraMath 的约定一致
-        var lookVec = minecraft.player.getLookAngle();
-        org.joml.Quaterniond camRot = new org.joml.Quaterniond().rotationTo(
-                new Vector3d(0, 0, -1), new Vector3d(lookVec.x, lookVec.y, lookVec.z).normalize());
-        Pose realCam = new Pose(
-                new Vector3d(minecraft.player.getEyePosition().x, minecraft.player.getEyePosition().y,
-                        minecraft.player.getEyePosition().z),
-                camRot);
-        PortalEndpoint probeA = PortalEndpoint.world(origin, axisW, axisH, 2, 3);
-        PortalEndpoint probeB = PortalEndpoint.world(bOrigin, axisW, axisH, 2, 3);
-        PortalGeometry probeGa = probeA.resolve(s -> java.util.Optional.of(Pose.IDENTITY));
-        PortalGeometry probeGb = probeB.resolve(s -> java.util.Optional.of(Pose.IDENTITY));
-        Pose virtualCam = PortalCameraMath.virtualCamera(probeGa, probeGb, realCam);
-        Vector3d pillarCenter;
-        if (virtualCam == null) {
-            pillarCenter = new Vector3d(origin);
-        } else {
-            Vector3d fwd = virtualCam.rotate(new Vector3d(0, 0, -1));
-            pillarCenter = new Vector3d(virtualCam.position()).fma(15.0, fwd);
-        }
+        // 塔摆在玩家背后 25 格并落地：主相机看不到，镜像相机（透过门往回看）看得到
+        Vector3d pillarCenter = new Vector3d(eye.x, Math.floor(eye.y) - 1.0, eye.z)
+                .fma(-25.0, new Vector3d(flat.x, flat.y, flat.z));
 
         PortalEndpoint a = PortalEndpoint.world(origin, axisW, axisH, 2, 3);
         PortalEndpoint b = PortalEndpoint.world(bOrigin, axisW, axisH, 2, 3);
