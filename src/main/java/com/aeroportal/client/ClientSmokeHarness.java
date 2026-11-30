@@ -185,7 +185,10 @@ public final class ClientSmokeHarness {
                 }
             }
         }
-        LOGGER.info("registered test portal at {} center={} pillarBlocks={}", origin, center, placed);
+        LOGGER.info("registered test portal at {} center={} pillarBlocks={} pillarAt={} eye={}",
+                origin, center, placed,
+                String.format("(%.1f,%.1f,%.1f)", pillarCenter.x, pillarCenter.y, pillarCenter.z),
+                String.format("(%.1f,%.1f,%.1f)", eye.x, eye.y, eye.z));
     }
 
     private static void finish(Minecraft minecraft, Throwable failure) {

@@ -39,6 +39,9 @@ neoForge {
             if (project.hasProperty('obliqueOff')) {
                 jvmArguments.add('-Daeroportal.oblique=false')
             }
+            if (project.hasProperty('portalViewOff')) {
+                jvmArguments.add('-Daeroportal.portalView=false')
+            }
         }
         server {
             server()

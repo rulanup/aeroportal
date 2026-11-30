@@ -56,6 +56,8 @@ public final class PortalRenderHook {
 
     private static boolean rendering;
     private static boolean reentrancySupported = true;
+    private static final boolean PORTAL_VIEW_ENABLED =
+            !"false".equals(System.getProperty("aeroportal.portalView"));
 
     private PortalRenderHook() {
     }
@@ -109,7 +111,7 @@ public final class PortalRenderHook {
             framesWithPortals++;
         }
 
-        if (first != null && reentrancySupported) {
+        if (first != null && reentrancySupported && PORTAL_VIEW_ENABLED) {
             renderPortalView(minecraft, event, first, firstMirror);
         }
     }
