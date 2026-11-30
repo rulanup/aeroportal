@@ -85,7 +85,8 @@ public class AeroPortals {
                 player.level().dimension(), player.level().dimension());
 
         // 客户端 setPos/setYRot 会被服务端同步覆盖，所以位置必须在这里定
-        Vector3d camera = new Vector3d(center.x, center.y, center.z).fma(-1.0, axisW).fma(-0.0, axisH);
+        // 相机必须站在门的“进入侧”：沿法向往前 4 格（center 本身在门平面上，距离为 0 会被贴面保护跳过）
+        Vector3d camera = new Vector3d(center.x, center.y, center.z).fma(4.0, normal);
         Vector3d forward = new Vector3d(normal).negate();
         float yaw = (float) Math.toDegrees(Math.atan2(-forward.x, forward.z));
         if (player.level() instanceof net.minecraft.server.level.ServerLevel serverLevel) {
