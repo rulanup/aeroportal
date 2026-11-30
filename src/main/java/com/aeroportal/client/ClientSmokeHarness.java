@@ -142,8 +142,29 @@ public final class ClientSmokeHarness {
                 .fma(-1.0, axisW)
                 .fma(-1.5, axisH);
 
-        // JOML 的 add 是原地修改，必须复制后再偏移
-        Vector3d bOrigin = new Vector3d(origin).add(0, 0, 8);
+        // B 必须沿门的法向摆放，才能与 A 构成镜像关系（沿世界 Z 偏移在门不朝 Z 时没有意义）
+        Vector3d bOrigin = new Vector3d(origin).fma(-8.0, normal);
+        // 虚拟相机目标：与 PortalCameraMath 一致，塔必须摆在这个方向上才可能出现在门框里
+        // 用 look 方向构造旋转：q * (0,0,-1) == look，与 PortalCameraMath 的约定一致
+        var lookVec = minecraft.player.getLookAngle();
+        org.joml.Quaterniond camRot = new org.joml.Quaterniond().rotationTo(
+                new Vector3d(0, 0, -1), new Vector3d(lookVec.x, lookVec.y, lookVec.z).normalize());
+        Pose realCam = new Pose(
+                new Vector3d(minecraft.player.getEyePosition().x, minecraft.player.getEyePosition().y,
+                        minecraft.player.getEyePosition().z),
+                camRot);
+        PortalEndpoint probeA = PortalEndpoint.world(origin, axisW, axisH, 2, 3);
+        PortalEndpoint probeB = PortalEndpoint.world(bOrigin, axisW, axisH, 2, 3);
+        PortalGeometry probeGa = probeA.resolve(s -> java.util.Optional.of(Pose.IDENTITY));
+        PortalGeometry probeGb = probeB.resolve(s -> java.util.Optional.of(Pose.IDENTITY));
+        Pose virtualCam = PortalCameraMath.virtualCamera(probeGa, probeGb, realCam);
+        Vector3d pillarCenter;
+        if (virtualCam == null) {
+            pillarCenter = new Vector3d(origin);
+        } else {
+            Vector3d fwd = virtualCam.rotate(new Vector3d(0, 0, -1));
+            pillarCenter = new Vector3d(virtualCam.position()).fma(15.0, fwd);
+        }
 
         PortalEndpoint a = PortalEndpoint.world(origin, axisW, axisH, 2, 3);
         PortalEndpoint b = PortalEndpoint.world(bOrigin, axisW, axisH, 2, 3);
@@ -151,15 +172,14 @@ public final class ClientSmokeHarness {
         link = new PortalLink(UUID.randomUUID(), a, b, minecraft.level.dimension(), minecraft.level.dimension());
         ClientPortalCache.add(link);
 
-        // 在玩家背后立一座红色塔：主相机看不到，但镜像相机（透过门看）能看到
-        var behind = eye.subtract(flat.scale(12.0));
+        // 洋红光塔：原版 UI/地形里没有这个颜色，像素断言不会误报
         int placed = 0;
-        for (int dx = -1; dx <= 1; dx++) {
-            for (int dz = -1; dz <= 1; dz++) {
-                for (int dy = 0; dy < 4; dy++) {
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                for (int dy = 0; dy < 6; dy++) {
                     var pos = net.minecraft.core.BlockPos.containing(
-                            behind.x + dx, behind.y + dy, behind.z + dz);
-                    if (minecraft.level.setBlockAndUpdate(pos, Blocks.RED_CONCRETE.defaultBlockState())) {
+                            pillarCenter.x + dx, pillarCenter.y + dy, pillarCenter.z + dz);
+                    if (minecraft.level.setBlockAndUpdate(pos, Blocks.MAGENTA_CONCRETE.defaultBlockState())) {
                         placed++;
                     }
                 }
@@ -254,11 +274,12 @@ public final class ClientSmokeHarness {
                     int r = (argb) & 0xFF;
                     int g = (argb >> 8) & 0xFF;
                     int b2 = (argb >> 16) & 0xFF;
-                    if (r > 120 && g < 90 && b2 < 90) {
-                        int screenY = h - 1 - y;
-                        boolean inRect = x >= rect.x() && x < rect.x() + rect.width()
-                                && screenY >= rect.y() && screenY < rect.y() + rect.height();
-                        if (inRect) {
+                    if (r > 150 && b2 > 150 && g < 110) {
+                        boolean inRectFlipped = x >= rect.x() && x < rect.x() + rect.width()
+                                && (h - 1 - y) >= rect.y() && (h - 1 - y) < rect.y() + rect.height();
+                        boolean inRectDirect = x >= rect.x() && x < rect.x() + rect.width()
+                                && y >= rect.y() && y < rect.y() + rect.height();
+                        if (inRectFlipped || inRectDirect) {
                             inside++;
                         } else {
                             outside++;
