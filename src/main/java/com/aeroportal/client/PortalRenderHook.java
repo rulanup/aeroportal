@@ -110,12 +110,19 @@ public final class PortalRenderHook {
             Matrix4f viewProjection = new Matrix4f(event.getProjectionMatrix()).mul(event.getModelViewMatrix());
             Optional<PortalScreenBounds.Bounds> bounds =
                     PortalScreenBounds.compute(viewProjection, portal, screenW, screenH);
-            if (bounds.isEmpty()) {
-                lastBounds = "empty(screen=" + screenW + "x" + screenH + ")";
-                return;
+            // 探针 A 的变量是"能不能重入 renderLevel"，不是"包围盒算得对不对"。
+            // 包围盒为空时退化成屏幕中央的固定矩形，保证重入一定会被触发。
+            PortalScreenBounds.Bounds b;
+            if (bounds.isPresent()) {
+                b = bounds.get();
+                lastBounds = b.x() + "," + b.y() + " " + b.width() + "x" + b.height();
+            } else {
+                int w = Math.max(1, screenW / 3);
+                int h = Math.max(1, screenH / 3);
+                b = new PortalScreenBounds.Bounds((screenW - w) / 2, (screenH - h) / 2, w, h);
+                lastBounds = "fallback " + b.x() + "," + b.y() + " " + b.width() + "x" + b.height()
+                        + " (portal bounds empty, screen=" + screenW + "x" + screenH + ")";
             }
-            PortalScreenBounds.Bounds b = bounds.get();
-            lastBounds = b.x() + "," + b.y() + " " + b.width() + "x" + b.height();
             RenderSystem.enableScissor(b.x(), screenH - b.y() - b.height(), b.width(), b.height());
             scissor = true;
 

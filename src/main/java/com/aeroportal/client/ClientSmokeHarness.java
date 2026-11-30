@@ -199,7 +199,8 @@ public final class ClientSmokeHarness {
             throw new IllegalStateException("reentrant render failed: " + PortalRenderHook.lastFailure);
         }
         if (PortalRenderHook.reentrantRenders <= 0) {
-            throw new IllegalStateException("reentrant renderLevel never succeeded");
+            throw new IllegalStateException("reentrant renderLevel never succeeded, bounds="
+                    + PortalRenderHook.lastBounds);
         }
         LOGGER.info("camera ok at {}, frames={}, reentrant={}",
                 virtual.position(), PortalRenderHook.framesWithPortals, PortalRenderHook.reentrantRenders);
