@@ -107,6 +107,7 @@ public final class ClientSmokeHarness {
             return;
         }
         try {
+            verifyPillar(minecraft);
             runAssertions(minecraft);
             List<PortalLink> links = ClientPortalCache.links();
             Files.writeString(MARKER, "ok links=" + links.size()
@@ -125,15 +126,29 @@ public final class ClientSmokeHarness {
         }
     }
 
-    /** 只认同维度的门：冒烟场景固定用这一扇，避免"最近"随门数量漂移。 */
+    /**
+     * 冒烟场景要用的那扇门：同维度 + 离玩家最近。
+     *
+     * <p>只按"同维度"取第一个会选到存档里遗留的测试门（几百万格外），
+     * 于是区块订阅拿不到数据、断言也对着错的门；加上"最近"这一条才是确定性的。
+     */
     private static PortalLink sameDimensionLink(Minecraft minecraft) {
         var dim = minecraft.level.dimension();
+        var pos = minecraft.player.position();
+        PortalLink best = null;
+        double bestDistance = Double.MAX_VALUE;
         for (PortalLink candidate : ClientPortalCache.links()) {
-            if (candidate.dimA().equals(dim) && candidate.dimB().equals(dim)) {
-                return candidate;
+            if (!candidate.dimA().equals(dim) || !candidate.dimB().equals(dim)) {
+                continue;
+            }
+            PortalGeometry g = candidate.a().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
+            double d = g.origin().distance(pos.x, pos.y, pos.z);
+            if (d < bestDistance) {
+                bestDistance = d;
+                best = candidate;
             }
         }
-        return null;
+        return best;
     }
 
     /** 订阅同维度那扇门的目标侧区块。 */
