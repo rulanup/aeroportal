@@ -115,7 +115,8 @@ public final class PortalRenderHook {
 
             // 跨维度：用服务端下发的高度场把对侧地形画出来
             if (!link.dimB().equals(minecraft.level.dimension())) {
-                drawRemoteTerrain(consumer, matrix, link);
+                PortalGeometry mirrorGeometry = link.b().resolve(space -> Optional.of(Pose.IDENTITY));
+                drawRemoteTerrain(consumer, matrix, link, geometry, mirrorGeometry);
             }
             if (first == null) {
                 first = geometry;
@@ -279,30 +280,55 @@ public final class PortalRenderHook {
      * <p>绕开 ClientLevel（它强制要求 ClientPacketListener），代价是没有真实光照与方块细节，
      * 先拿到「透视里确实是对侧地形」这个可验证结果。
      */
-    private static void drawRemoteTerrain(VertexConsumer consumer, Matrix4f matrix, PortalLink link) {
+    private static void drawRemoteTerrain(VertexConsumer consumer, Matrix4f matrix, PortalLink link,
+                                          PortalGeometry portalA, PortalGeometry portalB) {
         RemoteTerrainCache.Terrain terrain = RemoteTerrainCache.get(link.dimB().location().toString());
         if (terrain == null || terrain.heights().length == 0) {
             return;
         }
         int size = terrain.size();
         boolean drew = false;
+
+        // 把 B 维度的顶点映射回 A 维度：玩家在 A 侧看到的，正是 B 侧几何经逆镜像后的样子
+        Vector3d[] corners = new Vector3d[4];
         for (int i = 0; i < size; i++) {
             for (int j = 0; j < size; j++) {
                 int h = terrain.heights()[i * size + j];
-                float x = terrain.baseX() + i;
-                float y = terrain.baseY() + h + 1.0f;
-                float z = terrain.baseZ() + j;
+                double bx = terrain.baseX() + i;
+                double by = terrain.baseY() + h + 1.0;
+                double bz = terrain.baseZ() + j;
+                corners[0] = mapToSource(portalA, portalB, bx, by, bz);
+                corners[1] = mapToSource(portalA, portalB, bx + 1, by, bz);
+                corners[2] = mapToSource(portalA, portalB, bx + 1, by, bz + 1);
+                corners[3] = mapToSource(portalA, portalB, bx, by, bz + 1);
+                if (corners[0] == null || corners[1] == null || corners[2] == null || corners[3] == null) {
+                    continue;
+                }
                 float shade = 0.35f + Math.min(0.65f, Math.max(0f, h / 40.0f));
                 float[] c = new float[]{0.15f, shade * 0.6f, 1.0f};
-                line(consumer, matrix, x, y, z, x + 1, y, z, 0, 1, 0, c);
-                line(consumer, matrix, x + 1, y, z, x + 1, y, z + 1, 0, 1, 0, c);
-                line(consumer, matrix, x + 1, y, z + 1, x, y, z + 1, 0, 1, 0, c);
-                line(consumer, matrix, x, y, z + 1, x, y, z, 0, 1, 0, c);
+                for (int k = 0; k < 4; k++) {
+                    Vector3d p1 = corners[k];
+                    Vector3d p2 = corners[(k + 1) % 4];
+                    line(consumer, matrix,
+                            (float) p1.x, (float) p1.y, (float) p1.z,
+                            (float) p2.x, (float) p2.y, (float) p2.z,
+                            0, 1, 0, c);
+                }
                 drew = true;
             }
         }
         if (drew) {
             crossDimensionFrames++;
+        }
+    }
+
+    /** B 维度坐标 -> A 维度坐标（PortalTransform 的逆变换）。 */
+    private static Vector3d mapToSource(PortalGeometry portalA, PortalGeometry portalB,
+                                        double x, double y, double z) {
+        try {
+            return PortalTransform.mapPosition(portalB, portalA, new Vector3d(x, y, z));
+        } catch (Throwable t) {
+            return null;
         }
     }
 
