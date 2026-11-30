@@ -87,11 +87,17 @@ public class AeroPortals {
         // 再建一条跨维度门：A 在主世界，B 在下界（用于验证跨维度地形渲染）
         var nether = player.server.getLevel(net.minecraft.world.level.Level.NETHER);
         if (nether != null) {
+            // 下界那侧必须建在下界地表高度：刚性映射保持 Y，建在玩家 Y 上会对着基岩以下的空气
+            int nx = (int) Math.floor(origin.x);
+            int nz = (int) Math.floor(origin.z);
+            int surfaceY = nether.getHeight(
+                    net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, nx, nz);
+            Vector3d netherOrigin = new Vector3d(origin.x, surfaceY, origin.z);
             links.create(
                     PortalEndpoint.world(origin, axisW, axisH, 2, 3),
-                    PortalEndpoint.world(bOrigin, axisW, axisH, 2, 3),
+                    PortalEndpoint.world(netherOrigin, axisW, axisH, 2, 3),
                     player.level().dimension(), nether.dimension());
-            LOGGER.info("{} created cross-dimension smoke portal", MODID);
+            LOGGER.info("{} created cross-dimension smoke portal (nether y={})", MODID, surfaceY);
         }
 
         // 客户端 setPos/setYRot 会被服务端同步覆盖，所以位置必须在这里定
