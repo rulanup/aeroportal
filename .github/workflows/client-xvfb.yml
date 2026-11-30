@@ -60,7 +60,7 @@ jobs:
         run: |
           set -o pipefail
           timeout 600 xvfb-run -a -s "-screen 0 1280x720x24" \
-            ./gradlew runClient -PquickPlay=smoke --console=plain 2>&1 | tee client-console.log || true
+            ./gradlew runClient -PquickPlay=smoke -PobliqueOff --console=plain 2>&1 | tee client-console.log || true
 
           echo "--- markers ---"
           ls -la run/aeroportal-smoke-*.txt 2>/dev/null || true

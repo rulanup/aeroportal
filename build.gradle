@@ -35,6 +35,10 @@ neoForge {
             if (project.hasProperty('quickPlay')) {
                 programArguments.addAll('--quickPlaySingleplayer', project.property('quickPlay').toString())
             }
+            // 单变量实验开关：./gradlew runClient -PobliqueOff
+            if (project.hasProperty('obliqueOff')) {
+                jvmArguments.add('-Daeroportal.oblique=false')
+            }
         }
         server {
             server()

@@ -175,7 +175,11 @@ public final class PortalRenderHook {
             try {
                 Quaternionf viewRotation = new Quaternionf(camera.rotation()).conjugate();
                 Matrix4f view = new Matrix4f().rotation(viewRotation);
-                Matrix4f projection = obliqueProjection(event, mirrorTarget, virtual, viewRotation);
+                // 单变量验证：系统属性 -Daeroportal.oblique=false 时关闭斜裁剪
+                boolean useOblique = !"false".equals(System.getProperty("aeroportal.oblique"));
+                Matrix4f projection = useOblique
+                        ? obliqueProjection(event, mirrorTarget, virtual, viewRotation)
+                        : new Matrix4f(event.getProjectionMatrix());
                 minecraft.levelRenderer.renderLevel(
                         event.getPartialTick(),
                         false,
