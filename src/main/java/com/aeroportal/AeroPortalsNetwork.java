@@ -1,7 +1,16 @@
 package com.aeroportal;
 
 import com.aeroportal.client.ClientPortalCache;
+import com.aeroportal.net.PortalChunkPayload;
 import com.aeroportal.net.PortalLinkSyncPayload;
+import com.aeroportal.net.PortalViewSubscribePayload;
+import com.aeroportal.client.RemoteChunkStorage;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.chunk.storage.ChunkSerializer;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.api.distmarker.Dist;
@@ -24,6 +33,55 @@ public final class AeroPortalsNetwork {
         registrar.playToClient(PortalLinkSyncPayload.TYPE, PortalLinkSyncPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(
                         () -> ClientPortalCache.setSynced(payload.links())));
+
+        registrar.playToClient(PortalChunkPayload.TYPE, PortalChunkPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> {
+                    RemoteChunkStorage.put(payload.dimension(), payload.chunkX(), payload.chunkZ(), payload.data());
+                }));
+
+        registrar.playToServer(PortalViewSubscribePayload.TYPE, PortalViewSubscribePayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof net.minecraft.server.level.ServerPlayer serverPlayer) {
+                        handleSubscribe(payload, serverPlayer);
+                    }
+                }));
+    }
+
+    /** 客户端订阅某扇门的目标侧区块：把目标维度半径内的区块序列化发过去。 */
+    private static void handleSubscribe(PortalViewSubscribePayload payload, net.minecraft.server.level.ServerPlayer player) {
+        var links = AeroPortals.links();
+        if (links == null) {
+            return;
+        }
+        var maybeLink = links.get(payload.portalId());
+        if (maybeLink.isEmpty()) {
+            return;
+        }
+        var link = maybeLink.get();
+        ServerLevel target = player.server.getLevel(link.dimB());
+        if (target == null) {
+            return;
+        }
+        // 目标端点的中心位置
+        var endpoint = link.b();
+        var origin = endpoint.localOrigin();
+        ChunkPos center = new ChunkPos((int) (origin.x / 16.0), (int) (origin.z / 16.0));
+        int radius = Math.max(1, Math.min(16, payload.radiusChunks()));
+        int sent = 0;
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                ChunkAccess chunk = target.getChunk(center.x + dx, center.z + dz, ChunkStatus.FULL, false);
+                if (chunk == null) {
+                    continue;
+                }
+                CompoundTag tag = ChunkSerializer.write(target, chunk);
+                PacketDistributor.sendToPlayer(player, new PortalChunkPayload(
+                        link.dimB().location().toString(), center.x + dx, center.z + dz, tag));
+                sent++;
+            }
+        }
+        com.aeroportal.AeroPortals.LOGGER.info("sent {} chunks for portal {} in {}",
+                sent, link.id(), link.dimB().location());
     }
 
     /** 把当前所有门同步给一名玩家。 */

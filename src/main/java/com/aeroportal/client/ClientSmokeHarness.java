@@ -98,6 +98,7 @@ public final class ClientSmokeHarness {
         ticks++;
         if (ticks == PILLAR_AT_TICK) {
             placePillar(minecraft);
+            subscribeToNearestPortal(minecraft);
         }
         if (ticks < ASSERT_AT_TICK) {
             return;
@@ -109,11 +110,35 @@ public final class ClientSmokeHarness {
                     + " synced=" + ClientPortalCache.syncedCount()
                     + " bounds=" + PortalRenderHook.lastBounds
                     + " frames=" + PortalRenderHook.framesWithPortals
-                    + " reentrant=" + PortalRenderHook.reentrantRenders);
+                    + " reentrant=" + PortalRenderHook.reentrantRenders
+                    + " remoteChunks=" + RemoteChunkStorage.size());
             finish(minecraft, null);
         } catch (Throwable t) {
             finish(minecraft, t);
         }
+    }
+
+    /** 订阅最近那扇门的目标侧区块：验证跨维度数据链路。 */
+    private static void subscribeToNearestPortal(Minecraft minecraft) {
+        List<PortalLink> links = ClientPortalCache.links();
+        if (links.isEmpty()) {
+            LOGGER.warn("no portal to subscribe to");
+            return;
+        }
+        PortalLink nearest = links.get(0);
+        double best = Double.MAX_VALUE;
+        var pos = minecraft.player.position();
+        for (PortalLink candidate : links) {
+            PortalGeometry g = candidate.a().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
+            double d = g.origin().distance(pos.x, pos.y, pos.z);
+            if (d < best) {
+                best = d;
+                nearest = candidate;
+            }
+        }
+        net.neoforged.neoforge.network.PacketDistributor.sendToServer(
+                new com.aeroportal.net.PortalViewSubscribePayload(nearest.id(), 2));
+        LOGGER.info("subscribed to portal {} (dist={})", nearest.id(), best);
     }
 
     /** 把玩家搬到门的正前方（门可能由服务端创建在任何位置）。 */
@@ -247,7 +272,12 @@ public final class ClientSmokeHarness {
                 }
             }
         }
-        LOGGER.info("pixels inside={} outside={} anchor={}", inside, outside, new Vector3d(ga.origin().x, ga.origin().y, ga.origin().z));
+        if (RemoteChunkStorage.size() <= 0) {
+            throw new IllegalStateException("no remote chunks received");
+        }
+        LOGGER.info("pixels inside={} outside={} remoteChunks={} anchor={}",
+                inside, outside, RemoteChunkStorage.size(),
+                new Vector3d(ga.origin().x, ga.origin().y, ga.origin().z));
         if (inside < 20) {
             throw new IllegalStateException("no magenta pixels inside portal rect: inside=" + inside
                     + " outside=" + outside + " rect=" + rect);

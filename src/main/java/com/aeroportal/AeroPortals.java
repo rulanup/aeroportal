@@ -24,7 +24,7 @@ import org.slf4j.Logger;
 public class AeroPortals {
 
     public static final String MODID = "aeroportal";
-    private static final Logger LOGGER = LogUtils.getLogger();
+    public static final Logger LOGGER = LogUtils.getLogger();
 
     private static PortalLinkManager links;
 
