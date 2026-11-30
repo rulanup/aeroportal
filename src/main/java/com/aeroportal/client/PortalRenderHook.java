@@ -322,14 +322,10 @@ public final class PortalRenderHook {
         }
     }
 
-    /** B 维度坐标 -> A 维度坐标（PortalTransform 的逆变换）。 */
+    /** B 维度坐标 -> A 维度坐标（PortalTransform 的逆变换，见 RemoteTerrainMath）。 */
     private static Vector3d mapToSource(PortalGeometry portalA, PortalGeometry portalB,
                                         double x, double y, double z) {
-        try {
-            return PortalTransform.mapPosition(portalB, portalA, new Vector3d(x, y, z));
-        } catch (Throwable t) {
-            return null;
-        }
+        return RemoteTerrainMath.toSourceFrame(portalA, portalB, x, y, z);
     }
 
     /** 画门框：四条边，用 lines 渲染类型。 */
