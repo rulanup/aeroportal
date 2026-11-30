@@ -1,0 +1,64 @@
+package com.aeroportal.portal;
+
+import org.joml.Vector3d;
+
+/**
+ * 门的一侧在世界（或某个刚体坐标系）中的矩形几何。
+ *
+ * <p>局部坐标定义为 {@code (u, v, d)}：{@code u} 沿 {@code axisW}，{@code v} 沿 {@code axisH}，
+ * {@code d} 为沿法向的有符号距离。法向 {@code axisW × axisH} 指向"进入侧"。
+ *
+ * <p>不变量：{@code axisW} 与 {@code axisH} 必须已归一化且互相垂直；{@code width}/{@code height} 为正。
+ */
+public record PortalGeometry(Vector3d origin, Vector3d axisW, Vector3d axisH, double width, double height) {
+
+    private static final double EPS = 1e-6;
+
+    public PortalGeometry {
+        if (Math.abs(axisW.length() - 1.0) > EPS) {
+            throw new IllegalArgumentException("axisW must be normalized, got length " + axisW.length());
+        }
+        if (Math.abs(axisH.length() - 1.0) > EPS) {
+            throw new IllegalArgumentException("axisH must be normalized, got length " + axisH.length());
+        }
+        if (Math.abs(axisW.dot(axisH)) > EPS) {
+            throw new IllegalArgumentException("axisW and axisH must be orthogonal, got dot " + axisW.dot(axisH));
+        }
+        if (width <= 0 || height <= 0) {
+            throw new IllegalArgumentException("width/height must be positive");
+        }
+        // 防御性拷贝：记录组件是可变对象
+        origin = new Vector3d(origin);
+        axisW = new Vector3d(axisW);
+        axisH = new Vector3d(axisH);
+    }
+
+    /** 单位法向，指向进入侧。每次返回新对象，避免调用方改动内部状态。 */
+    public Vector3d normal() {
+        return new Vector3d(axisW).cross(axisH, new Vector3d()).normalize();
+    }
+
+    /** 点沿法向的有符号距离：进入侧为正，背面为负。 */
+    public double signedDistance(Vector3d p) {
+        return new Vector3d(p).sub(origin).dot(normal());
+    }
+
+    /** 世界点 → 局部坐标 {@code (u, v, d)}。 */
+    public Vector3d toLocal(Vector3d p) {
+        Vector3d rel = new Vector3d(p).sub(origin);
+        return new Vector3d(rel.dot(axisW), rel.dot(axisH), rel.dot(normal()));
+    }
+
+    /** 局部坐标 {@code (u, v, d)} → 世界点。 */
+    public Vector3d fromLocal(Vector3d local) {
+        return new Vector3d(origin)
+                .fma(local.x, axisW)
+                .fma(local.y, axisH)
+                .fma(local.z, normal());
+    }
+
+    /** 局部 {@code (u, v)} 是否落在门面矩形内（含边界）。 */
+    public boolean containsLocal(double u, double v) {
+        return u >= 0.0 && u <= width && v >= 0.0 && v <= height;
+    }
+}

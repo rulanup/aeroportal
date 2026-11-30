@@ -12,4 +12,4 @@ try {
 } finally { Pop-Location }
 ssh $Remote "mkdir -p ~/$RemoteDir"
 scp -q $tgz "${Remote}:~/$RemoteDir/src.tgz"
-ssh $Remote "cd ~/$RemoteDir && tar -xzf src.tgz && rm -f src.tgz && echo '--- synced ---' && ls"
+ssh $Remote "cd ~/$RemoteDir && tar -xzf src.tgz && rm -f src.tgz && chmod +x gradlew && echo '--- synced ---' && ls"
