@@ -97,6 +97,7 @@ public final class ClientSmokeHarness {
 
         ticks++;
         if (ticks == PILLAR_AT_TICK) {
+            positionPlayerAtPortal(minecraft);
             placePillar(minecraft);
         }
         if (ticks < ASSERT_AT_TICK) {
@@ -114,6 +115,28 @@ public final class ClientSmokeHarness {
         } catch (Throwable t) {
             finish(minecraft, t);
         }
+    }
+
+    /** 把玩家搬到门的正前方（门可能由服务端创建在任何位置）。 */
+    private static void positionPlayerAtPortal(Minecraft minecraft) {
+        List<PortalLink> links = ClientPortalCache.links();
+        if (links.isEmpty()) {
+            LOGGER.warn("no portal to position against yet");
+            return;
+        }
+        PortalGeometry g = links.get(0).a().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
+        Vector3d n = g.normal();
+        Vector3d eye = new Vector3d(g.origin())
+                .fma(1.0, g.axisW())
+                .fma(1.0, g.axisH())
+                .fma(4.0, n);
+        Vector3d fwd = new Vector3d(n).negate();
+        float yaw = (float) Math.toDegrees(Math.atan2(-fwd.x, fwd.z));
+        minecraft.player.setPos(eye.x, eye.y - 1.62, eye.z);
+        minecraft.player.setYRot(yaw);
+        minecraft.player.setXRot(0.0f);
+        minecraft.player.setOldPosAndRot();
+        LOGGER.info("player moved to portal front at ({},{},{}) yaw={}", eye.x, eye.y, eye.z, yaw);
     }
 
     /** 在玩家背后 25 格落地摆一座洋红塔：主相机看不到，镜像相机（透过门看）看得到。 */

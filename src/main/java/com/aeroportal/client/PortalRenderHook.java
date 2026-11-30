@@ -56,6 +56,8 @@ public final class PortalRenderHook {
 
     private static boolean rendering;
     private static boolean reentrancySupported = true;
+    /** 门到相机的最大渲染距离（方块）。 */
+    private static final double MAX_RENDER_DISTANCE = 128.0;
     private static final boolean PORTAL_VIEW_ENABLED =
             !"false".equals(System.getProperty("aeroportal.portalView"));
 
@@ -98,6 +100,10 @@ public final class PortalRenderHook {
             double distanceToPlane = Math.abs(geometry.signedDistance(
                     new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z)));
             if (distanceToPlane < 0.75) {
+                continue;
+            }
+            // 距离过远的门不渲染：虚拟相机坐标会爆掉，软光栅会挂死
+            if (geometry.origin().distance(cameraPos.x, cameraPos.y, cameraPos.z) > MAX_RENDER_DISTANCE) {
                 continue;
             }
             PortalGeometry mirror = link.b().resolve(space -> Optional.of(Pose.IDENTITY));
