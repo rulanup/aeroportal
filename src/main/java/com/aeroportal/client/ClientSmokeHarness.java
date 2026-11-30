@@ -11,6 +11,8 @@ import java.util.UUID;
 import java.io.File;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
+import net.minecraft.world.level.block.Blocks;
+import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.AccessibilityOnboardingScreen;
@@ -148,7 +150,22 @@ public final class ClientSmokeHarness {
 
         link = new PortalLink(UUID.randomUUID(), a, b, minecraft.level.dimension(), minecraft.level.dimension());
         ClientPortalCache.add(link);
-        LOGGER.info("registered test portal at {} center={}", origin, center);
+
+        // 在玩家背后立一座红色塔：主相机看不到，但镜像相机（透过门看）能看到
+        var behind = eye.subtract(flat.scale(12.0));
+        int placed = 0;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                for (int dy = 0; dy < 4; dy++) {
+                    var pos = net.minecraft.core.BlockPos.containing(
+                            behind.x + dx, behind.y + dy, behind.z + dz);
+                    if (minecraft.level.setBlockAndUpdate(pos, Blocks.RED_CONCRETE.defaultBlockState())) {
+                        placed++;
+                    }
+                }
+            }
+        }
+        LOGGER.info("registered test portal at {} center={} pillarBlocks={}", origin, center, placed);
     }
 
     private static void finish(Minecraft minecraft, Throwable failure) {
@@ -219,6 +236,44 @@ public final class ClientSmokeHarness {
             LOGGER.info("screenshot written");
         } catch (Throwable t) {
             LOGGER.warn("screenshot failed", t);
+        }
+
+        // 像素断言：红色塔只应出现在门框内
+        PortalScreenBounds.Bounds rect = PortalRenderHook.lastBoundsRect;
+        if (rect == null) {
+            throw new IllegalStateException("no scissor rect recorded");
+        }
+        int inside = 0;
+        int outside = 0;
+        try (NativeImage image = Screenshot.takeScreenshot(minecraft.getMainRenderTarget())) {
+            int w = image.getWidth();
+            int h = image.getHeight();
+            for (int y = 0; y < h; y += 2) {
+                for (int x = 0; x < w; x += 2) {
+                    int argb = image.getPixelRGBA(x, y);
+                    int r = (argb) & 0xFF;
+                    int g = (argb >> 8) & 0xFF;
+                    int b2 = (argb >> 16) & 0xFF;
+                    if (r > 120 && g < 90 && b2 < 90) {
+                        int screenY = h - 1 - y;
+                        boolean inRect = x >= rect.x() && x < rect.x() + rect.width()
+                                && screenY >= rect.y() && screenY < rect.y() + rect.height();
+                        if (inRect) {
+                            inside++;
+                        } else {
+                            outside++;
+                        }
+                    }
+                }
+            }
+        }
+        LOGGER.info("pixels: inside={} outside={}", inside, outside);
+        if (inside < 20) {
+            throw new IllegalStateException("no red pillar visible inside portal rect: inside=" + inside
+                    + " outside=" + outside + " rect=" + rect);
+        }
+        if (outside > 0) {
+            throw new IllegalStateException("red pillar leaked outside portal rect: outside=" + outside);
         }
     }
 }

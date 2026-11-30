@@ -51,6 +51,8 @@ public final class PortalRenderHook {
     public static volatile int lastLinkCount;
     /** 最近一次虚拟相机姿态（诊断用）。 */
     public static volatile String lastCamera = "none";
+    /** 最近一次 scissor 矩形（像素断言用）。 */
+    public static volatile PortalScreenBounds.Bounds lastBoundsRect;
 
     private static boolean rendering;
     private static boolean reentrancySupported = true;
@@ -139,6 +141,7 @@ public final class PortalRenderHook {
                         + " (portal bounds empty, screen=" + screenW + "x" + screenH + ")";
             }
 
+            lastBoundsRect = b;
             RenderSystem.enableScissor(b.x(), screenH - b.y() - b.height(), b.width(), b.height());
             scissor = true;
 
