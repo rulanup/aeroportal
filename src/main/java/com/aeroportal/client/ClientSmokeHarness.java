@@ -3,15 +3,18 @@ package com.aeroportal.client;
 import com.aeroportal.AeroPortals;
 import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.PortalGeometry;
+import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.Pose;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.AccessibilityOnboardingScreen;
 import net.minecraft.client.gui.screens.ConfirmScreen;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.Level;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -25,11 +28,8 @@ import org.slf4j.LoggerFactory;
 /**
  * 无头客户端冒烟：环境变量 {@code AEROPORTAL_SMOKE=1} 打开。
  *
- * <p>两个职责：
- * <ul>
- *   <li>自动点掉阻塞式 ConfirmScreen（GameTest 世界带实验性标志，quickPlay 会被警告弹窗卡住）；</li>
- *   <li>进入世界后跑固定步数的断言，写标记并主动退出——CI 不能靠超时结束进程。</li>
- * </ul>
+ * <p>职责：清掉阻塞式界面、注入一对测试门、断言相机数学与渲染挂载点真的被执行到，
+ * 然后写标记并主动退出——CI 不能靠超时结束进程。
  */
 @EventBusSubscriber(modid = AeroPortals.MODID, value = Dist.CLIENT)
 public final class ClientSmokeHarness {
@@ -37,12 +37,14 @@ public final class ClientSmokeHarness {
     private static final Logger LOGGER = LoggerFactory.getLogger("aeroportal-smoke");
     private static final Path MARKER = Path.of("aeroportal-smoke-success.txt");
     private static final Path FAILURE = Path.of("aeroportal-smoke-failure.txt");
+    private static final int SETUP_AT_TICK = 20;
     private static final int ASSERT_AT_TICK = 60;
     private static final int GIVE_UP_AT_TICK = 2400;
 
     private static int ticks;
     private static int idleTicks;
     private static boolean finished;
+    private static PortalLink link;
 
     private ClientSmokeHarness() {
     }
@@ -58,7 +60,6 @@ public final class ClientSmokeHarness {
             return;
         }
         if (event.getScreen() instanceof AccessibilityOnboardingScreen onboarding) {
-            // 首次启动的无障碍引导页会拦住 --quickPlaySingleplayer
             LOGGER.info("closing accessibility onboarding screen");
             onboarding.onClose();
             return;
@@ -96,16 +97,36 @@ public final class ClientSmokeHarness {
         }
 
         ticks++;
+        if (ticks == SETUP_AT_TICK) {
+            setupPortal(minecraft);
+        }
         if (ticks < ASSERT_AT_TICK) {
             return;
         }
         try {
             runAssertions(minecraft);
-            Files.writeString(MARKER, "ok level=" + minecraft.level.dimension().location() + " ticks=" + ticks);
+            Files.writeString(MARKER, "ok level=" + minecraft.level.dimension().location()
+                    + " ticks=" + ticks
+                    + " renderedFrames=" + PortalRenderHook.framesWithPortals
+                    + " lastFramePortals=" + PortalRenderHook.lastFramePortals);
             finish(minecraft, null);
         } catch (Throwable t) {
             finish(minecraft, t);
         }
+    }
+
+    private static void setupPortal(Minecraft minecraft) {
+        BlockPos base = minecraft.player.blockPosition();
+        Vector3d origin = new Vector3d(base.getX() + 2, base.getY() + 1, base.getZ());
+        // JOML 的 add 是原地修改，必须复制后再偏移
+        Vector3d bOrigin = new Vector3d(origin).add(8, 0, 0);
+
+        PortalEndpoint a = PortalEndpoint.world(origin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        PortalEndpoint b = PortalEndpoint.world(bOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+
+        link = new PortalLink(UUID.randomUUID(), a, b, minecraft.level.dimension(), minecraft.level.dimension());
+        ClientPortalCache.add(link);
+        LOGGER.info("registered test portal at {}", origin);
     }
 
     private static void finish(Minecraft minecraft, Throwable failure) {
@@ -124,27 +145,27 @@ public final class ClientSmokeHarness {
     }
 
     private static void runAssertions(Minecraft minecraft) {
-        BlockPos base = minecraft.player.blockPosition();
-        Vector3d origin = new Vector3d(base.getX(), base.getY(), base.getZ());
+        if (link == null) {
+            throw new IllegalStateException("portal was not registered");
+        }
+        PortalGeometry ga = link.a().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
+        PortalGeometry gb = link.b().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
 
-        PortalEndpoint a = PortalEndpoint.world(origin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
-        // JOML 的 add 是原地修改，必须复制后再偏移，否则 origin 自己也变了
-        Vector3d bOrigin = new Vector3d(origin).add(8, 0, 0);
-        PortalEndpoint b = PortalEndpoint.world(bOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
-
-        PortalGeometry ga = a.resolve(space -> java.util.Optional.empty());
-        PortalGeometry gb = b.resolve(space -> java.util.Optional.empty());
-
-        Pose cam = new Pose(new Vector3d(origin.x + 1, origin.y + 1, origin.z + 2), new Quaterniond());
+        Pose cam = new Pose(new Vector3d(ga.origin().x + 1, ga.origin().y + 1, ga.origin().z + 2), new Quaterniond());
         Pose virtual = PortalCameraMath.virtualCamera(ga, gb, cam);
         if (virtual == null) {
             throw new IllegalStateException("virtual camera was rejected");
         }
-        if (Math.abs(virtual.position().x - (origin.x + 8 + 1)) > 1e-6) {
+        if (Math.abs(virtual.position().x - (ga.origin().x + 8 + 1)) > 1e-6) {
             throw new IllegalStateException("virtual camera x mismatch: " + virtual.position());
         }
 
         PortalScreenBounds.compute(new org.joml.Matrix4f(), ga, 1280, 720);
-        LOGGER.info("camera ok at {}", virtual.position());
+
+        // 渲染挂载点必须真的在客户端里被调用过
+        if (PortalRenderHook.framesWithPortals <= 0) {
+            throw new IllegalStateException("render hook never drew a portal frame");
+        }
+        LOGGER.info("camera ok at {}, rendered frames={}", virtual.position(), PortalRenderHook.framesWithPortals);
     }
 }
