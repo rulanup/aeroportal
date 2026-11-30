@@ -115,7 +115,9 @@ public final class ClientSmokeHarness {
                     + " frames=" + PortalRenderHook.framesWithPortals
                     + " reentrant=" + PortalRenderHook.reentrantRenders
                     + " remoteChunks=" + RemoteChunkStorage.size()
-                    + " remoteLevel=" + RemoteLevelCache.lastResult);
+                    + " remoteLevel=" + RemoteLevelCache.lastResult
+                    + " terrain=" + RemoteTerrainCache.size()
+                    + " crossDimFrames=" + PortalRenderHook.crossDimensionFrames);
             finish(minecraft, null);
         } catch (Throwable t) {
             finish(minecraft, t);
@@ -140,9 +142,11 @@ public final class ClientSmokeHarness {
                 nearest = candidate;
             }
         }
-        net.neoforged.neoforge.network.PacketDistributor.sendToServer(
-                new com.aeroportal.net.PortalViewSubscribePayload(nearest.id(), 2));
-        LOGGER.info("subscribed to portal {} (dist={})", nearest.id(), best);
+        for (PortalLink candidate : links) {
+            net.neoforged.neoforge.network.PacketDistributor.sendToServer(
+                    new com.aeroportal.net.PortalViewSubscribePayload(candidate.id(), 2));
+        }
+        LOGGER.info("subscribed to {} portals (nearest dist={})", links.size(), best);
     }
 
     /** 把玩家搬到门的正前方（门可能由服务端创建在任何位置）。 */
@@ -278,6 +282,12 @@ public final class ClientSmokeHarness {
         }
         if (RemoteChunkStorage.size() <= 0) {
             throw new IllegalStateException("no remote chunks received");
+        }
+        if (RemoteTerrainCache.size() <= 0) {
+            throw new IllegalStateException("no remote terrain received");
+        }
+        if (PortalRenderHook.crossDimensionFrames <= 0) {
+            throw new IllegalStateException("cross-dimension terrain never rendered");
         }
         LOGGER.info("pixels inside={} outside={} remoteChunks={} anchor={}",
                 inside, outside, RemoteChunkStorage.size(),

@@ -49,6 +49,8 @@ public final class PortalRenderHook {
     public static volatile String lastBounds;
     /** 最近一帧缓存里的门数量（诊断双四边形用）。 */
     public static volatile int lastLinkCount;
+    /** 跨维度地形渲染的帧数（探针指标）。 */
+    public static volatile int crossDimensionFrames;
     /** 最近一次虚拟相机姿态（诊断用）。 */
     public static volatile String lastCamera = "none";
     /** 最近一次 scissor 矩形（像素断言用）。 */
@@ -110,6 +112,11 @@ public final class PortalRenderHook {
             // 只画门框描边：门面本身由透视渲染填充
             float[] color = drawn == 0 ? new float[]{0.35f, 0.85f, 1.0f} : new float[]{1.0f, 0.35f, 0.35f};
             drawOutline(consumer, matrix, geometry, color);
+
+            // 跨维度：用服务端下发的高度场把对侧地形画出来
+            if (!link.dimB().equals(minecraft.level.dimension())) {
+                drawRemoteTerrain(consumer, matrix, link);
+            }
             if (first == null) {
                 first = geometry;
                 firstMirror = mirror;
@@ -264,6 +271,39 @@ public final class PortalRenderHook {
         double d = -normal.dot(point);
         return ObliqueProjection.apply(projection,
                 new Vector4f((float) normal.x, (float) normal.y, (float) normal.z, (float) d));
+    }
+
+    /**
+     * 跨维度地形：把服务端下发的高度场画成网格。
+     *
+     * <p>绕开 ClientLevel（它强制要求 ClientPacketListener），代价是没有真实光照与方块细节，
+     * 先拿到「透视里确实是对侧地形」这个可验证结果。
+     */
+    private static void drawRemoteTerrain(VertexConsumer consumer, Matrix4f matrix, PortalLink link) {
+        RemoteTerrainCache.Terrain terrain = RemoteTerrainCache.get(link.dimB().location().toString());
+        if (terrain == null || terrain.heights().length == 0) {
+            return;
+        }
+        int size = terrain.size();
+        boolean drew = false;
+        for (int i = 0; i < size; i++) {
+            for (int j = 0; j < size; j++) {
+                int h = terrain.heights()[i * size + j];
+                float x = terrain.baseX() + i;
+                float y = terrain.baseY() + h + 1.0f;
+                float z = terrain.baseZ() + j;
+                float shade = 0.35f + Math.min(0.65f, Math.max(0f, h / 40.0f));
+                float[] c = new float[]{0.15f, shade * 0.6f, 1.0f};
+                line(consumer, matrix, x, y, z, x + 1, y, z, 0, 1, 0, c);
+                line(consumer, matrix, x + 1, y, z, x + 1, y, z + 1, 0, 1, 0, c);
+                line(consumer, matrix, x + 1, y, z + 1, x, y, z + 1, 0, 1, 0, c);
+                line(consumer, matrix, x, y, z + 1, x, y, z, 0, 1, 0, c);
+                drew = true;
+            }
+        }
+        if (drew) {
+            crossDimensionFrames++;
+        }
     }
 
     /** 画门框：四条边，用 lines 渲染类型。 */

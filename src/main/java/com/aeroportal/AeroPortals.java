@@ -84,6 +84,16 @@ public class AeroPortals {
                 PortalEndpoint.world(bOrigin, axisW, axisH, 2, 3),
                 player.level().dimension(), player.level().dimension());
 
+        // 再建一条跨维度门：A 在主世界，B 在下界（用于验证跨维度地形渲染）
+        var nether = player.server.getLevel(net.minecraft.world.level.Level.NETHER);
+        if (nether != null) {
+            links.create(
+                    PortalEndpoint.world(origin, axisW, axisH, 2, 3),
+                    PortalEndpoint.world(bOrigin, axisW, axisH, 2, 3),
+                    player.level().dimension(), nether.dimension());
+            LOGGER.info("{} created cross-dimension smoke portal", MODID);
+        }
+
         // 客户端 setPos/setYRot 会被服务端同步覆盖，所以位置必须在这里定
         // 相机必须站在门的“进入侧”：沿法向往前 4 格（center 本身在门平面上，距离为 0 会被贴面保护跳过）
         Vector3d camera = new Vector3d(center.x, center.y, center.z).fma(4.0, normal);

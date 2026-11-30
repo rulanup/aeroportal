@@ -2,6 +2,9 @@ package com.aeroportal;
 
 import com.aeroportal.client.ClientPortalCache;
 import com.aeroportal.net.PortalChunkPayload;
+import com.aeroportal.net.PortalTerrainPayload;
+import com.aeroportal.client.RemoteTerrainCache;
+import net.minecraft.world.level.levelgen.Heightmap;
 import com.aeroportal.net.PortalLinkSyncPayload;
 import com.aeroportal.net.PortalViewSubscribePayload;
 import com.aeroportal.client.RemoteChunkStorage;
@@ -38,6 +41,9 @@ public final class AeroPortalsNetwork {
                 (payload, context) -> context.enqueueWork(() -> {
                     RemoteChunkStorage.put(payload.dimension(), payload.chunkX(), payload.chunkZ(), payload.data());
                 }));
+
+        registrar.playToClient(PortalTerrainPayload.TYPE, PortalTerrainPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> RemoteTerrainCache.put(payload)));
 
         registrar.playToServer(PortalViewSubscribePayload.TYPE, PortalViewSubscribePayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() -> {
@@ -80,7 +86,21 @@ public final class AeroPortalsNetwork {
                 sent++;
             }
         }
-        com.aeroportal.AeroPortals.LOGGER.info("sent {} chunks for portal {} in {}",
+        // 高度场：客户端用它把对侧地形画成网格（没有 ClientLevel 也能出画面）
+        int size = 16;
+        int baseX = (int) Math.floor(origin.x) - size / 2;
+        int baseZ = (int) Math.floor(origin.z) - size / 2;
+        byte[] heights = new byte[size * size];
+        for (int i = 0; i < size; i++) {
+            for (int j = 0; j < size; j++) {
+                int h = target.getHeight(Heightmap.Types.WORLD_SURFACE, baseX + i, baseZ + j);
+                heights[i * size + j] = (byte) (h - (int) origin.y);
+            }
+        }
+        PacketDistributor.sendToPlayer(player, new PortalTerrainPayload(
+                link.dimB().location().toString(), baseX, (int) origin.y, baseZ, size, heights));
+
+        com.aeroportal.AeroPortals.LOGGER.info("sent {} chunks + terrain for portal {} in {}",
                 sent, link.id(), link.dimB().location());
     }
 
