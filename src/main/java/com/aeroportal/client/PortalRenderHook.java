@@ -94,6 +94,12 @@ public final class PortalRenderHook {
                 continue;
             }
             PortalGeometry geometry = link.a().resolve(space -> Optional.of(Pose.IDENTITY));
+            // 相机离门面太近（含正好在平面上）时跳过：退化矩阵会让软光栅卡死
+            double distanceToPlane = Math.abs(geometry.signedDistance(
+                    new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z)));
+            if (distanceToPlane < 0.75) {
+                continue;
+            }
             PortalGeometry mirror = link.b().resolve(space -> Optional.of(Pose.IDENTITY));
             // 只画门框描边：门面本身由透视渲染填充
             float[] color = drawn == 0 ? new float[]{0.35f, 0.85f, 1.0f} : new float[]{1.0f, 0.35f, 0.35f};
@@ -143,6 +149,10 @@ public final class PortalRenderHook {
                         + " (portal bounds empty, screen=" + screenW + "x" + screenH + ")";
             }
 
+            if (b.width() <= 0 || b.height() <= 0 || b.width() > screenW || b.height() > screenH) {
+                lastBounds = "rejected " + b.width() + "x" + b.height();
+                return;
+            }
             lastBoundsRect = b;
             RenderSystem.enableScissor(b.x(), screenH - b.y() - b.height(), b.width(), b.height());
             scissor = true;
@@ -178,6 +188,9 @@ public final class PortalRenderHook {
             float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);
             camera.setup(minecraft.level, ghost, true, false, partialTick);
             try {
+                if (!isFinite(camera.getPosition()) || !Float.isFinite(camera.rotation().x)) {
+                    return;
+                }
                 Quaternionf viewRotation = new Quaternionf(camera.rotation()).conjugate();
                 Matrix4f view = new Matrix4f().rotation(viewRotation);
                 // 单变量验证：系统属性 -Daeroportal.oblique=false 时关闭斜裁剪
@@ -248,6 +261,10 @@ public final class PortalRenderHook {
     }
 
     /** 画门框：四条边，用 lines 渲染类型。 */
+    private static boolean isFinite(Vec3 v) {
+        return Double.isFinite(v.x) && Double.isFinite(v.y) && Double.isFinite(v.z);
+    }
+
     private static void drawOutline(VertexConsumer consumer, Matrix4f matrix, PortalGeometry geometry, float[] color) {
         Vector3d o = geometry.origin();
         Vector3d w = geometry.axisW();
