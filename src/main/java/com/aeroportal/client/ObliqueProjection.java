@@ -1,0 +1,48 @@
+package com.aeroportal.client;
+
+import org.joml.Matrix4f;
+import org.joml.Vector4f;
+
+/**
+ * 斜近裁剪面（Lengyel）：把投影矩阵的近平面替换成任意平面，从而裁掉门框外的一切。
+ *
+ * <p>平面用视图空间方程 {@code n·p + d = 0} 表示，保留 {@code n·p + d >= 0} 的一侧。
+ *
+ * <p><b>索引约定</b>：JOML 的字段是 {@code m<col><row>}（m10 是第 0 列第 1 行），
+ * 所以 Lengyel 公式里的 {@code P[row][col]} 对应 JOML 的 {@code m<col><row>}。
+ * 写成 m<row><col> 会让修改落到错误的矩阵元素上，表现为"裁剪完全不生效"。
+ */
+public final class ObliqueProjection {
+
+    private ObliqueProjection() {
+    }
+
+    /** 原地修改并返回 {@code projection}。 */
+    public static Matrix4f apply(Matrix4f projection, Vector4f plane) {
+        float sign = Math.signum(plane.w);
+        if (sign == 0.0f) {
+            sign = 1.0f;
+        }
+
+        // P[2][0]=m02, P[2][1]=m12, P[2][2]=m22, P[3][2]=m23, P[0][0]=m00, P[1][1]=m11
+        Vector4f q = new Vector4f(
+                (sign + projection.m02()) / projection.m00(),
+                (sign + projection.m12()) / projection.m11(),
+                -1.0f,
+                (1.0f + projection.m22()) / projection.m23());
+
+        float dot = plane.x * q.x + plane.y * q.y + plane.z * q.z + plane.w * q.w;
+        if (Math.abs(dot) < 1e-9f) {
+            return projection; // 退化：平面与近平面平行且过原点，保持原样
+        }
+
+        Vector4f c = new Vector4f(plane).mul(2.0f / dot);
+
+        // 第三行 = c - 第四行：P[3][0]=m03, P[3][1]=m13, P[3][2]=m23, P[3][3]=m33
+        projection.m02(c.x - projection.m03());
+        projection.m12(c.y - projection.m13());
+        projection.m22(c.z - projection.m23());
+        projection.m32(c.w - projection.m33());
+        return projection;
+    }
+}
