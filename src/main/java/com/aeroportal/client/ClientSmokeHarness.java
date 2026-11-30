@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.screens.AccessibilityOnboardingScreen;
 import net.minecraft.client.gui.screens.ConfirmScreen;
 import net.minecraft.core.BlockPos;
 import net.neoforged.api.distmarker.Dist;
@@ -50,10 +51,19 @@ public final class ClientSmokeHarness {
         return "1".equals(System.getenv("AEROPORTAL_SMOKE"));
     }
 
-    /** 阻塞式确认框一律按"是"，否则 quickPlay 永远停在加载画面。 */
+    /** 阻塞式界面一律处理掉，否则 quickPlay 永远停在加载画面。 */
     @SubscribeEvent
     public static void onScreenInit(ScreenEvent.Init.Post event) {
-        if (!enabled() || !(event.getScreen() instanceof ConfirmScreen)) {
+        if (!enabled()) {
+            return;
+        }
+        if (event.getScreen() instanceof AccessibilityOnboardingScreen onboarding) {
+            // 首次启动的无障碍引导页会拦住 --quickPlaySingleplayer
+            LOGGER.info("closing accessibility onboarding screen");
+            onboarding.onClose();
+            return;
+        }
+        if (!(event.getScreen() instanceof ConfirmScreen)) {
             return;
         }
         LOGGER.info("auto-confirming screen: {}", event.getScreen().getTitle().getString());

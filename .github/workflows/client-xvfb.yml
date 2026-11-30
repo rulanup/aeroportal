@@ -37,18 +37,19 @@ jobs:
           cp -a "$WORLD_DIR" run/saves/smoke
           rm -f run/saves/smoke/session.lock
           test -f run/saves/smoke/level.dat
-          cat > run/options.txt <<'EOF'
-          version:3955
-          tutorialStep:none
-          skipMultiplayerWarning:true
-          pauseOnLostFocus:false
-          renderDistance:2
-          simulationDistance:5
-          maxFps:30
-          guiScale:2
-          narrator:0
-          soundCategory_master:0.0
-          EOF
+          printf '%s\n' \
+            'version:3955' \
+            'onboardAccessibility:false' \
+            'tutorialStep:none' \
+            'skipMultiplayerWarning:true' \
+            'pauseOnLostFocus:false' \
+            'renderDistance:2' \
+            'simulationDistance:5' \
+            'maxFps:30' \
+            'guiScale:2' \
+            'narrator:0' \
+            'soundCategory_master:0.0' > run/options.txt
+          cat run/options.txt
 
       - name: Run client headless
         env:
