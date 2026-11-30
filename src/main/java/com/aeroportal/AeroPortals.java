@@ -85,7 +85,10 @@ public class AeroPortals {
                 player.level().dimension(), player.level().dimension());
 
         // 再建一条跨维度门：A 在主世界，B 在下界（用于验证跨维度地形渲染）
-        var nether = player.server.getLevel(net.minecraft.world.level.Level.NETHER);
+        // 跨维度演示默认关闭：它会触发的下界区块同步生成会拖慢冒烟链路
+        var nether = "true".equals(System.getProperty("aeroportal.crossDimDemo"))
+                ? player.server.getLevel(net.minecraft.world.level.Level.NETHER)
+                : null;
         if (nether != null) {
             // 下界那侧必须建在下界地表高度：刚性映射保持 Y，建在玩家 Y 上会对着基岩以下的空气
             int nx = (int) Math.floor(origin.x);

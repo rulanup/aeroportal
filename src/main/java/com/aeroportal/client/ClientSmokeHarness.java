@@ -124,33 +124,28 @@ public final class ClientSmokeHarness {
         }
     }
 
-    /** 订阅最近那扇门的目标侧区块：验证跨维度数据链路。 */
+    /** 只认同维度的门：冒烟场景固定用这一扇，避免"最近"随门数量漂移。 */
+    private static PortalLink sameDimensionLink(Minecraft minecraft) {
+        var dim = minecraft.level.dimension();
+        for (PortalLink candidate : ClientPortalCache.links()) {
+            if (candidate.dimA().equals(dim) && candidate.dimB().equals(dim)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    /** 订阅同维度那扇门的目标侧区块。 */
     private static void subscribeToNearestPortal(Minecraft minecraft) {
-        List<PortalLink> links = ClientPortalCache.links();
-        if (links.isEmpty()) {
-            LOGGER.warn("no portal to subscribe to");
+        PortalLink nearest = sameDimensionLink(minecraft);
+        if (nearest == null) {
+            LOGGER.warn("no same-dimension portal to subscribe to");
             return;
         }
-        PortalLink nearest = links.get(0);
-        double best = Double.MAX_VALUE;
-        var pos = minecraft.player.position();
-        for (PortalLink candidate : links) {
-            PortalGeometry g = candidate.a().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
-            double d = g.origin().distance(pos.x, pos.y, pos.z);
-            if (d < best) {
-                best = d;
-                nearest = candidate;
-            }
-        }
-        // 只订阅同维度的门：跨维度订阅会触发服务端同步生成下界区块，把整条冒烟链路拖慢
-        for (PortalLink candidate : links) {
-            if (!candidate.dimB().equals(minecraft.level.dimension())) {
-                continue;
-            }
-            net.neoforged.neoforge.network.PacketDistributor.sendToServer(
-                    new com.aeroportal.net.PortalViewSubscribePayload(candidate.id(), 2));
-        }
-        LOGGER.info("subscribed to {} portals (nearest dist={})", links.size(), best);
+        double best = 0.0;
+        net.neoforged.neoforge.network.PacketDistributor.sendToServer(
+                new com.aeroportal.net.PortalViewSubscribePayload(nearest.id(), 2));
+        LOGGER.info("subscribed to portal {}", nearest.id());
     }
 
     /** 把玩家搬到门的正前方（门可能由服务端创建在任何位置）。 */
@@ -221,17 +216,9 @@ public final class ClientSmokeHarness {
         if (ClientPortalCache.syncedCount() <= 0) {
             throw new IllegalStateException("no links synced from server");
         }
-        // 存档里可能还有别的门，取离玩家最近的那扇
-        var playerPos = minecraft.player.position();
-        PortalLink link = links.get(0);
-        double best = Double.MAX_VALUE;
-        for (PortalLink candidate : links) {
-            PortalGeometry g = candidate.a().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
-            double d = g.origin().distance(playerPos.x, playerPos.y, playerPos.z);
-            if (d < best) {
-                best = d;
-                link = candidate;
-            }
+        PortalLink link = sameDimensionLink(minecraft);
+        if (link == null) {
+            throw new IllegalStateException("no same-dimension portal synced");
         }
         PortalGeometry ga = link.a().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
 
