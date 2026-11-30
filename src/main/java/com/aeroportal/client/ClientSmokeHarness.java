@@ -99,6 +99,9 @@ public final class ClientSmokeHarness {
         if (ticks == PILLAR_AT_TICK) {
             placePillar(minecraft);
             subscribeToNearestPortal(minecraft);
+            // 探针：能否在没有 ClientPacketListener 的情况下造出远端 ClientLevel
+            RemoteLevelCache.getOrCreate(minecraft, minecraft.level.dimension().location().toString());
+            LOGGER.info("remote level probe: {}", RemoteLevelCache.lastResult);
         }
         if (ticks < ASSERT_AT_TICK) {
             return;
@@ -111,7 +114,8 @@ public final class ClientSmokeHarness {
                     + " bounds=" + PortalRenderHook.lastBounds
                     + " frames=" + PortalRenderHook.framesWithPortals
                     + " reentrant=" + PortalRenderHook.reentrantRenders
-                    + " remoteChunks=" + RemoteChunkStorage.size());
+                    + " remoteChunks=" + RemoteChunkStorage.size()
+                    + " remoteLevel=" + RemoteLevelCache.lastResult);
             finish(minecraft, null);
         } catch (Throwable t) {
             finish(minecraft, t);
