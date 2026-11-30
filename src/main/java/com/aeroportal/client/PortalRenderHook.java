@@ -24,6 +24,7 @@ import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import org.joml.Matrix4f;
+import org.joml.Vector4f;
 import org.joml.Quaternionf;
 import org.joml.Vector3d;
 import org.slf4j.Logger;
@@ -166,7 +167,9 @@ public final class PortalRenderHook {
             float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);
             camera.setup(minecraft.level, ghost, true, false, partialTick);
             try {
-                Matrix4f view = new Matrix4f().rotation(new Quaternionf(camera.rotation()).conjugate());
+                Quaternionf viewRotation = new Quaternionf(camera.rotation()).conjugate();
+                Matrix4f view = new Matrix4f().rotation(viewRotation);
+                Matrix4f projection = obliqueProjection(event, mirrorTarget, virtual, viewRotation);
                 minecraft.levelRenderer.renderLevel(
                         event.getPartialTick(),
                         false,
@@ -174,7 +177,7 @@ public final class PortalRenderHook {
                         minecraft.gameRenderer,
                         minecraft.gameRenderer.lightTexture(),
                         view,
-                        event.getProjectionMatrix());
+                        projection);
                 reentrantRenders++;
                 cameraMovedRenders++;
             } finally {
@@ -193,6 +196,26 @@ public final class PortalRenderHook {
             }
             rendering = false;
         }
+    }
+
+    /**
+     * 斜近裁剪面：把近平面换成目标门的平面，只保留门"前方"那一侧。
+     *
+     * <p>虚拟相机位于目标门的背面，所以保留 {@code n·p + d >= 0} 的一侧正好是门内的景象。
+     * 没有对侧几何时退回原始投影矩阵。
+     */
+    private static Matrix4f obliqueProjection(RenderLevelStageEvent event, PortalGeometry destination,
+                                              Pose virtual, Quaternionf viewRotation) {
+        Matrix4f projection = new Matrix4f(event.getProjectionMatrix());
+        if (destination == null) {
+            return projection;
+        }
+        Vector3d normal = new Quaternionf(viewRotation).transform(destination.normal(), new Vector3d());
+        Vector3d point = new Quaternionf(viewRotation)
+                .transform(new Vector3d(destination.origin()).sub(virtual.position()), new Vector3d());
+        double d = -normal.dot(point);
+        return ObliqueProjection.apply(projection,
+                new Vector4f((float) normal.x, (float) normal.y, (float) normal.z, (float) d));
     }
 
     private static void drawQuad(VertexConsumer consumer, Matrix4f matrix, PortalGeometry geometry, float[] color) {

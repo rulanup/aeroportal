@@ -192,6 +192,12 @@ public final class ClientSmokeHarness {
 
         PortalScreenBounds.compute(new org.joml.Matrix4f(), camPos, new org.joml.Quaternionf(), ga, 1280, 720);
 
+        // scissor 必须真的落在门框上（fallback 说明包围盒算错了）
+        String bounds = PortalRenderHook.lastBounds;
+        if (bounds == null || bounds.startsWith("fallback")) {
+            throw new IllegalStateException("portal bounds not computed: " + bounds);
+        }
+
         // 渲染挂载点必须真的在客户端里被调用过
         if (PortalRenderHook.framesWithPortals <= 0) {
             throw new IllegalStateException("render hook never drew a portal frame");
