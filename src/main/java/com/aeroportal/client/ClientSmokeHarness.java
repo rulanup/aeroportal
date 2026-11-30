@@ -43,7 +43,7 @@ public final class ClientSmokeHarness {
     private static final Path FAILURE = Path.of("aeroportal-smoke-failure.txt");
     private static final int SETUP_AT_TICK = 20;
     private static final int ASSERT_AT_TICK = 60;
-    private static final int GIVE_UP_AT_TICK = 2400;
+    private static final int GIVE_UP_AT_TICK = 1800;
 
     private static int ticks;
     private static int idleTicks;
@@ -71,9 +71,11 @@ public final class ClientSmokeHarness {
         if (!(event.getScreen() instanceof ConfirmScreen)) {
             return;
         }
-        LOGGER.info("auto-confirming screen: {}", event.getScreen().getTitle().getString());
+        LOGGER.info("auto-confirming screen: {} listeners={}",
+                event.getScreen().getTitle().getString(), event.getListenersList().size());
         for (GuiEventListener listener : event.getListenersList()) {
             if (listener instanceof Button button) {
+                LOGGER.info("pressing button: {}", button.getMessage().getString());
                 button.onPress();
                 return;
             }
@@ -89,9 +91,12 @@ public final class ClientSmokeHarness {
 
         if (minecraft.level == null || minecraft.player == null) {
             idleTicks++;
-            if (idleTicks % 200 == 0) {
-                LOGGER.info("waiting for world, screen={}",
-                        minecraft.screen == null ? "<none>" : minecraft.screen.getClass().getSimpleName());
+            if (idleTicks % 60 == 0) {
+                LOGGER.info("waiting for world ({} ticks), screen={}, level={}, player={}",
+                        idleTicks,
+                        minecraft.screen == null ? "<none>" : minecraft.screen.getClass().getSimpleName(),
+                        minecraft.level != null,
+                        minecraft.player != null);
             }
             if (idleTicks >= GIVE_UP_AT_TICK) {
                 finish(minecraft, new IllegalStateException("never entered a world, screen="
