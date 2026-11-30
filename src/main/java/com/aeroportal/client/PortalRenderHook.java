@@ -49,6 +49,8 @@ public final class PortalRenderHook {
     public static volatile String lastBounds;
     /** 最近一帧缓存里的门数量（诊断双四边形用）。 */
     public static volatile int lastLinkCount;
+    /** 最近一次虚拟相机姿态（诊断用）。 */
+    public static volatile String lastCamera = "none";
 
     private static boolean rendering;
     private static boolean reentrancySupported = true;
@@ -155,6 +157,10 @@ public final class PortalRenderHook {
             Vector3d forward = virtual.rotate(new Vector3d(0, 0, -1));
             float yaw = (float) Math.toDegrees(Math.atan2(-forward.x, forward.z));
             float pitch = (float) Math.toDegrees(-Math.asin(Math.max(-1.0, Math.min(1.0, forward.y))));
+
+            lastCamera = String.format("pos=(%.2f,%.2f,%.2f) yaw=%.1f pitch=%.1f fwd=(%.2f,%.2f,%.2f)",
+                    virtual.position().x, virtual.position().y, virtual.position().z,
+                    yaw, pitch, forward.x, forward.y, forward.z);
 
             // ghost entity：Camera 的 setPosition/setRotation 是 protected，用 setup() 绕开
             ItemEntity ghost = new ItemEntity(minecraft.level,

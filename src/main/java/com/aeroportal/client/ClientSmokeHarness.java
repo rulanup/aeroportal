@@ -114,7 +114,8 @@ public final class ClientSmokeHarness {
                     + " lastFailure=" + PortalRenderHook.lastFailure
                     + " bounds=" + PortalRenderHook.lastBounds
                     + " links=" + PortalRenderHook.lastLinkCount
-                    + " cameraMoved=" + PortalRenderHook.cameraMovedRenders);
+                    + " cameraMoved=" + PortalRenderHook.cameraMovedRenders
+                    + " vcam=" + PortalRenderHook.lastCamera);
             finish(minecraft, null);
         } catch (Throwable t) {
             finish(minecraft, t);
