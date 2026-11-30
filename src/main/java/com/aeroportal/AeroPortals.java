@@ -90,6 +90,8 @@ public class AeroPortals {
             // 下界那侧必须建在下界地表高度：刚性映射保持 Y，建在玩家 Y 上会对着基岩以下的空气
             int nx = (int) Math.floor(origin.x);
             int nz = (int) Math.floor(origin.z);
+            // 目标区块未生成时 getHeight 返回 0，必须先强制生成
+            nether.getChunk(nx >> 4, nz >> 4);
             int surfaceY = nether.getHeight(
                     net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, nx, nz);
             Vector3d netherOrigin = new Vector3d(origin.x, surfaceY, origin.z);
