@@ -76,7 +76,7 @@ public final class AeroPortalsNetwork {
         int sent = 0;
         for (int dx = -radius; dx <= radius; dx++) {
             for (int dz = -radius; dz <= radius; dz++) {
-                ChunkAccess chunk = target.getChunk(center.x + dx, center.z + dz, ChunkStatus.FULL, false);
+                ChunkAccess chunk = target.getChunk(center.x + dx, center.z + dz, ChunkStatus.FULL, true);
                 if (chunk == null) {
                     continue;
                 }
