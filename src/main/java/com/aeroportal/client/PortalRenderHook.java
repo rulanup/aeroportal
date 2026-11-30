@@ -180,16 +180,30 @@ public final class PortalRenderHook {
                 Matrix4f projection = useOblique
                         ? obliqueProjection(event, mirrorTarget, virtual, viewRotation)
                         : new Matrix4f(event.getProjectionMatrix());
-                minecraft.levelRenderer.renderLevel(
-                        event.getPartialTick(),
-                        false,
-                        camera,
-                        minecraft.gameRenderer,
-                        minecraft.gameRenderer.lightTexture(),
-                        view,
-                        projection);
-                reentrantRenders++;
-                cameraMovedRenders++;
+
+                // renderLevel 不自己算视锥，用的是主相机预先准备好的 cullingFrustum。
+                // 不重算的话，从虚拟相机看得见的区块会全部被剔除，只剩天空。
+                Vec3 savedCameraPos = event.getCamera().getPosition();
+                Matrix4f savedView = new Matrix4f(event.getModelViewMatrix());
+                Matrix4f savedProjection = new Matrix4f(event.getProjectionMatrix());
+                minecraft.levelRenderer.prepareCullFrustum(
+                        new Vec3(virtual.position().x, virtual.position().y, virtual.position().z),
+                        view, projection);
+
+                try {
+                    minecraft.levelRenderer.renderLevel(
+                            event.getPartialTick(),
+                            false,
+                            camera,
+                            minecraft.gameRenderer,
+                            minecraft.gameRenderer.lightTexture(),
+                            view,
+                            projection);
+                    reentrantRenders++;
+                    cameraMovedRenders++;
+                } finally {
+                    minecraft.levelRenderer.prepareCullFrustum(savedCameraPos, savedView, savedProjection);
+                }
             } finally {
                 Entity player = minecraft.player;
                 if (player != null) {
