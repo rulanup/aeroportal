@@ -11,7 +11,7 @@ on:
 jobs:
   client:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -23,21 +23,48 @@ jobs:
       - name: Install Xvfb and Mesa
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb libgl1-mesa-dri libglx-mesa0 mesa-utils x11-utils
+          sudo apt-get install -y xvfb libgl1-mesa-dri libglx-mesa0 mesa-utils
+
+      - name: Prepare smoke world
+        run: |
+          chmod +x gradlew
+          ./gradlew runGameTestServer --console=plain || true
+          WORLD_DIR=$(find run -maxdepth 2 -name level.dat -printf '%h\n' | head -1)
+          echo "world dir: $WORLD_DIR"
+          test -n "$WORLD_DIR"
+          mkdir -p run/saves
+          rm -rf run/saves/smoke
+          cp -a "$WORLD_DIR" run/saves/smoke
+          cat > run/options.txt <<'EOF'
+          version:3955
+          tutorialStep:none
+          skipMultiplayerWarning:true
+          pauseOnLostFocus:false
+          renderDistance:2
+          simulationDistance:4
+          maxFps:30
+          guiScale:2
+          narrator:0
+          soundCategory_master:0.0
+          EOF
 
       - name: Run client headless
         env:
           LIBGL_ALWAYS_SOFTWARE: '1'
           ALSOFT_DRIVERS: 'null'
           MESA_GL_VERSION_OVERRIDE: '3.3'
+          AEROPORTAL_SMOKE: '1'
         run: |
-          chmod +x gradlew
           set -o pipefail
-          timeout 900 xvfb-run -a -s "-screen 0 1280x720x24" ./gradlew runClient --console=plain 2>&1 | tee client-console.log || true
-          echo "--- startup markers ---"
-          grep -c "Backend library: LWJGL" run/logs/latest.log || true
-          grep -E "Backend library|Sound engine started|Reloading ResourceManager|Stopping!" run/logs/latest.log | tail -20 || true
-          grep -q "Backend library: LWJGL" run/logs/latest.log
+          timeout 600 xvfb-run -a -s "-screen 0 1280x720x24" \
+            ./gradlew runClient -PquickPlay=smoke --console=plain 2>&1 | tee client-console.log || true
+
+          echo "--- markers ---"
+          ls -la run/aeroportal-smoke-*.txt 2>/dev/null || true
+          test -s run/aeroportal-smoke-success.txt
+          if [ -s run/aeroportal-smoke-failure.txt ]; then
+            echo "smoke failure:"; cat run/aeroportal-smoke-failure.txt; exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -45,6 +72,7 @@ jobs:
           name: client-logs
           path: |
             client-console.log
+            run/aeroportal-smoke-*.txt
             run/logs/**
             run/crash-reports/**
             run/screenshots/**
