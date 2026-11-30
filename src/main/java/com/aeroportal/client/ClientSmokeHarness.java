@@ -128,7 +128,9 @@ public final class ClientSmokeHarness {
         Vector3d origin = new Vector3d(base.getX(), base.getY(), base.getZ());
 
         PortalEndpoint a = PortalEndpoint.world(origin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
-        PortalEndpoint b = PortalEndpoint.world(origin.add(8, 0, 0), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        // JOML 的 add 是原地修改，必须复制后再偏移，否则 origin 自己也变了
+        Vector3d bOrigin = new Vector3d(origin).add(8, 0, 0);
+        PortalEndpoint b = PortalEndpoint.world(bOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
 
         PortalGeometry ga = a.resolve(space -> java.util.Optional.empty());
         PortalGeometry gb = b.resolve(space -> java.util.Optional.empty());
