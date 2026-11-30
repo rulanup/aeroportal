@@ -142,7 +142,11 @@ public final class ClientSmokeHarness {
                 nearest = candidate;
             }
         }
+        // 只订阅同维度的门：跨维度订阅会触发服务端同步生成下界区块，把整条冒烟链路拖慢
         for (PortalLink candidate : links) {
+            if (!candidate.dimB().equals(minecraft.level.dimension())) {
+                continue;
+            }
             net.neoforged.neoforge.network.PacketDistributor.sendToServer(
                     new com.aeroportal.net.PortalViewSubscribePayload(candidate.id(), 2));
         }
