@@ -7,8 +7,11 @@ import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalLinkManager;
 import com.aeroportal.portal.Pose;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.particles.ParticleTypes;
@@ -102,6 +105,13 @@ public final class ClientPortalEffects {
         PortalGeometry closestForSound = null;
         double closestSoundDist = AMBIENT_SOUND_RANGE;
 
+        Map<UUID, Integer> pairCounts = new HashMap<>();
+        for (PortalLink link : links) {
+            if (link != null) {
+                pairCounts.merge(link.pairId(), 1, Integer::sum);
+            }
+        }
+
         for (PortalLink link : links) {
             if (link == null) {
                 continue;
@@ -115,7 +125,8 @@ public final class ClientPortalEffects {
                     closestForSound = geomA;
                 }
             }
-            if (link.dimB().equals(dimension)) {
+            // 成对双向门的正/反两条 Link 各自以 dimA 为入口；仅单条历史 Link 才额外处理 dimB
+            if (pairCounts.getOrDefault(link.pairId(), 1) == 1 && link.dimB().equals(dimension)) {
                 PortalGeometry geomB = link.b().resolve(frames);
                 double distB = distanceToPortalFace(geomB, playerPos);
                 remainingBudget = spawnParticlesIfWithinRange(level, random, geomB, distB, remainingBudget);

@@ -373,8 +373,9 @@ public final class AeroPortalsCommand {
                 new Vector3d(args.b().getX() + 0.5, args.b().getY() + 0.5, args.b().getZ() + 0.5),
                 axisW, axisH, DEFAULT_WIDTH, DEFAULT_HEIGHT);
 
-        PortalLink link = links.create(a, b, args.dimA(), args.dimB());
-        ctx.getSource().sendSuccess(() -> Component.literal("created " + formatLinkLine(link)), false);
+        PortalLinkManager.PortalPair pair = links.createPair(a, b, args.dimA(), args.dimB());
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "created " + formatLinkLine(pair.forward()) + " [pair=" + shortId(pair.pairId()) + "]"), false);
         return 1;
     }
 
@@ -431,16 +432,27 @@ public final class AeroPortalsCommand {
         String token = StringArgumentType.getString(ctx, "id");
         List<UUID> ids = links.all().stream().map(PortalLink::id).toList();
         IdLookup lookup = matchIdPrefix(token, ids);
+        // 支持既可以用单侧 linkId、也可以直接用 pairId 删掉整对双向门
+        if (lookup.status() == IdLookupStatus.NOT_FOUND) {
+            List<UUID> pairIds = links.all().stream().map(PortalLink::pairId).distinct().toList();
+            IdLookup pairLookup = matchIdPrefix(token, pairIds);
+            if (pairLookup.status() != IdLookupStatus.NOT_FOUND) {
+                lookup = pairLookup;
+                ids = pairIds;
+            }
+        }
         if (!resolveLookupOrReport(ctx, token, ids, lookup)) {
             return 0;
         }
         // resolveLookupOrReport 只在 MATCHED 时放行，所以这里的 id 必然非空
         UUID id = lookup.id();
-        boolean removed = links.remove(id);
+        int removedCount = links.removePair(id);
         ctx.getSource().sendSuccess(
-                () -> Component.literal(removed ? "removed " + shortId(id) + " (" + id + ")" : "not found"),
+                () -> Component.literal(removedCount > 0
+                        ? "removed " + removedCount + " link(s) for " + shortId(id) + " (" + id + ")"
+                        : "not found"),
                 false);
-        return removed ? 1 : 0;
+        return removedCount > 0 ? 1 : 0;
     }
 
     /**
@@ -496,18 +508,18 @@ public final class AeroPortalsCommand {
                 ? existing.b()
                 : withOrigin(existing.b(), blockCenter(args.coords()));
 
-        boolean removed = links.remove(oldId);
-        if (!removed) {
+        int removedCount = links.removePair(existing.pairId());
+        if (removedCount <= 0) {
             ctx.getSource().sendFailure(Component.literal("could not remove " + shortId(oldId)));
             return 0;
         }
         PortalLink created;
         try {
-            created = links.create(existing.a(), newB, existing.dimA(), args.dimB());
+            created = links.createPair(existing.a(), newB, existing.dimA(), args.dimB()).forward();
         } catch (RuntimeException e) {
-            // remove + create 不是原子的：create 抛异常时旧门已经不在表里了。
-            // 用原参数把门建回去——哪怕 id 再换一次，也比丢一扇门好
-            links.create(existing.a(), existing.b(), existing.dimA(), existing.dimB());
+            // removePair + createPair 不是原子的：createPair 抛异常时旧门已经不在表里了。
+            // 用原参数把双向门建回去——哪怕 id 再换一次，也比丢一扇门好
+            links.createPair(existing.a(), existing.b(), existing.dimA(), existing.dimB());
             ctx.getSource().sendFailure(Component.literal("retarget failed (" + e.getMessage()
                     + "); original portal restored with a new id"));
             return 0;

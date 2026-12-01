@@ -216,4 +216,111 @@ public class LivingEntityTeleportGameTest {
                     "180 tick 内载具没有过门；当前 " + cart.position() + " 速度 " + cart.getDeltaMovement());
         });
     }
+
+    /**
+     * P4 双向返回门：僵尸依次穿过正向门（A → B）和反向门（B → A），
+     * 验证两次传送各自触发冷却、不发生乒乓回弹，且返回 A 侧时出口朝向正确。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living")
+    public static void testZombieCrossesBidirectionalPairWithoutPingPong(GameTestHelper helper) {
+        PortalLinkManager links = AeroPortals.links();
+        helper.assertTrue(links != null, "portal link manager not initialised");
+        ServerLevel level = helper.getLevel();
+
+        BlockPos aBase = helper.absolutePos(new BlockPos(1, 1, 1));
+        BlockPos bBase = helper.absolutePos(new BlockPos(8, 1, 1));
+        Vector3d aOrigin = new Vector3d(aBase.getX(), aBase.getY(), aBase.getZ());
+        // B 放成朝向 -Z（axisW = -X），与朝向 +Z（axisW = +X）的 A 门面对面相反：
+        // 实体往 -Z 走入 A 后，应从 B 的外侧 (-Z) 继续往 -Z 走出，不会卡回或背对出口。
+        Vector3d bOrigin = new Vector3d(bBase.getX() + WIDTH, bBase.getY(), bBase.getZ());
+
+        PortalEndpoint epA = PortalEndpoint.world(aOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT);
+        PortalEndpoint epB = PortalEndpoint.world(bOrigin, new Vector3d(-1, 0, 0), AXIS_H, WIDTH, HEIGHT);
+        PortalLinkManager.PortalPair pair = links.createPair(epA, epB, level.dimension(), level.dimension());
+        helper.assertTrue(pair.forward().pairId().equals(pair.reverse().pairId()),
+                "正反向门必须共享 pairId");
+        helper.assertTrue(!pair.forward().id().equals(pair.reverse().id()),
+                "正反向门必须拥有独立 linkId");
+
+        int configuredCooldown;
+        try {
+            configuredCooldown = com.aeroportal.config.AeroPortalsConfig.TELEPORT_COOLDOWN_TICKS.get();
+        } catch (IllegalStateException configNotLoadedYet) {
+            configuredCooldown = 10;
+        }
+        final int cooldownTicks = configuredCooldown;
+
+        Zombie zombie = helper.spawnWithNoFreeWill(EntityType.ZOMBIE, 1, 1, 1);
+        zombie.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z + 0.4);
+        zombie.setNoGravity(true);
+        zombie.setInvulnerable(true);
+        // 面向 -Z（yaw=180）走入 A 门
+        zombie.setYRot(180.0f);
+        zombie.setXRot(0.0f);
+        zombie.setDeltaMovement(0, 0, -CROSSING_SPEED);
+
+        final int[] phase = {0};
+        final long[] arrivedBTick = {0};
+        final long[] returnedATick = {0};
+        final double midX = (aOrigin.x + bBase.getX()) * 0.5 + 1.0;
+
+        helper.onEachTick(() -> {
+            long now = helper.getTick();
+            switch (phase[0]) {
+                case 0 -> {
+                    // 等正向 A -> B 传送完成
+                    if (!zombie.isRemoved()) {
+                        zombie.setDeltaMovement(0, 0, -CROSSING_SPEED);
+                    }
+                    if (zombie.getX() > midX) {
+                        arrivedBTick[0] = now;
+                        phase[0] = 1;
+                    }
+                    helper.assertTrue(now < 120, "120 tick 内未穿过正向门 A -> B: " + zombie.position());
+                }
+                case 1 -> {
+                    // 刚到达 B 侧后的冷却窗口内：保持向 -Z 走出 B（即使折返也不得在冷却内乒乓）
+                    helper.assertTrue(zombie.getX() > midX,
+                            "冷却期内发生了 A <-> B 乒乓回弹: " + zombie.position());
+                    if (now < arrivedBTick[0] + cooldownTicks + 2) {
+                        // 先向外走到 B 外侧 1.5 格并停住，等冷却期结束
+                        if (zombie.getZ() > bOrigin.z - 1.5) {
+                            zombie.setDeltaMovement(0, 0, -CROSSING_SPEED);
+                        } else {
+                            zombie.setDeltaMovement(Vec3.ZERO);
+                        }
+                    } else {
+                        // 冷却结束：面向 +Z（进入 B 门）往回走
+                        zombie.setYRot(0.0f);
+                        zombie.setDeltaMovement(0, 0, CROSSING_SPEED);
+                        phase[0] = 2;
+                    }
+                }
+                case 2 -> {
+                    if (!zombie.isRemoved()) {
+                        zombie.setDeltaMovement(0, 0, CROSSING_SPEED);
+                    }
+                    if (zombie.getX() < midX) {
+                        // 已通过反向 Link 返回 A 侧：校验出口速度与朝向都指向 +Z（A 的外法线）
+                        Vec3 dm = zombie.getDeltaMovement();
+                        helper.assertTrue(dm.z > 0.1, "返回 A 侧时速度应指向 +Z 外侧，实测 " + dm);
+                        float normalizedYaw = Math.abs(net.minecraft.util.Mth.wrapDegrees(zombie.getYRot()));
+                        helper.assertTrue(normalizedYaw < 15.0f,
+                                "返回 A 侧时应面向 +Z 外侧（yaw≈0），实测 " + zombie.getYRot());
+                        returnedATick[0] = now;
+                        phase[0] = 3;
+                    }
+                    helper.assertTrue(now < 180, "180 tick 内未通过反向门 B -> A 返回: " + zombie.position());
+                }
+                default -> {
+                    // 返回 A 侧后继续观察数 tick，确认不再被吸回 B 侧
+                    helper.assertTrue(zombie.getX() < midX,
+                            "返回 A 侧后发生二次回弹到 B: " + zombie.position());
+                    if (now >= returnedATick[0] + 5) {
+                        helper.succeed();
+                    }
+                }
+            }
+        });
+    }
 }

@@ -198,6 +198,26 @@ class PayloadCodecTest {
         assertEquals(links, decoded.links(), "门列表整体相等");
     }
 
+    @Test
+    void pairedLinksPreserveDistinctIdsAndSharedPairId() {
+        UUID pairId = UUID.fromString("aaaaaaaa-1111-2222-3333-444444444444");
+        PortalEndpoint a = worldEndpoint(new Vector3d(0.5, 64.0, 0.5),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0);
+        PortalEndpoint b = worldEndpoint(new Vector3d(10.5, 70.0, 0.5),
+                new Vector3d(-1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0);
+        PortalLink forward = PortalLink.of(UUID.fromString("11111111-0000-0000-0000-000000000001"),
+                pairId, a, b, OVERWORLD_KEY, NETHER_KEY);
+        PortalLink reverse = PortalLink.of(UUID.fromString("22222222-0000-0000-0000-000000000002"),
+                pairId, b, a, NETHER_KEY, OVERWORLD_KEY);
+
+        PortalLinkSyncPayload decoded = roundTrip(PortalLinkSyncPayload.STREAM_CODEC,
+                new PortalLinkSyncPayload(List.of(forward, reverse)));
+        assertEquals(2, decoded.links().size());
+        assertEquals(pairId, decoded.links().get(0).pairId());
+        assertEquals(pairId, decoded.links().get(1).pairId());
+        assertNotEquals(decoded.links().get(0).id(), decoded.links().get(1).id());
+    }
+
     // ---------------------------------------------------- PortalChunkPayload
 
     @Test

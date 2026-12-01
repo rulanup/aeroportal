@@ -71,4 +71,33 @@ public final class PortalSavedData extends SavedData {
         }
         return false;
     }
+
+    /** 按 {@code pairId} 成对移除同属一组双向门的所有 Link；返回实际移除条数。 */
+    public int removeByPairId(UUID pairId) {
+        if (pairId == null) {
+            return 0;
+        }
+        int removed = 0;
+        var iterator = links.values().iterator();
+        while (iterator.hasNext()) {
+            if (pairId.equals(iterator.next().pairId())) {
+                iterator.remove();
+                removed++;
+            }
+        }
+        if (removed > 0) {
+            setDirty();
+        }
+        return removed;
+    }
+
+    /** 根据任意一端 Link ID（或直接使用 {@code pairId}）成对移除整组双向门。 */
+    public int removePairByLinkOrPairId(UUID id) {
+        if (id == null) {
+            return 0;
+        }
+        PortalLink target = links.get(id);
+        UUID pairId = target != null ? target.pairId() : id;
+        return removeByPairId(pairId);
+    }
 }

@@ -13,9 +13,12 @@ import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalLinkManager;
 import com.aeroportal.portal.PortalTransform;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.ParticleTypes;
@@ -34,6 +37,8 @@ import net.minecraft.world.level.portal.DimensionTransition;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
+import net.neoforged.neoforge.event.level.LevelEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import org.joml.Vector3d;
 
@@ -68,7 +73,10 @@ public final class PortalTeleportService {
 
     private final PortalLinkManager links;
     private final TeleportCooldown cooldown;
-    private final Map<UUID, Sample> samples = new HashMap<>();
+    private final Map<SampleKey, Sample> samples = new HashMap<>();
+
+    private record SampleKey(UUID entityId, UUID linkId, boolean sideA) {
+    }
 
     private record Sample(Vector3d position, long tick) {
     }
@@ -93,11 +101,56 @@ public final class PortalTeleportService {
     @SubscribeEvent
     public void onServerTick(ServerTickEvent.Post event) {
         MinecraftServer server = event.getServer();
-        for (PortalLink link : links.all()) {
+        Collection<PortalLink> allLinks = links.all();
+        Map<UUID, Integer> pairCounts = new HashMap<>();
+        for (PortalLink link : allLinks) {
+            pairCounts.merge(link.pairId(), 1, Integer::sum);
+        }
+        for (PortalLink link : allLinks) {
             handleSide(server, link, true);
-            handleSide(server, link, false);
+            // 成对双向门已各自拥有独立的正/反 Link（均以 dimA 为入口），
+            // 只对历史单条 Link 才兜底扫 B 侧，避免同一扇物理门每 tick 被重复扫描两次。
+            if (pairCounts.getOrDefault(link.pairId(), 1) == 1) {
+                handleSide(server, link, false);
+            }
         }
         prune(server);
+    }
+
+    @SubscribeEvent
+    public void onEntityLeaveLevel(EntityLeaveLevelEvent event) {
+        if (!(event.getLevel() instanceof ServerLevel)) {
+            return;
+        }
+        Entity entity = event.getEntity();
+        UUID id = entity.getUUID();
+        clearSamplesFor(id);
+        // 跨维度传送时源维度会触发 CHANGED_DIMENSION 离开事件，此时不能清掉目标侧防乒乓冷却
+        if (entity.getRemovalReason() != Entity.RemovalReason.CHANGED_DIMENSION) {
+            cooldown.forget(id);
+        }
+    }
+
+    @SubscribeEvent
+    public void onLevelUnload(LevelEvent.Unload event) {
+        if (!(event.getLevel() instanceof ServerLevel unloaded)) {
+            return;
+        }
+        ResourceKey<Level> unloadedDim = unloaded.dimension();
+        if (unloadedDim.equals(Level.OVERWORLD)) {
+            samples.clear();
+            lastFrame.clear();
+            cooldown.clear();
+            return;
+        }
+        Set<UUID> linksOnDim = new HashSet<>();
+        for (PortalLink link : links.all()) {
+            if (link.dimA().equals(unloadedDim) || link.dimB().equals(unloadedDim)) {
+                linksOnDim.add(link.id());
+            }
+        }
+        lastFrame.keySet().removeIf(k -> linksOnDim.contains(k.linkId()));
+        samples.keySet().removeIf(k -> linksOnDim.contains(k.linkId()));
     }
 
     private void handleSide(MinecraftServer server, PortalLink link, boolean sideA) {
@@ -121,6 +174,7 @@ public final class PortalTeleportService {
         lastFrame.put(frameKey, currentFrame);
         AABB search = boundingBox(geometry).inflate(SEARCH_MARGIN);
 
+        long now = server.overworld().getGameTime();
         for (Entity entity : level.getEntitiesOfClass(Entity.class, search)) {
             // 乘客跟着载具走，不单独处理。
             //
@@ -143,8 +197,14 @@ public final class PortalTeleportService {
                     continue;
                 }
             }
+            // 防乒乓冷却：冷却期内跳过传送触发检测，并清除旧采样以免解禁首 tick 用过期线段误判
+            if (cooldown.isOnCooldown(entity.getUUID(), now)) {
+                clearSamplesFor(entity.getUUID());
+                continue;
+            }
             Vector3d current = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
-            Sample previous = samples.put(entity.getUUID(), new Sample(current, level.getGameTime()));
+            SampleKey sampleKey = new SampleKey(entity.getUUID(), link.id(), sideA);
+            Sample previous = samples.put(sampleKey, new Sample(current, now));
             if (previous == null) {
                 // 首次采样：只记录，不判定（否则新生成实体会被 (0,0,0) 拉去传送）
                 continue;
@@ -161,14 +221,10 @@ public final class PortalTeleportService {
                 notifyCrossDimensionDenied(link, destinationDim);
                 continue;
             }
-            if (!cooldown.tryConsume(entity.getUUID(), level.getGameTime())) {
-                continue;
-            }
-            PortalEndpoint srcEndpoint = sideA ? link.a() : link.b();
             PortalEndpoint dstEndpoint = sideA ? link.b() : link.a();
             PortalGeometry destination = dstEndpoint.resolve(links.frameProvider());
             // 门可能在动（船上）。速度必须两侧都算：只扣不加等于后退，只加不扣等于速度翻倍。
-            teleport(level, entity, geometry, destination, destinationDim);
+            teleport(level, entity, geometry, destination, destinationDim, now);
         }
     }
 
@@ -213,7 +269,7 @@ public final class PortalTeleportService {
     }
 
     private void teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
-                          ResourceKey<Level> destinationDim) {
+                          ResourceKey<Level> destinationDim, long gameTime) {
         Vector3d pos = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
         Vector3d newPos = PortalTransform.mapPosition(src, dst, pos);
 
@@ -272,8 +328,8 @@ public final class PortalTeleportService {
             // Sable 可能在这个实体上记着"我在哪艘船的 plot 坐标"；同维度传送后它仍指向旧船，
             // 下一 tick 的 updateSubLevelPosition 会把实体重投影回去（表现为过门后闪回）。
             com.aeroportal.compat.SableCompat.clearPlotPosition(entity);
-            // 立刻刷新采样，避免下一 tick 的线段横跨两扇门
-            samples.put(entity.getUUID(), new Sample(newPos, level.getGameTime()));
+            clearSamplesFor(entity.getUUID());
+            recordCooldown(entity, gameTime);
             playTeleportFeedback(level, newPos);
             return;
         }
@@ -296,9 +352,14 @@ public final class PortalTeleportService {
             // 跨维度天然安全（新维度查不到旧船的 plot），但清一下更稳：
             // 万一 changeDimension 保留了实体的 Sable 扩展状态，也不会被拉回。
             com.aeroportal.compat.SableCompat.clearPlotPosition(moved);
+            clearSamplesFor(moved.getUUID());
+            recordCooldown(moved, gameTime);
+            if (!moved.getUUID().equals(entity.getUUID())) {
+                cooldown.record(entity.getUUID(), gameTime);
+            }
             playTeleportFeedback(target, newPos);
         }
-        samples.remove(entity.getUUID());
+        clearSamplesFor(entity.getUUID());
     }
 
     /**
@@ -338,9 +399,27 @@ public final class PortalTeleportService {
         }
     }
 
+    private void clearSamplesFor(UUID entityId) {
+        samples.keySet().removeIf(key -> key.entityId().equals(entityId));
+    }
+
+    private void recordCooldown(Entity entity, long gameTime) {
+        cooldown.record(entity.getUUID(), gameTime);
+        // 载具带乘客穿门时顺带给所有乘客记录冷却，避免乘客在冷却期内下车立刻被吸回原门
+        for (Entity passenger : entity.getIndirectPassengers()) {
+            cooldown.record(passenger.getUUID(), gameTime);
+        }
+    }
+
     private void prune(MinecraftServer server) {
         long now = server.overworld().getGameTime();
         samples.entrySet().removeIf(e -> now - e.getValue().tick() > SAMPLE_MAX_AGE);
+        cooldown.prune(now);
+        Set<UUID> activeIds = new HashSet<>();
+        for (PortalLink link : links.all()) {
+            activeIds.add(link.id());
+        }
+        lastFrame.keySet().removeIf(k -> !activeIds.contains(k.linkId()));
     }
 
     private static AABB boundingBox(PortalGeometry g) {

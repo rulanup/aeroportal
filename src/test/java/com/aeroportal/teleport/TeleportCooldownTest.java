@@ -31,4 +31,26 @@ class TeleportCooldownTest {
         cooldown.forget(id);
         assertTrue(cooldown.tryConsume(id, 1L));
     }
+
+    @Test
+    void testRecordIsOnCooldownAndPruneExpiredEntries() {
+        UUID active = UUID.randomUUID();
+        UUID expired = UUID.randomUUID();
+        TeleportCooldown cooldown = new TeleportCooldown(10);
+
+        cooldown.record(expired, 100L);
+        cooldown.record(active, 106L);
+
+        assertTrue(cooldown.isOnCooldown(expired, 109L));
+        assertFalse(cooldown.isOnCooldown(expired, 110L));
+        assertTrue(cooldown.isOnCooldown(active, 110L));
+
+        cooldown.prune(110L);
+        assertEquals(1, cooldown.size(), "过期记录应被清理，未到期记录保留");
+        assertFalse(cooldown.isOnCooldown(expired, 110L));
+        assertTrue(cooldown.isOnCooldown(active, 110L));
+
+        cooldown.clear();
+        assertEquals(0, cooldown.size());
+    }
 }

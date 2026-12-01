@@ -52,6 +52,8 @@ public record PortalLinkSyncPayload(List<PortalLink> links) implements CustomPac
     private static void writeLink(ByteBuf buf, PortalLink link) {
         buf.writeLong(link.id().getMostSignificantBits());
         buf.writeLong(link.id().getLeastSignificantBits());
+        buf.writeLong(link.pairId().getMostSignificantBits());
+        buf.writeLong(link.pairId().getLeastSignificantBits());
         writeEndpoint(buf, link.a());
         writeEndpoint(buf, link.b());
         ByteBufCodecs.STRING_UTF8.encode(buf, link.dimA().location().toString());
@@ -60,13 +62,14 @@ public record PortalLinkSyncPayload(List<PortalLink> links) implements CustomPac
 
     private static PortalLink readLink(ByteBuf buf) {
         UUID id = new UUID(buf.readLong(), buf.readLong());
+        UUID pairId = new UUID(buf.readLong(), buf.readLong());
         PortalEndpoint a = readEndpoint(buf);
         PortalEndpoint b = readEndpoint(buf);
         ResourceKey<Level> dimA = ResourceKey.create(Registries.DIMENSION,
                 ResourceLocation.parse(ByteBufCodecs.STRING_UTF8.decode(buf)));
         ResourceKey<Level> dimB = ResourceKey.create(Registries.DIMENSION,
                 ResourceLocation.parse(ByteBufCodecs.STRING_UTF8.decode(buf)));
-        return new PortalLink(id, a, b, dimA, dimB);
+        return new PortalLink(id, pairId, a, b, dimA, dimB);
     }
 
     private static void writeEndpoint(ByteBuf buf, PortalEndpoint endpoint) {

@@ -135,9 +135,9 @@ public final class PortalLinkBuilder {
             return;
         }
 
-        PortalLink link;
+        PortalLinkManager.PortalPair pair;
         try {
-            link = manager.create(nearSide.endpoint(server.getLevel(nearSide.dimension())),
+            pair = manager.createPair(nearSide.endpoint(server.getLevel(nearSide.dimension())),
                     farSide.endpoint(server.getLevel(farSide.dimension())),
                     nearSide.dimension(), farSide.dimension());
         } catch (RuntimeException failure) {
@@ -153,10 +153,9 @@ public final class PortalLinkBuilder {
             return;
         }
 
-        // create 的契约是"返回刚建好的门"，返回 null 说明契约被破坏了。
-        // 按失败处理而不是继续往下走：否则玩家会收到一条"建门成功 + id null"的假提示。
-        if (link == null) {
-            AeroPortals.LOGGER.error("{} PortalLinkManager#create returned null ({}x{} / {}x{})",
+        // createPair 的契约是"返回刚建好的正反向门对"，返回 null 或缺少任一侧都按失败处理。
+        if (pair == null || pair.forward() == null || pair.reverse() == null) {
+            AeroPortals.LOGGER.error("{} PortalLinkManager#createPair returned null ({}x{} / {}x{})",
                     AeroPortals.MODID,
                     (int) nearSide.width(), (int) nearSide.height(),
                     (int) farSide.width(), (int) farSide.height());
@@ -168,14 +167,15 @@ public final class PortalLinkBuilder {
         // 玩家会以为"新门没生效"，其实是旧的一对还在等他确认。
         PortalConnectorItem.setState(stack, PortalConnectorState.EMPTY);
 
-        // 客户端只认服务端下发的门列表（ClientPortalCache）；不推一次的话，
-        // 这扇门要等玩家重登才会被渲染，看起来就像"点了没反应"。
+        // createPair 内部已向在线玩家广播，这里兜底再同步一次，确保当前玩家立刻拿到正反向两条记录。
         AeroPortalsNetwork.syncTo(player);
 
-        String shortId = link.id().toString().substring(0, 8);
+        String shortId = pair.pairId().toString().substring(0, 8);
         AeroPortals.LOGGER.info(
-                "{} created portal link {}: {}:{} -> {}:{}",
+                "{} created bidirectional portal pair {} (fwd={} rev={}): {}:{} <-> {}:{}",
                 AeroPortals.MODID, shortId,
+                pair.forward().id().toString().substring(0, 8),
+                pair.reverse().id().toString().substring(0, 8),
                 dimensionName(nearSide.dimension()), nearSide.a().toShortString(),
                 dimensionName(farSide.dimension()), farSide.a().toShortString());
         tell(player, ChatFormatting.GREEN, "message.aeroportal.frame.linked",

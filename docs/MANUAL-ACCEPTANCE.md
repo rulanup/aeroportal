@@ -354,3 +354,13 @@ pwsh scripts/sync-remote.ps1
 | --- | --- | --- | --- |
 | **K 跨维度传送隐藏加载屏（兼验原版门不受误伤）** | ① 建一扇主世界 ↔ 下界的跨维度传送门；② 真玩家直接走入该传送门，观察切维瞬间是否弹出 `ReceivingLevelScreen` / `LevelLoadingScreen`；③ 落入下界后（或等待超过 40 tick / 2 秒），立刻走入旁边的**原版地狱门**（或末地门）作对照 | ② 通过 AeroPortals 跨维度传送时，客户端不弹出土块加载界面，直接切入目标维度；③ 抑制窗口触发一次即清零（且最多 40 tick 超时自动清零），紧接着进入原版地狱门仍正常显示原版加载界面，不被误伤 | `PortalTeleportService#notifySuppressLoading`、`PortalSuppressLoadingPayload`、`LoadingScreenSuppression`、`ClientLoadingScreenHandler#onScreenOpening`；单测 `LoadingScreenSuppressionTest`、`PayloadCodecTest#suppressLoadingRoundTrip` |
 | **L 门面持续粒子与靠近环境音提示** | ① 在主世界建 1 扇门（及在 24 格内再建多扇门作负载对照）；② 站在距离门面 25+ 格外观察，再走近到 24 格以内；③ 继续靠近到小于 4.5 格站立 5–8 秒，开启游戏声音观察音效 | ② 超过 24 格不出粒子；24 格以内每 2 tick 在门面矩形范围内均匀撒出少量 `ParticleTypes.PORTAL`，多门同区时受单 tick 全局上限 48 粒约束不无界暴增；③ 小于 4.5 格时低频（每 80 tick / 约 4 秒）播放低音量（`0.15F`）`SoundEvents.PORTAL_AMBIENT`，不会与过门 `PORTAL_TRAVEL` 刺耳叠响 | `ClientPortalEffects#onClientTick`、`#distanceToPortalFace`、`#particlesForFace`；单测 `LoadingScreenSuppressionTest` |
+
+---
+
+## 13. 本阶段新增人工验收项：P4 双向返回门（无实测依据）
+
+> **无实测依据**：以下双向视觉与往返走位在真玩家客户端的观感尚未进游戏实测（服务端活体往返与冷却已在 `Zombie` GameTest 与 JUnit 单测覆盖）。
+
+| 验收项 | 步骤 | 期望（【推断】，无实测依据） | 判据来源 |
+| --- | --- | --- | --- |
+| **M 双向返回门、出口朝向与成对清理** | ① 用连接器（或 `/aeroportal create`）建立一扇跨维度或同维度传送门；② 从 A 侧走入到达 B 侧，观察落点位置、朝向与是否发生往返乒乓；③ 在 B 侧转身回看 B 门面，再走入 B 门返回 A 侧；④ 用 `/aeroportal remove <短码>` 删除其中任意一端，观察另一端与 `/aeroportal list` | ② 到达 B 侧后站在入口外侧、面向出口方向，10 tick 冷却内不会弹回 A 侧；③ 在 B 侧可直接看见透视/线框并走回 A 侧，返回后面向 A 侧外法线、不卡墙也不二次回弹；④ 删除任意一端后，共享同一 `pairId` 的正/反两条 Link 成对清除，客户端同步消失（F3 `synced portals` 归零/减二） | `PortalLink`（`pairId`）、`PortalLinkManager#createPair`/`#removePair`、`PortalLinkBuilder#build`、`AeroPortalsCommand#remove`、`PortalTeleportService`（冷却期跳过检测）；单测 `PortalBidirectionalPairTest`、`TeleportCooldownTest`；GameTest `LivingEntityTeleportGameTest#testZombieCrossesBidirectionalPairWithoutPingPong` |

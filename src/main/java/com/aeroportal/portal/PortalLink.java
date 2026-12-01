@@ -8,18 +8,35 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.Level;
 
-/** 一对门。v1 固定双向。 */
-public record PortalLink(UUID id, PortalEndpoint a, PortalEndpoint b,
+/** 一对门（单条有向记录；双向门由共享 {@code pairId} 的正/反两条记录组成）。 */
+public record PortalLink(UUID id, UUID pairId, PortalEndpoint a, PortalEndpoint b,
                          ResourceKey<Level> dimA, ResourceKey<Level> dimB) {
+
+    public PortalLink {
+        if (pairId == null) {
+            pairId = id;
+        }
+    }
+
+    public PortalLink(UUID id, PortalEndpoint a, PortalEndpoint b,
+                      ResourceKey<Level> dimA, ResourceKey<Level> dimB) {
+        this(id, id, a, b, dimA, dimB);
+    }
 
     public static PortalLink of(UUID id, PortalEndpoint a, PortalEndpoint b,
                                 ResourceKey<Level> dimA, ResourceKey<Level> dimB) {
-        return new PortalLink(id, a, b, dimA, dimB);
+        return new PortalLink(id, id, a, b, dimA, dimB);
+    }
+
+    public static PortalLink of(UUID id, UUID pairId, PortalEndpoint a, PortalEndpoint b,
+                                ResourceKey<Level> dimA, ResourceKey<Level> dimB) {
+        return new PortalLink(id, pairId, a, b, dimA, dimB);
     }
 
     public CompoundTag toTag() {
         CompoundTag tag = new CompoundTag();
         tag.putUUID("id", id);
+        tag.putUUID("pairId", pairId);
         tag.put("a", a.toTag());
         tag.put("b", b.toTag());
         tag.putString("dimA", dimA.location().toString());
@@ -36,8 +53,12 @@ public record PortalLink(UUID id, PortalEndpoint a, PortalEndpoint b,
         requireKey(tag, "b", Tag.TAG_COMPOUND);
         requireKey(tag, "dimA", Tag.TAG_STRING);
         requireKey(tag, "dimB", Tag.TAG_STRING);
+        UUID id = tag.getUUID("id");
+        // 旧存档没有 pairId 字段时退回各自 id，保证向后兼容
+        UUID pairId = tag.contains("pairId", Tag.TAG_INT_ARRAY) ? tag.getUUID("pairId") : id;
         return new PortalLink(
-                tag.getUUID("id"),
+                id,
+                pairId,
                 PortalEndpoint.fromTag(tag.getCompound("a")),
                 PortalEndpoint.fromTag(tag.getCompound("b")),
                 ResourceKey.create(Registries.DIMENSION, ResourceLocation.parse(tag.getString("dimA"))),

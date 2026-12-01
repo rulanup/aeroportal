@@ -17,17 +17,40 @@ public final class TeleportCooldown {
         this.cooldownTicks = cooldownTicks;
     }
 
+    /** 是否正处于冷却期内（不修改状态）。 */
+    public boolean isOnCooldown(UUID entityId, long gameTime) {
+        Long previous = lastTeleport.get(entityId);
+        return previous != null && gameTime - previous < cooldownTicks;
+    }
+
+    /** 在传送完成后记录本轮冷却起点。 */
+    public void record(UUID entityId, long gameTime) {
+        lastTeleport.put(entityId, gameTime);
+    }
+
     /** 冷却已过则记录本次并返回 true；仍在冷却期返回 false。 */
     public boolean tryConsume(UUID entityId, long gameTime) {
-        Long previous = lastTeleport.get(entityId);
-        if (previous != null && gameTime - previous < cooldownTicks) {
+        if (isOnCooldown(entityId, gameTime)) {
             return false;
         }
-        lastTeleport.put(entityId, gameTime);
+        record(entityId, gameTime);
         return true;
     }
 
     public void forget(UUID entityId) {
         lastTeleport.remove(entityId);
+    }
+
+    /** 清理已过期的冷却记录，防止实体销毁/离开后映射表无限增长。 */
+    public void prune(long gameTime) {
+        lastTeleport.entrySet().removeIf(entry -> gameTime - entry.getValue() >= cooldownTicks);
+    }
+
+    public void clear() {
+        lastTeleport.clear();
+    }
+
+    public int size() {
+        return lastTeleport.size();
     }
 }
