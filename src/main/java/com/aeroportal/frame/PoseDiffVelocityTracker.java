@@ -61,6 +61,15 @@ public final class PoseDiffVelocityTracker {
      */
     private final LinkedHashMap<UUID, Sample> samples = new LinkedHashMap<>();
 
+    /**
+     * 最近一次算出的速度。
+     *
+     * <p>为什么要单独存一份而不是"需要时用两个样本现算"：调用方（传送服务）在一个 tick 内
+     * 可能查多次同一个参考系，而样本已经被本次 observe 覆盖成当前姿态了，现算只能得到 dt=0。
+     * 缓存结果既避免重算，也让"这个 tick 的速度"语义明确。
+     */
+    private final java.util.Map<UUID, FrameVelocity> lastVelocity = new java.util.HashMap<>();
+
     private int maxEntries;
 
     public PoseDiffVelocityTracker() {
@@ -106,14 +115,30 @@ public final class PoseDiffVelocityTracker {
             return FrameVelocity.ZERO;
         }
         remember(id, pose, tick);
-        return difference(previous.pose(), pose, dt);
+        FrameVelocity velocity = difference(previous.pose(), pose, dt);
+        lastVelocity.put(id, velocity);
+        return velocity;
     }
 
     /** 丢弃某个参考系的历史。船被销毁/子层级卸载时调用，避免条目一直占着容量。 */
     public void forget(UUID id) {
         if (id != null) {
             samples.remove(id);
+            lastVelocity.remove(id);
         }
+    }
+
+    /**
+     * 最近一次 {@link #observe} 算出的速度；从未采样过返回 {@link FrameVelocity#ZERO}。
+     *
+     * <p>语义是"已知为零"而不是"不知道"——调用方按零速度处理即可，不需要 Optional。
+     */
+    public FrameVelocity lastKnown(UUID id) {
+        if (id == null) {
+            return FrameVelocity.ZERO;
+        }
+        FrameVelocity velocity = lastVelocity.get(id);
+        return velocity != null ? velocity : FrameVelocity.ZERO;
     }
 
     /**
@@ -143,6 +168,8 @@ public final class PoseDiffVelocityTracker {
             it.next();
             it.remove();
         }
+        // 速度缓存跟着样本一起淘汰，否则被裁掉的参考系还会留一条永远不会更新的速度
+        lastVelocity.keySet().retainAll(samples.keySet());
     }
 
     /** 由两次采样与 tick 差算出速度场。 */

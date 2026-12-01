@@ -1,18 +1,148 @@
 package com.aeroportal.portal;
 
+import java.util.Objects;
 import java.util.Optional;
+import org.joml.Quaterniond;
 import org.joml.Vector3d;
 
-/** 用线段与门面求交来判定跨越，避免只看两端符号而漏掉高速实体。 */
+/**
+ * 用线段与门面求交来判定跨越，避免只看两端符号而漏掉高速实体。
+ *
+ * <p><b>判定坐标系：门自己的参考系，不是世界</b>
+ *
+ * <p>船载门的门框每 tick 都在动。实体的世界位移 = 「实体相对门的位移」+「门自身的位移」，
+ * 两者混在一起时，拿世界线段去和门的<b>当前世界矩形</b>求交，量到的就不是相对运动：
+ *
+ * <ul>
+ *   <li><b>假阳性</b>：门朝实体扫过来（实体在甲板上、相对门静止）。门沿法向平移 3 格，
+ *       实体世界位置也跟着平移 3 格；但平面已经跑到实体前面去了，于是「上一 tick 的世界点」
+ *       落在平面负侧、「当前世界点」落在正侧 —— 世界线段被判为穿门，凭空传送。</li>
+ *   <li><b>假阴性</b>：实体相对门确实穿过了门面，而门同时朝同一方向平移。
+ *       世界线段两端落在平面同侧 —— 该传却不传。</li>
+ * </ul>
+ *
+ * <p>解法：把两个采样点各自投影回「门在那一 tick 的参考系」里，在局部坐标中做线段与矩形求交。
+ * 在门的参考系里门永远是静止的，于是局部坐标的变化量恰好就是「实体相对门怎么动」；
+ * 判定成立后再把落点变换回世界坐标给上层用（上层只认世界坐标）。
+ *
+ * <p><b>每个采样点必须用它自己那一 tick 的姿态 —— 不要改成「两个点都用当前姿态」</b>
+ *
+ * <p>投影公式是 {@code q_k = R_k⁻¹ · (w_k - t_k)}：上一 tick 的世界点减去的是<b>上一 tick 的帧原点</b>。
+ * 若两个点都用当前姿态，得到的是 {@code R₁⁻¹·(w₀ - t₁)}，门的位移 {@code t₀ - t₁} 仍留在差里，
+ * 假阳性一点没消除。具体数字（{@code shipApproachingDoesNotTeleportDeckRider} 用的就是这组）：
+ * 门局部原点 (0,0,0)、法向 +Z，实体相对门固定在局部 (1,1,1)，上一 tick 帧原点 (0,0,-3)、
+ * 当前帧原点 (0,0,0)。正确做法得到局部 (1,1,1) → (1,1,1)，退化线段，不判跨越；
+ * 若两个点都用当前姿态则得到 (1,1,-2) → (1,1,1)，跨过 d=0 —— 正是要消灭的那次假阳性。
+ * 该取舍由 {@code usingOnlyTheCurrentPoseWouldStillReportTheFalsePositive} 显式钉住。
+ *
+ * <p>代价：调用方必须同时给出上一 tick 与当前 tick 的姿态。只有当前姿态时，
+ * 「退化做法」就是把同一个姿态传两次 —— 那等价于改动前的行为，能编译能跑，
+ * 但门的位移不会被扣掉。本类刻意不提供「只给当前姿态」的重载，就是为了不让那条路看起来是对的。
+ *
+ * <p><b>向后兼容</b>：{@link FrameSpace.World} 的逆变换是恒等，世界门必须与改动前完全一致。
+ * 这一条不靠「用恒等姿态再算一遍」，而是靠世界坐标系直接转调旧的
+ * {@link #detect(PortalGeometry, Vector3d, Vector3d)}：世界门根本走不到新代码，行为逐位不变。
+ *
+ * <p><b>线程模型：纯函数、无状态</b>，只读入参。服务端 tick 线程与 JUnit 都可直接调用。
+ */
 public final class PortalCrossingDetector {
+
+    /**
+     * 恒等姿态提供者。
+     *
+     * <p>世界坐标系的端点靠它解析成世界几何；与 {@link PortalEndpoint#resolve} 在
+     * provider 返回 empty 时的降级路径（{@link Pose#IDENTITY}）完全等价。
+     */
+    private static final PortalFrameProvider IDENTITY_FRAMES = space -> Optional.of(Pose.IDENTITY);
 
     private PortalCrossingDetector() {
     }
 
+    /**
+     * 一次跨越。
+     *
+     * <p>{@code point} 是<b>当前帧</b>的世界坐标；{@code local} 是门面局部坐标 {@code (u, v, d)}，
+     * 与坐标系无关（{@code u}/{@code v} 沿门的两个轴、{@code d} 沿法向，交点上恒为 0）。
+     */
     public record Crossing(Vector3d point, Vector3d local) {
     }
 
+    /**
+     * 世界坐标版本（旧入口，行为保持不变）。
+     *
+     * <p>门与两个端点必须已经在同一个坐标系里（通常是把 {@link PortalEndpoint} 用当前姿态
+     * {@link PortalEndpoint#resolve} 解析出来的世界几何）。新代码应优先用带 {@link Pose} 的重载。
+     */
     public static Optional<Crossing> detect(PortalGeometry portal, Vector3d previous, Vector3d current) {
+        return intersect(portal, previous, current);
+    }
+
+    /**
+     * 端点版本：当前姿态从 {@code frames} 取，上一 tick 的姿态由调用方提供。
+     *
+     * <p>调用方每 tick 记住「每个 {@link FrameSpace} 上一次解析到的姿态」，下一 tick 传回来即可；
+     * 没有历史时只能传当前姿态（退化，等价于旧行为，见类注释）。
+     */
+    public static Optional<Crossing> detect(PortalEndpoint portal, PortalFrameProvider frames, Pose previousFrame,
+                                            Vector3d previousWorld, Vector3d currentWorld) {
+        Objects.requireNonNull(portal, "portal");
+        if (portal.space() instanceof FrameSpace.World) {
+            // 世界门与姿态无关：在参数校验之前就分走，previousFrame 传 null 也不影响结果。
+            return detect(portal, Pose.IDENTITY, Pose.IDENTITY, previousWorld, currentWorld);
+        }
+        Objects.requireNonNull(frames, "frames");
+        // 坐标系缺失（没装 Sable）时按恒等姿态降级 —— 与 PortalEndpoint#resolve 的降级一致，
+        // 于是「船载门」在缺依赖时不崩，只是不跟着船动。
+        Pose currentFrame = frames.poseOf(portal.space()).orElse(Pose.IDENTITY);
+        return detect(portal, previousFrame, currentFrame, previousWorld, currentWorld);
+    }
+
+    /**
+     * 姿态版本（纯函数，测试直接打这里）：两个采样点各用自己那一 tick 的姿态投影。
+     *
+     * @param previousFrame 上一 tick 该门所在参考系的姿态
+     * @param currentFrame  当前 tick 的姿态（也用来把落点变换回世界）
+     */
+    public static Optional<Crossing> detect(PortalEndpoint portal, Pose previousFrame, Pose currentFrame,
+                                            Vector3d previousWorld, Vector3d currentWorld) {
+        Objects.requireNonNull(portal, "portal");
+        Objects.requireNonNull(previousWorld, "previousWorld");
+        Objects.requireNonNull(currentWorld, "currentWorld");
+
+        if (portal.space() instanceof FrameSpace.World) {
+            // 恒等逆变换就是「什么都不做」：直接复用旧实现，世界门的行为因此与改动前逐位相同。
+            return intersect(portal.resolve(IDENTITY_FRAMES), previousWorld, currentWorld);
+        }
+
+        Objects.requireNonNull(previousFrame, "previousFrame");
+        Objects.requireNonNull(currentFrame, "currentFrame");
+
+        // 端点自带的 localOrigin/axisW/axisH 本来就是「门在自己的参考系里」的数值，
+        // 这里不需要再乘一遍姿态 —— 直接拿它们建局部几何，门在这个坐标系里永远静止。
+        PortalGeometry localPortal = new PortalGeometry(portal.localOrigin(), portal.axisW(), portal.axisH(),
+                portal.width(), portal.height());
+
+        Vector3d previousLocal = intoFrame(previousFrame, previousWorld);
+        Vector3d currentLocal = intoFrame(currentFrame, currentWorld);
+
+        Optional<Crossing> hit = intersect(localPortal, previousLocal, currentLocal);
+        if (hit.isEmpty()) {
+            return Optional.empty();
+        }
+        Crossing localCrossing = hit.get();
+        // 落点换回世界：上层（传送、粒子、音效）只认世界坐标。
+        // 用**当前**帧变换而不是上一帧：门在动，「上一 tick 门在哪」已经不是「门现在在哪」，
+        // 上层要的正是此刻的位置（PortalTeleportService 拿实体的当前坐标做映射，与这里一致）。
+        return Optional.of(new Crossing(currentFrame.transform(localCrossing.point()), localCrossing.local()));
+    }
+
+    /**
+     * 线段与门面求交的核心，坐标系无关（门与两个端点必须在同一坐标系里）。
+     *
+     * <p>旧的世界坐标路径与新加的局部坐标路径都走这里，于是「平面分侧 + 矩形裁剪」这套语义
+     * 只有一份实现，两条路径不可能判出不同结论（除了坐标系本身带来的差别）。
+     */
+    private static Optional<Crossing> intersect(PortalGeometry portal, Vector3d previous, Vector3d current) {
         double d0 = portal.signedDistance(previous);
         double d1 = portal.signedDistance(current);
 
@@ -33,5 +163,18 @@ public final class PortalCrossingDetector {
             return Optional.empty();
         }
         return Optional.of(new Crossing(hit, local));
+    }
+
+    /**
+     * 世界点 → 参考系局部点，即 {@code p' = R·p + position} 的逆：{@code p = R⁻¹ · (p' - position)}。
+     *
+     * <p>共轭当逆用：{@link Pose} 的旋转按契约是单位四元数，此时 {@code conj(q) == q⁻¹}。
+     * 这里<b>刻意不做归一化</b>：{@link Pose#rotate} 也不归一化，正反两条路径必须用同一套假设。
+     * 真要容错非单位姿态，该在 {@link Pose} 那一层统一修，而不是在这里只修一半 ——
+     * 单侧归一化会把「正变换放大 |q|²」变成「净放大 |q|²」，看起来像好了，实际只是换了个错法。
+     */
+    private static Vector3d intoFrame(Pose frame, Vector3d world) {
+        Quaterniond inverse = new Quaterniond(frame.rotation()).conjugate();
+        return inverse.transform(new Vector3d(world).sub(frame.position()));
     }
 }

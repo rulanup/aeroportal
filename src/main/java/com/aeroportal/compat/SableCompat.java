@@ -1,5 +1,7 @@
 package com.aeroportal.compat;
 
+import com.aeroportal.frame.PoseDiffVelocityTracker;
+import com.aeroportal.portal.FrameVelocity;
 import com.aeroportal.portal.Pose;
 import dev.ryanhcode.sable.companion.SableCompanion;
 import dev.ryanhcode.sable.companion.SubLevelAccess;
@@ -39,6 +41,14 @@ public final class SableCompat {
 
     private static final Map<UUID, SubLevelAccess> CACHE = new HashMap<>();
 
+    /**
+     * 把姿态采样喂给它，就能得到参考系速度。
+     *
+     * <p>Sable 只提供姿态（位置+朝向），没有速度。差分是唯一可行的来源，
+     * 而差分的正确性（dt 处理、四元数相对旋转、容量上限）全部在这个纯类里有单测。
+     */
+    private static final PoseDiffVelocityTracker VELOCITY = new PoseDiffVelocityTracker();
+
     /** 上次刷新时的游戏时间；用以把刷新限制到每 tick 一次。 */
     private static long refreshedAt = Long.MIN_VALUE;
 
@@ -77,7 +87,11 @@ public final class SableCompat {
         try {
             CACHE.clear();
             for (SubLevelAccess access : SableCompanion.INSTANCE.getAllIntersecting(level, EVERYTHING)) {
-                CACHE.put(access.getUniqueId(), access);
+                UUID id = access.getUniqueId();
+                CACHE.put(id, access);
+                // 同一 tick 只采样一次：PoseDiffVelocityTracker 对 dt<=0 返回零速度且不覆盖基准，
+                // 但重复采样也是白算，这里用 gameTime 去重后本来就每 tick 一次。
+                VELOCITY.observe(id, toPose(access.logicalPose()), gameTime);
             }
         } catch (Throwable t) {
             // 枚举失败就当作"这一 tick 不知道任何子层级"：上层退回恒等姿态，画面只是不跟着船动
@@ -115,12 +129,24 @@ public final class SableCompat {
      * 但把它显式折进去，才能保证"绕非原点旋转"的载具也不会错位。
      */
     private static Pose toPose(Pose3dc pose) {
-        Quaterniond rotation = new Quaterniond(pose.orientation());
-        Vector3d rotationPoint = new Vector3d(pose.rotationPoint());
-        Vector3d position = new Vector3d(pose.position())
-                .add(rotationPoint)
-                .sub(rotation.transform(new Vector3d(rotationPoint)));
-        return new Pose(position, rotation);
+        // 换算逻辑放在 Pose.fromRotatedAbout 里，那样才能纯数学单测（这里拿不到 Pose3dc 的实现）
+        return Pose.fromRotatedAbout(
+                new Vector3d(pose.position()),
+                new Quaterniond(pose.orientation()),
+                new Vector3d(pose.rotationPoint()));
+    }
+
+    /**
+     * 取某个子层级当前的速度场。
+     *
+     * <p><b>取不到的语义是"零速度"，不是失败</b>：调用方不需要分支，直接
+     * {@code orElse(FrameVelocity.ZERO)}。首次采样、刚出现、Sable 不在场都属于这种情况。
+     */
+    public static java.util.Optional<FrameVelocity> velocityOfSubLevel(UUID subLevelId) {
+        if (!isAvailable() || !CACHE.containsKey(subLevelId)) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(VELOCITY.lastKnown(subLevelId));
     }
 
     /** 探测结果的人类可读描述，供日志与调试叠加层显示。保证非空。 */

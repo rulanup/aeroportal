@@ -179,4 +179,26 @@ class PoseDiffVelocityTrackerTest {
         tracker.prune(0);
         assertEquals(0.0, tracker.observe(middle, pose(2, 0, 0), 3L).linear().length(), 0.0);
     }
+
+    @Test
+    void lastKnownReturnsTheMostRecentComputedVelocity() {
+        PoseDiffVelocityTracker tracker = new PoseDiffVelocityTracker();
+        UUID id = UUID.randomUUID();
+
+        // 首次采样：算不出速度，lastKnown 必须是"已知为零"
+        assertEquals(FrameVelocity.ZERO.linear().x, tracker.lastKnown(id).linear().x, 0.0,
+                "从未采样过应当是零速度而不是未定义");
+
+        tracker.observe(id, new Pose(new Vector3d(0, 0, 0), new Quaterniond()), 0);
+        tracker.observe(id, new Pose(new Vector3d(6, 0, 0), new Quaterniond()), 2);
+        // (6,0,0) / 2 tick = (3,0,0)
+        assertEquals(3.0, tracker.lastKnown(id).linear().x, 1e-12);
+        // 同一 tick 再次 observe：dt=0 → 返回零，且**不能**覆盖掉 lastKnown
+        assertEquals(0.0, tracker.observe(id, new Pose(new Vector3d(6, 0, 0), new Quaterniond()), 2).linear().x,
+                1e-12, "dt=0 时 observe 返回零速度");
+        assertEquals(3.0, tracker.lastKnown(id).linear().x, 1e-12, "dt=0 不能污染最近一次的有效速度");
+
+        tracker.forget(id);
+        assertEquals(0.0, tracker.lastKnown(id).linear().x, 0.0, "forget 之后回到零速度");
+    }
 }

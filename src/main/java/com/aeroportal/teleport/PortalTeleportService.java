@@ -2,8 +2,11 @@ package com.aeroportal.teleport;
 
 import com.aeroportal.AeroPortals;
 import com.aeroportal.config.AeroPortalsConfig;
+import com.aeroportal.portal.FrameSpace;
 import com.aeroportal.portal.FrameVelocity;
 import com.aeroportal.portal.PortalCrossingDetector;
+import com.aeroportal.portal.PortalEndpoint;
+import com.aeroportal.portal.Pose;
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalLinkManager;
@@ -72,6 +75,18 @@ public final class PortalTeleportService {
         this.cooldown = cooldown;
     }
 
+    /**
+     * 上一 tick 的参考系姿态，按「门 + 哪一侧」存。
+     *
+     * <p>为什么不能按 {@code FrameSpace} 存：同一条船上的两扇门共用同一个 space，
+     * 同一 tick 内处理第二条时会读到刚写进去的当前姿态，差分退化成零而丢掉判定。
+     */
+    private final java.util.Map<FrameKey, Pose> lastFrame = new java.util.HashMap<>();
+
+    /** 「哪扇门的哪一侧」——参考系姿态的快照键。 */
+    private record FrameKey(java.util.UUID linkId, boolean sideA) {
+    }
+
     @SubscribeEvent
     public void onServerTick(ServerTickEvent.Post event) {
         MinecraftServer server = event.getServer();
@@ -87,7 +102,16 @@ public final class PortalTeleportService {
         if (level == null) {
             return;
         }
-        PortalGeometry geometry = (sideA ? link.a() : link.b()).resolve(links.frameProvider());
+        PortalEndpoint endpoint = sideA ? link.a() : link.b();
+        PortalGeometry geometry = endpoint.resolve(links.frameProvider());
+        // 移动门的判定必须在「门自己的参考系」里做，否则门的位移会被算成实体的位移：
+        // 船朝人开来会凭空传送（假阳性），船带着人走会该传不传（假阴性）。
+        // 上一 tick 姿态取不到时退化成当前姿态，等价于旧的纯世界坐标行为（首次采样不判定）。
+        Pose currentFrame = links.frameProvider().poseOf(endpoint.space()).orElse(Pose.IDENTITY);
+        FrameKey frameKey = new FrameKey(link.id(), sideA);
+        Pose previousFrame = lastFrame.getOrDefault(frameKey, currentFrame);
+        // 先写回再判定：本 tick 后续实体与下一 tick 都用它，且避免同一 tick 内被自己覆盖
+        lastFrame.put(frameKey, currentFrame);
         AABB search = boundingBox(geometry).inflate(SEARCH_MARGIN);
 
         for (Entity entity : level.getEntitiesOfClass(Entity.class, search)) {
@@ -97,8 +121,8 @@ public final class PortalTeleportService {
                 // 首次采样：只记录，不判定（否则新生成实体会被 (0,0,0) 拉去传送）
                 continue;
             }
-            Optional<PortalCrossingDetector.Crossing> crossing =
-                    PortalCrossingDetector.detect(geometry, previous.position(), current);
+            Optional<PortalCrossingDetector.Crossing> crossing = PortalCrossingDetector.detect(
+                    endpoint, links.frameProvider(), previousFrame, previous.position(), current);
             if (crossing.isEmpty()) {
                 continue;
             }
@@ -112,9 +136,27 @@ public final class PortalTeleportService {
             if (!cooldown.tryConsume(entity.getUUID(), level.getGameTime())) {
                 continue;
             }
-            PortalGeometry destination = (sideA ? link.b() : link.a()).resolve(links.frameProvider());
-            teleport(level, entity, geometry, destination, destinationDim);
+            PortalEndpoint srcEndpoint = sideA ? link.a() : link.b();
+            PortalEndpoint dstEndpoint = sideA ? link.b() : link.a();
+            PortalGeometry destination = dstEndpoint.resolve(links.frameProvider());
+            // 门可能在动（船上）。速度必须两侧都算：只扣不加等于后退，只加不扣等于速度翻倍。
+            teleport(level, entity, geometry, destination, destinationDim,
+                    frameVelocity(srcEndpoint.space()), frameVelocity(dstEndpoint.space()));
         }
+    }
+
+    /**
+     * 把参考系换算成速度场。
+     *
+     * <p>取不到的语义是零速度，不是失败：Sable 不在场、子层级刚出现、首帧采样都属于这种情况，
+     * 调用方不该为此分支。世界坐标系恒为零速度。
+     */
+    private static FrameVelocity frameVelocity(FrameSpace space) {
+        if (space instanceof FrameSpace.SubLevel sub) {
+            return com.aeroportal.compat.SableCompat.velocityOfSubLevel(sub.id())
+                    .orElse(FrameVelocity.ZERO);
+        }
+        return FrameVelocity.ZERO;
     }
 
     /**
@@ -158,13 +200,14 @@ public final class PortalTeleportService {
     }
 
     private void teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
-                          ResourceKey<Level> destinationDim) {
+                          ResourceKey<Level> destinationDim,
+                          FrameVelocity srcFrame, FrameVelocity dstFrame) {
         Vector3d pos = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
         Vector3d newPos = PortalTransform.mapPosition(src, dst, pos);
 
         Vec3 delta = entity.getDeltaMovement();
         Vector3d newVel = PortalTransform.mapVelocity(src, dst, pos,
-                new Vector3d(delta.x, delta.y, delta.z), FrameVelocity.ZERO, FrameVelocity.ZERO);
+                new Vector3d(delta.x, delta.y, delta.z), srcFrame, dstFrame);
 
         Vec3 look = entity.getLookAngle();
         Vector3d newLook = PortalTransform.rotateDirection(src, dst, new Vector3d(look.x, look.y, look.z));
