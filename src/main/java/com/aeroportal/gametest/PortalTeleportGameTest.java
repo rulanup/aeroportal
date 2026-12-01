@@ -395,7 +395,10 @@ public class PortalTeleportGameTest {
                         "物品没有在下界出现（UUID " + movedId[0] + "，等待 " + ARRIVAL_DEADLINE_TICKS
                                 + " tick）；byId=" + (nether.getEntities().get(movedId[0]) != null)
                                 + " scanned=" + countItemEntities(nether)
-                                + " 个 ItemEntity；源实体已移除=" + source[0].isRemoved());
+                                + " 个 ItemEntity；源实体已移除=" + source[0].isRemoved()
+                                // 把落点与在场实体都打出来：区分"没传送"与"传送了但落点不对/被别的东西顶掉"
+                                + "；期望落点=" + bOrigin
+                                + "；在场物品=" + describeItems(nether));
                 return;
             }
             // 跨维度传送的本质是"旧实体移除 + 新实体加入"，两半都要断言：
@@ -459,6 +462,22 @@ public class PortalTeleportGameTest {
             }
         }
         return null;
+    }
+
+    /** 在场物品的坐标与 UUID 摘要，只用于失败信息。 */
+    private static String describeItems(ServerLevel level) {
+        StringBuilder sb = new StringBuilder("[");
+        for (Entity candidate : level.getEntities().getAll()) {
+            if (candidate instanceof ItemEntity item) {
+                if (sb.length() > 1) {
+                    sb.append(", ");
+                }
+                sb.append(item.getUUID().toString(), 0, 8)
+                        .append('@').append(String.format("%.2f,%.2f,%.2f",
+                                item.getX(), item.getY(), item.getZ()));
+            }
+        }
+        return sb.append(']').toString();
     }
 
     /** 全量扫描的 ItemEntity 计数，只用于失败信息：能一眼看出"下界里有别的物品"还是"一个都没有"。 */
