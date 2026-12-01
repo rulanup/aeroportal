@@ -347,6 +347,15 @@ class PayloadCodecTest {
         assertFalse(decoded.offhand(), "主手");
     }
 
+    // ----------------------------------------- PortalSuppressLoadingPayload
+
+    @Test
+    void suppressLoadingRoundTrip() {
+        PortalSuppressLoadingPayload payload = new PortalSuppressLoadingPayload(40);
+        PortalSuppressLoadingPayload decoded = roundTrip(PortalSuppressLoadingPayload.STREAM_CODEC, payload);
+        assertEquals(40, decoded.durationTicks());
+    }
+
     // ------------------------------------------------------------ 协议 id
 
     @Test
@@ -362,5 +371,7 @@ class PayloadCodecTest {
                 PortalViewSubscribePayload.TYPE.id(), "PortalViewSubscribePayload 注册 id");
         assertEquals(ResourceLocation.fromNamespaceAndPath("aeroportal", "select_point"),
                 PortalSelectPointPayload.TYPE.id(), "PortalSelectPointPayload 注册 id");
+        assertEquals(ResourceLocation.fromNamespaceAndPath("aeroportal", "suppress_loading"),
+                PortalSuppressLoadingPayload.TYPE.id(), "PortalSuppressLoadingPayload 注册 id");
     }
 }

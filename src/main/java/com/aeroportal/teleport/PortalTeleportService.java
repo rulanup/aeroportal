@@ -1,6 +1,8 @@
 package com.aeroportal.teleport;
 
 import com.aeroportal.AeroPortals;
+import com.aeroportal.AeroPortalsNetwork;
+import com.aeroportal.client.LoadingScreenSuppression;
 import com.aeroportal.config.AeroPortalsConfig;
 import com.aeroportal.portal.FrameSpace;
 import com.aeroportal.portal.FrameVelocity;
@@ -20,6 +22,7 @@ import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
@@ -281,6 +284,8 @@ public final class PortalTeleportService {
         }
         BlockPos anchor = BlockPos.containing(newPos.x, newPos.y, newPos.z);
         target.getChunkSource().addRegionTicket(TicketType.PORTAL, new ChunkPos(anchor), 3, anchor);
+        // 在切维数据包发出前先激活客户端抑制窗口，保证 SuppressLoading 包先于 Respawn 包抵达
+        notifySuppressLoading(entity);
         Entity moved = entity.changeDimension(new DimensionTransition(target,
                 new Vec3(newPos.x, newPos.y, newPos.z),
                 new Vec3(newVel.x, newVel.y, newVel.z),
@@ -318,6 +323,19 @@ public final class PortalTeleportService {
                 FEEDBACK_PARTICLE_COUNT,
                 FEEDBACK_PARTICLE_SPREAD, FEEDBACK_PARTICLE_SPREAD, FEEDBACK_PARTICLE_SPREAD,
                 0.0);
+    }
+
+    private static void notifySuppressLoading(Entity entity) {
+        if (entity instanceof ServerPlayer serverPlayer) {
+            AeroPortalsNetwork.sendSuppressLoading(serverPlayer, LoadingScreenSuppression.DEFAULT_DURATION_TICKS);
+            return;
+        }
+        // 骑乘载具穿门时由载具递归切维，需要顺带通知车上的玩家乘客
+        for (Entity passenger : entity.getIndirectPassengers()) {
+            if (passenger instanceof ServerPlayer serverPlayer) {
+                AeroPortalsNetwork.sendSuppressLoading(serverPlayer, LoadingScreenSuppression.DEFAULT_DURATION_TICKS);
+            }
+        }
     }
 
     private void prune(MinecraftServer server) {

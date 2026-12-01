@@ -343,3 +343,14 @@ pwsh scripts/sync-remote.ps1
 | --- | --- | --- | --- |
 | **I 同维度传送门配对与覆盖开关** | ① 创造模式手持连接器，在主世界用自由点（或门框方块）完成第 1 扇门；② **默认不切换**，在同一维度再完成第 2 扇门；③ 执行**潜行 + 右键**切换模式，观察 ActionBar，并在同一维度再完成一扇门；④ 再次**潜行 + 右键**确认建门；⑤ 在已锁定门 A+B（两门就绪未确认）时再建第 3 扇门 | ② 默认处于**同维重选覆盖模式**，第 2 扇门会覆盖门 A、`fresh` 仍为空；③ 潜行右键后 ActionBar 显示“同维配对模式”，再次潜行右键切回“同维重选覆盖模式”；开启同维配对模式后完成的第 2 扇门进入 `fresh` 并提示可配对；④ 潜行右键成功建立同维度传送门并清空连接器；⑤ 满两门再建第 3 扇门时作废旧的门 A+B，重置为只含第 3 扇门的等待状态 | `PortalConnectorState#withCompletedDoor`、`#withToggledSameDimension`、`PortalLinkBuilder#confirm`；单测 `PortalConnectorStateTest` |
 | **J 连接器动态 Tooltip** | 将鼠标悬停在背包/快捷栏中的传送门连接器上，依次检查：空置 → 已选 1 点 → 已选 2 点 → 已锁定门 A（覆盖模式 / 同维配对模式）→ 两扇门已就绪 | 首行（及同维模式行）随 `PortalConnectorState` 动态变化，且下方始终附带 5 条手势说明（右键放点、潜行右键配对或切换模式、左键撤销、潜行左键清空、对着门框右键走旧路径） | `PortalConnectorItem#appendHoverText` / `#appendTooltip`、`zh_cn.json` / `en_us.json`；单测 `PortalConnectorStateTest#tooltipShowsStatusAndFiveGesturesAcrossAllStates` |
+
+---
+
+## 12. 本阶段新增人工验收项：隐藏跨维度加载屏与门面粒子/靠近音效（无实测依据）
+
+> **无实测依据**：以下两项体验优化仅在纯函数单测与静态代码审查中验证，尚未在真机游戏客户端观测跨维度切屏无缝度、原版门对照及多门粒子/音效表现。
+
+| 验收项 | 步骤 | 期望（【推断】，无实测依据） | 判据来源 |
+| --- | --- | --- | --- |
+| **K 跨维度传送隐藏加载屏（兼验原版门不受误伤）** | ① 建一扇主世界 ↔ 下界的跨维度传送门；② 真玩家直接走入该传送门，观察切维瞬间是否弹出 `ReceivingLevelScreen` / `LevelLoadingScreen`；③ 落入下界后（或等待超过 40 tick / 2 秒），立刻走入旁边的**原版地狱门**（或末地门）作对照 | ② 通过 AeroPortals 跨维度传送时，客户端不弹出土块加载界面，直接切入目标维度；③ 抑制窗口触发一次即清零（且最多 40 tick 超时自动清零），紧接着进入原版地狱门仍正常显示原版加载界面，不被误伤 | `PortalTeleportService#notifySuppressLoading`、`PortalSuppressLoadingPayload`、`LoadingScreenSuppression`、`ClientLoadingScreenHandler#onScreenOpening`；单测 `LoadingScreenSuppressionTest`、`PayloadCodecTest#suppressLoadingRoundTrip` |
+| **L 门面持续粒子与靠近环境音提示** | ① 在主世界建 1 扇门（及在 24 格内再建多扇门作负载对照）；② 站在距离门面 25+ 格外观察，再走近到 24 格以内；③ 继续靠近到小于 4.5 格站立 5–8 秒，开启游戏声音观察音效 | ② 超过 24 格不出粒子；24 格以内每 2 tick 在门面矩形范围内均匀撒出少量 `ParticleTypes.PORTAL`，多门同区时受单 tick 全局上限 48 粒约束不无界暴增；③ 小于 4.5 格时低频（每 80 tick / 约 4 秒）播放低音量（`0.15F`）`SoundEvents.PORTAL_AMBIENT`，不会与过门 `PORTAL_TRAVEL` 刺耳叠响 | `ClientPortalEffects#onClientTick`、`#distanceToPortalFace`、`#particlesForFace`；单测 `LoadingScreenSuppressionTest` |

@@ -1,0 +1,208 @@
+package com.aeroportal.client;
+
+import com.aeroportal.AeroPortals;
+import com.aeroportal.portal.PortalEndpoint;
+import com.aeroportal.portal.PortalFrameProvider;
+import com.aeroportal.portal.PortalGeometry;
+import com.aeroportal.portal.PortalLink;
+import com.aeroportal.portal.PortalLinkManager;
+import com.aeroportal.portal.Pose;
+import java.util.List;
+import java.util.Optional;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.Vec3;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
+import org.joml.Vector3d;
+
+/**
+ * 客户端门面持续粒子与靠近环境音提示。
+ *
+ * <p>严格调度在 {@link ClientTickEvent.Post}（独立于渲染管线，绝不插手 {@code MultiBufferSource} 批次）：
+ * <ul>
+ *   <li>每 {@value #EFFECT_INTERVAL_TICKS} tick 执行一次；</li>
+ *   <li>仅对距离玩家 {@value #PARTICLE_RANGE} 格以内的门面均匀撒出少量 {@link ParticleTypes#PORTAL}，
+ *       受全局单 tick 上限 {@value #MAX_PARTICLES_PER_TICK} 约束，避免多门场景粒子刷爆；</li>
+ *   <li>玩家距离门面小于 {@value #AMBIENT_SOUND_RANGE} 格时，按低频冷却播放低音量
+ *       {@link SoundEvents#PORTAL_AMBIENT}。</li>
+ * </ul>
+ */
+@EventBusSubscriber(modid = AeroPortals.MODID, value = Dist.CLIENT)
+public final class ClientPortalEffects {
+
+    /** 每 2 tick 调度一次粒子/靠近检查。 */
+    public static final int EFFECT_INTERVAL_TICKS = 2;
+
+    /** 门面粒子最大触发距离（格，按到门面矩形的最短距离计）。 */
+    public static final double PARTICLE_RANGE = 24.0;
+
+    /** 单次调度全局粒子上限，防止多门同区域导致掉帧。 */
+    public static final int MAX_PARTICLES_PER_TICK = 48;
+
+    /** 靠近提示音触发距离（格）。 */
+    public static final double AMBIENT_SOUND_RANGE = 4.5;
+
+    /** 低频提示音冷却（tick）：80 tick = 4 秒，避免多门或连续 tick 声音叠响。 */
+    public static final int AMBIENT_SOUND_COOLDOWN_TICKS = 80;
+
+    /** 低音量环境音：远低于传送反馈音量 0.5F，不掩盖过门反馈。 */
+    public static final float AMBIENT_SOUND_VOLUME = 0.15F;
+
+    /**
+     * 无头 Xvfb 冒烟测试（{@code AEROPORTAL_SMOKE=1}）用洋红像素断言门框内外（{@code inside=733 outside=0}）；
+     * {@link ParticleTypes#PORTAL} 本身是紫红色，冒烟环境下跳过粒子与音效，避免污染像素断言。
+     */
+    private static final boolean SMOKE_HARNESS_ACTIVE =
+            "1".equals(System.getenv("AEROPORTAL_SMOKE"));
+
+    private static long tickCounter;
+    private static long lastSoundTick = -AMBIENT_SOUND_COOLDOWN_TICKS;
+
+    private ClientPortalEffects() {
+    }
+
+    @SubscribeEvent
+    public static void onClientTick(ClientTickEvent.Post event) {
+        if (SMOKE_HARNESS_ACTIVE) {
+            return;
+        }
+        Minecraft minecraft = Minecraft.getInstance();
+        ClientLevel level = minecraft.level;
+        if (level == null || minecraft.player == null || minecraft.isPaused()) {
+            return;
+        }
+
+        tickCounter++;
+        if (tickCounter % EFFECT_INTERVAL_TICKS != 0) {
+            return;
+        }
+
+        List<PortalLink> links = ClientPortalCache.links();
+        if (links.isEmpty()) {
+            return;
+        }
+
+        Vec3 eye = minecraft.player.getEyePosition();
+        Vector3d playerPos = new Vector3d(eye.x, eye.y, eye.z);
+        ResourceKey<Level> dimension = level.dimension();
+        PortalFrameProvider frames = frameProvider();
+        RandomSource random = level.random;
+
+        int remainingBudget = MAX_PARTICLES_PER_TICK;
+        PortalGeometry closestForSound = null;
+        double closestSoundDist = AMBIENT_SOUND_RANGE;
+
+        for (PortalLink link : links) {
+            if (link == null) {
+                continue;
+            }
+            if (link.dimA().equals(dimension)) {
+                PortalGeometry geomA = link.a().resolve(frames);
+                double distA = distanceToPortalFace(geomA, playerPos);
+                remainingBudget = spawnParticlesIfWithinRange(level, random, geomA, distA, remainingBudget);
+                if (distA < closestSoundDist) {
+                    closestSoundDist = distA;
+                    closestForSound = geomA;
+                }
+            }
+            if (link.dimB().equals(dimension)) {
+                PortalGeometry geomB = link.b().resolve(frames);
+                double distB = distanceToPortalFace(geomB, playerPos);
+                remainingBudget = spawnParticlesIfWithinRange(level, random, geomB, distB, remainingBudget);
+                if (distB < closestSoundDist) {
+                    closestSoundDist = distB;
+                    closestForSound = geomB;
+                }
+            }
+        }
+
+        if (closestForSound != null && tickCounter - lastSoundTick >= AMBIENT_SOUND_COOLDOWN_TICKS) {
+            Vector3d soundPos = closestPointOnFace(closestForSound, playerPos);
+            float pitch = 0.8F + random.nextFloat() * 0.4F;
+            level.playLocalSound(soundPos.x, soundPos.y, soundPos.z,
+                    SoundEvents.PORTAL_AMBIENT, SoundSource.BLOCKS,
+                    AMBIENT_SOUND_VOLUME, pitch, false);
+            lastSoundTick = tickCounter;
+        }
+    }
+
+    @SubscribeEvent
+    public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
+        tickCounter = 0;
+        lastSoundTick = -AMBIENT_SOUND_COOLDOWN_TICKS;
+    }
+
+    private static int spawnParticlesIfWithinRange(ClientLevel level, RandomSource random,
+                                                   PortalGeometry geometry, double distance,
+                                                   int remainingBudget) {
+        if (remainingBudget <= 0 || !(distance <= PARTICLE_RANGE)) {
+            return remainingBudget;
+        }
+        int count = Math.min(remainingBudget, particlesForFace(geometry.width() * geometry.height()));
+        Vector3d normal = geometry.normal();
+        for (int i = 0; i < count; i++) {
+            double u = random.nextDouble() * geometry.width();
+            double v = random.nextDouble() * geometry.height();
+            Vector3d pos = geometry.fromLocal(new Vector3d(u, v, 0.0));
+            Vector3d offset = new Vector3d()
+                    .fma((random.nextDouble() - 0.5) * 0.4, geometry.axisW())
+                    .fma((random.nextDouble() - 0.5) * 0.4, geometry.axisH())
+                    .fma((random.nextDouble() - 0.5) * 1.0, normal);
+            level.addParticle(ParticleTypes.PORTAL, pos.x, pos.y, pos.z, offset.x, offset.y, offset.z);
+        }
+        return remainingBudget - count;
+    }
+
+    /** 点到门面有限矩形 {@code [0, width] x [0, height]} 的最短欧氏距离。 */
+    public static double distanceToPortalFace(PortalGeometry geometry, Vector3d point) {
+        Vector3d local = geometry.toLocal(point);
+        double du = clampOutsideInterval(local.x, 0.0, geometry.width());
+        double dv = clampOutsideInterval(local.y, 0.0, geometry.height());
+        double dd = local.z;
+        return Math.sqrt(du * du + dv * dv + dd * dd);
+    }
+
+    /** 门面矩形上离给定点最近的坐标（用于把环境音定位于门面最近处）。 */
+    public static Vector3d closestPointOnFace(PortalGeometry geometry, Vector3d point) {
+        Vector3d local = geometry.toLocal(point);
+        double u = Math.max(0.0, Math.min(geometry.width(), local.x));
+        double v = Math.max(0.0, Math.min(geometry.height(), local.y));
+        return geometry.fromLocal(new Vector3d(u, v, 0.0));
+    }
+
+    /** 按门面积算单次粒子数：小门至少 1 粒，2×3 门 2 粒，大门单面封顶 6 粒。 */
+    public static int particlesForFace(double area) {
+        if (!(area > 0.0)) {
+            return 0;
+        }
+        return Math.max(1, Math.min(6, (int) Math.round(area / 3.0)));
+    }
+
+    private static double clampOutsideInterval(double value, double min, double max) {
+        if (value < min) {
+            return min - value;
+        }
+        if (value > max) {
+            return value - max;
+        }
+        return 0.0;
+    }
+
+    private static PortalFrameProvider frameProvider() {
+        PortalLinkManager manager = AeroPortals.links();
+        if (manager != null) {
+            return manager.frameProvider();
+        }
+        return space -> Optional.of(Pose.IDENTITY);
+    }
+}

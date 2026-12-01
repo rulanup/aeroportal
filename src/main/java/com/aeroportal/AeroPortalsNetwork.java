@@ -1,10 +1,12 @@
 package com.aeroportal;
 
 import com.aeroportal.client.ClientPortalCache;
+import com.aeroportal.client.LoadingScreenSuppression;
 import com.aeroportal.item.PortalConnectorItem;
 import com.aeroportal.item.PortalPointSelection;
 import com.aeroportal.net.PortalChunkPayload;
 import com.aeroportal.net.PortalSelectPointPayload;
+import com.aeroportal.net.PortalSuppressLoadingPayload;
 import com.aeroportal.net.PortalTerrainPayload;
 import com.aeroportal.client.RemoteTerrainCache;
 import com.aeroportal.net.PortalLinkSyncPayload;
@@ -43,6 +45,10 @@ public final class AeroPortalsNetwork {
         registrar.playToClient(PortalLinkSyncPayload.TYPE, PortalLinkSyncPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(
                         () -> ClientPortalCache.setSynced(payload.links())));
+
+        registrar.playToClient(PortalSuppressLoadingPayload.TYPE, PortalSuppressLoadingPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(
+                        () -> LoadingScreenSuppression.GLOBAL.activate(payload.durationTicks())));
 
         registrar.playToClient(PortalChunkPayload.TYPE, PortalChunkPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() -> {
@@ -194,6 +200,14 @@ public final class AeroPortalsNetwork {
             }
         }
         return 32;
+    }
+
+    /** 通知客户端在接下来的 {@code durationTicks} 内隐藏跨维度加载界面。 */
+    public static void sendSuppressLoading(ServerPlayer player, int durationTicks) {
+        if (player == null || player.connection == null) {
+            return;
+        }
+        PacketDistributor.sendToPlayer(player, new PortalSuppressLoadingPayload(durationTicks));
     }
 
     /** 把当前所有门同步给一名玩家。 */
