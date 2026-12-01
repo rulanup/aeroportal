@@ -1,0 +1,183 @@
+package com.aeroportal.client;
+
+import com.aeroportal.portal.PortalGeometry;
+import org.joml.Vector3d;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 只测 {@link PortalSurfaceRenderer} 里能纯算的部分（角点展开、面积、法向、颜色包装）。
+ *
+ * <p>为什么不去 mock {@code MultiBufferSource}/{@code VertexConsumer}：
+ * 这一层的价值全在"顶点摆在哪"，顶点算错再多 mock 也发现不了；
+ * 而 vertex 提交本身要真实 GL 上下文与 BufferBuilder 状态，单测里 mock 出来只是在测 mock。
+ * 顶点摆放是否真的进了画面，交给真客户端截图那条路径（见 ClientSmokeHarness 的门面像素断言）。
+ */
+class PortalSurfaceRendererTest {
+
+    private static final double EPS = 1e-9;
+
+    /** 轴对齐：原点 (0,0,0)，法向 +Z，宽 2 高 3。 */
+    private static PortalGeometry axisAligned() {
+        return new PortalGeometry(new Vector3d(0, 0, 0), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+    }
+
+    /**
+     * 船载门的典型形态：基底非轴对齐（axisW 斜在世界 XZ 面上），验证面积/法向的结论不依赖轴对齐。
+     * axisW=(0.6,0,-0.8)、axisH=(0,1,0) 时 normal = axisW × axisH = (0.8,0,0.6)。
+     */
+    private static PortalGeometry oblique() {
+        return new PortalGeometry(new Vector3d(10, -5, 3), new Vector3d(0.6, 0, -0.8),
+                new Vector3d(0, 1, 0), 1.5, 2.2);
+    }
+
+    /** 三角形 (0,1,2) + (2,3,0) 的面积和。四边形只要共面且凸，这个和就是它的真实面积。 */
+    private static double quadArea(Vector3d[] corners) {
+        return triangleArea(corners[0], corners[1], corners[2])
+                + triangleArea(corners[0], corners[2], corners[3]);
+    }
+
+    private static double triangleArea(Vector3d a, Vector3d b, Vector3d c) {
+        Vector3d e1 = new Vector3d(b).sub(a);
+        Vector3d e2 = new Vector3d(c).sub(a);
+        return new Vector3d(e1).cross(e2).length() / 2.0;
+    }
+
+    /** 绕序决定的面法向：与 PortalGeometry.normal() 同向才算一致。 */
+    private static Vector3d windingNormal(Vector3d[] corners) {
+        Vector3d e1 = new Vector3d(corners[1]).sub(corners[0]);
+        Vector3d e2 = new Vector3d(corners[2]).sub(corners[1]);
+        return new Vector3d(e1).cross(e2).normalize();
+    }
+
+    private static void assertVectorEquals(Vector3d expected, Vector3d actual) {
+        assertEquals(expected.x, actual.x, EPS, "x");
+        assertEquals(expected.y, actual.y, EPS, "y");
+        assertEquals(expected.z, actual.z, EPS, "z");
+    }
+
+    @Test
+    void faceCornersFollowOriginAndAxesInOrder() {
+        PortalGeometry g = axisAligned();
+        Vector3d[] c = PortalSurfaceRenderer.quadCorners(g);
+
+        assertEquals(4, c.length);
+        // 顺序必须是「左下 → 右下 → 右上 → 左上」，PortalRenderHook 的描边循环也是这个顺序
+        assertVectorEquals(new Vector3d(0, 0, 0), c[0]);
+        assertVectorEquals(new Vector3d(2, 0, 0), c[1]);
+        assertVectorEquals(new Vector3d(2, 3, 0), c[2]);
+        assertVectorEquals(new Vector3d(0, 3, 0), c[3]);
+    }
+
+    @Test
+    void faceCornersUseLocalExpansionForObliqueGeometry() {
+        PortalGeometry g = oblique();
+        Vector3d[] c = PortalSurfaceRenderer.quadCorners(g);
+
+        // 四个角都必须是 origin + u*axisW + v*axisH 展开出来的具体点
+        assertVectorEquals(g.fromLocal(new Vector3d(0, 0, 0)), c[0]);
+        assertVectorEquals(g.fromLocal(new Vector3d(g.width(), 0, 0)), c[1]);
+        assertVectorEquals(g.fromLocal(new Vector3d(g.width(), g.height(), 0)), c[2]);
+        assertVectorEquals(g.fromLocal(new Vector3d(0, g.height(), 0)), c[3]);
+    }
+
+    @Test
+    void faceCornersLieOnPortalPlane() {
+        for (PortalGeometry g : new PortalGeometry[]{axisAligned(), oblique()}) {
+            for (Vector3d corner : PortalSurfaceRenderer.quadCorners(g)) {
+                assertEquals(0.0, g.signedDistance(corner), EPS,
+                        "角点必须落在门面上，否则门面会歪出描边");
+            }
+        }
+    }
+
+    @Test
+    void faceAreaEqualsWidthTimesHeight() {
+        assertEquals(2 * 3, quadArea(PortalSurfaceRenderer.quadCorners(axisAligned())), EPS);
+        assertEquals(1.5 * 2.2, quadArea(PortalSurfaceRenderer.quadCorners(oblique())), EPS);
+    }
+
+    @Test
+    void faceWindingMatchesGeometryNormal() {
+        for (PortalGeometry g : new PortalGeometry[]{axisAligned(), oblique()}) {
+            Vector3d winding = windingNormal(PortalSurfaceRenderer.quadCorners(g));
+            Vector3d normal = g.normal();
+            // 同向（而不是反向）：法向传错时 debugQuads 仍会画出来，但光照/调试视图会显示成反面
+            assertVectorEquals(normal, winding);
+            assertTrue(winding.dot(normal) > 0.0, "绕序法向必须与 geometry.normal() 同侧");
+        }
+    }
+
+    @Test
+    void centerLineStraddlesMidWidthAndSpansFullHeight() {
+        PortalGeometry g = axisAligned();
+        Vector3d[] c = PortalSurfaceRenderer.centerLineCorners(g);
+        double half = PortalSurfaceRenderer.CENTER_LINE_HALF_WIDTH;
+
+        // 用 toLocal 转回门面坐标检查：中线在 u 上以 width/2 对称，v 上覆盖满高
+        assertVectorEquals(new Vector3d(1.0 - half, 0.0, PortalSurfaceRenderer.CENTER_LINE_OFFSET),
+                g.toLocal(c[0]));
+        assertVectorEquals(new Vector3d(1.0 + half, 0.0, PortalSurfaceRenderer.CENTER_LINE_OFFSET),
+                g.toLocal(c[1]));
+        assertVectorEquals(new Vector3d(1.0 + half, 3.0, PortalSurfaceRenderer.CENTER_LINE_OFFSET),
+                g.toLocal(c[2]));
+        assertVectorEquals(new Vector3d(1.0 - half, 3.0, PortalSurfaceRenderer.CENTER_LINE_OFFSET),
+                g.toLocal(c[3]));
+    }
+
+    @Test
+    void centerLineOffsetStaysOnEntrySide() {
+        // 抬起的 d 必须为正 (= 法向/进入侧)：远了会让中线飘出门面，负了会被门面自身遮掉
+        for (PortalGeometry g : new PortalGeometry[]{axisAligned(), oblique()}) {
+            for (Vector3d corner : PortalSurfaceRenderer.centerLineCorners(g)) {
+                double d = g.toLocal(corner).z;
+                assertEquals(PortalSurfaceRenderer.CENTER_LINE_OFFSET, d, EPS);
+                assertTrue(d > 0.0 && d < 0.1, "中线偏移应在毫米级，实际 " + d);
+            }
+        }
+    }
+
+    @Test
+    void centerLineAreaEqualsItsThicknessTimesHeight() {
+        PortalGeometry g = axisAligned();
+        double expected = (2 * PortalSurfaceRenderer.CENTER_LINE_HALF_WIDTH) * g.height();
+        assertEquals(expected, quadArea(PortalSurfaceRenderer.centerLineCorners(g)), EPS);
+    }
+
+    @Test
+    void centerLineWindingMatchesFaceWinding() {
+        // 中线与门面共用同一份法向（render 里只算一次 normal），绕序必须同向，否则两者一个正面一个反面
+        PortalGeometry g = oblique();
+        assertVectorEquals(g.normal(), windingNormal(PortalSurfaceRenderer.centerLineCorners(g)));
+    }
+
+    @Test
+    void centerLineStaysInsideNarrowPortal() {
+        // 宽度小于 2*halfWidth 的极端门：halfWidth 要收窄，否则中线会漏到门面外
+        PortalGeometry narrow = new PortalGeometry(new Vector3d(0, 0, 0), new Vector3d(1, 0, 0),
+                new Vector3d(0, 1, 0), 0.1, 2);
+        double half = PortalSurfaceRenderer.centerLineHalfWidth(narrow);
+        assertTrue(half > 0.0 && half <= 0.1 / 2.0, "半宽必须能被门宽容下，实际 " + half);
+        for (Vector3d corner : PortalSurfaceRenderer.centerLineCorners(narrow)) {
+            Vector3d local = narrow.toLocal(corner);
+            assertTrue(narrow.containsLocal(local.x, local.y), "中线角点跑出门面外 " + local);
+        }
+    }
+
+    @Test
+    void withAlphaReplacesAlphaAndKeepsRgb() {
+        // 0.35 * 255 = 89.25 → round = 89 = 0x59
+        assertEquals(0x59102030, PortalSurfaceRenderer.withAlpha(0xFF102030, PortalSurfaceRenderer.FACE_ALPHA));
+        assertEquals(0xFF102030, PortalSurfaceRenderer.withAlpha(0x102030, 1.0F));
+        assertEquals(0x00102030, PortalSurfaceRenderer.withAlpha(0xFF102030, 0.0F));
+    }
+
+    @Test
+    void withAlphaClampsOutOfRangeAlpha() {
+        // 调用方传了越界 alpha 也不能把整块面变成透明或让位移溢出到 RGB
+        assertEquals(0xFF102030, PortalSurfaceRenderer.withAlpha(0xFF102030, 2.0F));
+        assertEquals(0x00102030, PortalSurfaceRenderer.withAlpha(0xFF102030, -1.0F));
+    }
+}

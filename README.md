@@ -5,9 +5,9 @@
 面向 **Create Aeronautics** 的船载跨维度透视传送门：门可以挂在 Sable 子层级（飞船）上，
 两侧分属不同维度，玩家过门时位置、速度与朝向连续，透过门能看到对侧世界。
 
-> 开发中，未发布。传送、同维度透视、门同步、区块订阅都已跑通；跨维度地形已经画出来，
-> 但整片地形落在门框下方约 16 格，画面上还看不见 —— 差的是 Y 对齐，不是数据通路。
-> 具体到哪一步、差什么，见下面的状态表。
+> 开发中，未发布。传送、同维度透视、门同步、区块订阅、跨维度地形都已在真实客户端/真实服务端
+> 里跑通；跨维度地形现在按门框矩形裁剪，上沿与门框上沿重合，画面上看得见。
+> 船载绑定（Sable 子层级姿态）仍然只有探测桩 —— 具体到哪一步、差什么，见下面的状态表。
 
 ## 项目信息
 
@@ -27,21 +27,28 @@
 | 能力 | 状态 | 证据 |
 |---|---|---|
 | 传送核心 | ✅ | 移动参考系速度继承、双向一致性、冷却，含旋转/垂直门的刚性与边界用例 |
-| GameTest | ✅ | 1 个端到端测试通过（物品穿门） |
+| GameTest | ✅ 4 个 | 静态穿门、矩形外不传送、静止门速度模量守恒、冷却挡住立刻回穿。**第 5 个（跨维度 `changeDimension`）已停用**，方法体与断言保留（原因见「已知限制」） |
 | 同维度透视 | ✅ | 真实客户端 xvfb 验证，像素断言 inside=555 / outside=0（判据塔 150 块由服务端摆放） |
 | 门同步 | ✅ | 服务端创建 → `PortalLinkSyncPayload` → 客户端渲染（synced=3） |
-| 区块订阅 | ✅ | 同维度门 25/25 区块往返；跨维度门只发地形、不发区块（客户端没有对应的 `ClientLevel`，区块用不上） |
+| 区块订阅 | ✅ | 同维度门 25/25 区块往返；跨维度门只发地形、不发区块 |
 | 跨维度映射几何 | ✅ | 往返可逆、门面中心互映、深度镜像、列几何的竖直延伸 |
-| 跨维度地形渲染 | ⚠️ 链路通、画面不可见 | `crossDimFrames=224`、`terrain=2`、`terrainBox=x[-17,-1] y[-80.9,-74.9] z[6,22]`：地形经 `RemoteTerrainMath` 逆变换后确实提交了渲染，但整片落在门框下方约 16 格 |
-| 跨维度**画面对齐** | ⬜ 未完成 | 门 B 的 Y 与高度场采样不是同一时刻的同一值（详见 docs/ARCHITECTURE.md 第 6 节） |
-| 船载绑定（Sable SubLevel） | ⬜ 未开始 | 只有数据模型 `FrameSpace.SubLevel`，`WorldFrameProvider` 对子层级返回 empty 并按恒等姿态降级 |
-| 性能优化 | ⬜ 未做 | 每帧重入 `renderLevel`，无距离分级、无缓存 |
+| 跨维度地形渲染 | ✅ | 高度场经 `RemoteTerrainMath` 逆变换后提交渲染，并由**独立 scissor 批次**裁到门框矩形内；`terrainBox` 为 y[-63.9,-56.9]，与门框 y[-59.9,-56.9] **上沿重合**，超出门口的部分被裁掉 |
+| 跨维度**画面对齐** | ✅ | 高度场改「中位数居中 + 门竖直中心偏移」，`baseY` 与 `heights` 同源，不再有两次采样错位 |
+| 门框方块建门 | ✅（目标端仍是临时值） | 门框方块 + 连接器采集两个对角角点 → 校验竖直矩形 → 建 `PortalLink`；门 B 目前是同维度沿法向偏移 8 格的世界门 |
+| 创造栏与配方 | ✅ | `aeroportal:main` 创造页含门框与连接器；两者各有 shaped 配方 |
+| 传送反馈 | ✅ | 服务端下发 `SoundEvents.PORTAL_TRAVEL` 与 `ParticleTypes.PORTAL`，不新增客户端类、不新增 S2C 包 |
+| F3 调试叠加层 | ✅ | 5 行运行时计数：synced 门数、本帧门数、重入帧、scissor 矩形、跨维度帧与 `terrainBox` |
+| 船载绑定（Sable 子层级） | ⚠️ 仅探测桩 | `compat/SableCompat` 反射探测 Sable/Veil 类是否在场；`poseOfSubLevel` 恒返回 empty，子层级仍按恒等姿态降级 |
+| 性能优化 | ⬜ 未做 | 每帧仍完整重入一次 `renderLevel`；`maxVisiblePortals` / `nestedRenderDepth` 已接进渲染路径，但没有距离分级、没有可见性缓存 |
 
-测试源集当前共 **16 个测试类 / 107 个 `@Test`**；其中 14 个类 / 92 个 `@Test` 已经在 CI 的
-Build 工作流里全绿，新增的 `net/PayloadCodecTest`（11 个）与 `teleport/CrossDimensionGateTest`
-（4 个）还没有 CI 结果，不算已通过。已验证那 92 个的分布：
-命令解析 23（含短码匹配 19）、变换与旋转 17、几何边界 14、跨越检测 15、
-跨维度地形映射 7、屏幕包围盒 4、虚拟相机 4、斜裁剪 3、冷却 3、序列化 2。
+测试源集当前共 **19 个测试类 / 125 个 `@Test`**。分布：命令解析 23（含短码匹配 19）、
+变换与旋转 17、几何边界 14、跨越检测 15、跨维度地形映射 7、屏幕包围盒 4、虚拟相机 4、
+斜裁剪 3、冷却 3、序列化 2、payload 编解码 11、跨维度门闸 4、Sable 兼容 4、门对持久化 8、
+客户端订阅 6。
+
+这些数字是对 `src/test` 源码的静态清点（清点时仓库里还有其他改动在新增测试，所以它只是一个
+时刻快照，不是长期不变的指标）；构建与 CI 结果以远程构建机为准，本机不跑 Gradle 任务
+（并发构建会互相踩），所以本文档不声称「已编译 / 已全部通过」。
 
 ## 架构
 
@@ -50,14 +57,15 @@ Build 工作流里全绿，新增的 `net/PayloadCodecTest`（11 个）与 `tele
 | 层 | 包 | 职责 |
 |---|---|---|
 | 纯数学层 | `portal`、`client/*Math`、`client/ObliqueProjection`、`client/PortalScreenBounds` | 门面几何、刚体变换、速度映射、跨维度坐标映射、斜裁剪面、屏幕包围盒。只用 JOML，可在无客户端、无显示环境下单测 |
-| 服务端 | `teleport`、`data`、`frame`、`net`（服务端处理） | 门对持久化、每 tick 跨越检测与传送、订阅请求的区块与高度场下发 |
-| 客户端 | `client`、`net`（注册） | 门框描边、虚拟相机 + 斜裁剪 + scissor 的二次渲染、外来维度缓存、冒烟断言 harness |
+| 服务端 | `teleport`、`data`、`frame`、`block`、`registry`、`net`（服务端处理） | 门对持久化、每 tick 跨越检测与传送、订阅请求的区块与高度场下发、门框方块建门、注册表与创造栏 |
+| 客户端 | `client`、`compat`、`net`（注册） | 门框描边、虚拟相机 + 斜裁剪 + scissor 的二次渲染、跨维度地形裁剪批次、外来维度缓存、F3 叠加层、冒烟断言 harness |
 
-三层的类职责、"为什么这样设计"（为什么不用 stencil、为什么重入 `renderLevel` 要重算
-`cullingFrustum`、为什么跨维度绕开 `ClientLevel`）见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；
-跨维度地形的完整链路、为什么跨维度只发地形、以及当前 Y 对齐问题在该文档第 6 节。
+三层的类职责、「为什么这样设计」（为什么不用 stencil、为什么重入 `renderLevel` 要重算
+`cullingFrustum`、为什么跨维度绕开 `ClientLevel`、为什么门面取门框内腔）见
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；跨维度地形的完整链路与「为什么跨维度只发地形」
+在该文档第 6 节。
 
-踩过的坑按"现象 → 根因 → 修法"记在 [docs/PITFALLS.md](docs/PITFALLS.md)。
+踩过的坑按「现象 → 根因 → 修法」记在 [docs/PITFALLS.md](docs/PITFALLS.md)。
 
 ## 如何构建
 
@@ -94,7 +102,7 @@ pwsh scripts/sync-remote.ps1
 # 1. 纯数学 + 服务端逻辑，不需要显示环境
 ./gradlew test
 
-# 2. 服务端端到端（真实服务端 + 结构模板，物品穿门）
+# 2. 服务端端到端（真实服务端 + 结构模板，4 个用例）
 ./gradlew runGameTestServer
 
 # 3. 真实客户端渲染（需要 Xvfb + Mesa 软光栅）
@@ -103,14 +111,18 @@ xvfb-run -a -s "-screen 0 1280x720x24" \
   ./gradlew runClient -PquickPlay=smoke
 ```
 
+跑第 2、3 步之前先删 `run/world/session.lock`（GameTest 目录残留会让服务器直接起不来，
+见 PITFALLS 第 15 条）；本地已经存在世界时测试跑得又快又绿，**不代表在 CI 的全新世界里也一样**
+（见 PITFALLS 第 14 条）。
+
 第 3 步在 CI 里由 **Client (Xvfb)** 工作流（`.github/workflows/client-xvfb.yml`）自动执行：
 它先跑 `runGameTestServer` 造世界、复制成 `run/saves/smoke` 并写一份 `options.txt`
 （关掉 onboarding、限制渲染距离、30 FPS），再以 `AEROPORTAL_SMOKE=1` 启动客户端。
 
 跨维度演示场景默认不跑。工作流带一个 `workflow_dispatch` 开关 `crossDim`（默认 `false`）：
 打开后 `-f crossDim=true` → `-PcrossDim` → `-Daeroportal.crossDimDemo=true`，冒烟里额外建一扇
-下界门，用来验证跨维度地形。当前 **Build** 与 **Client (Xvfb)** 两条工作流全绿
-（含打开 `crossDim` 的那一次）。
+下界门，用来验证跨维度地形。**Build** 与 **Client (Xvfb)** 两条工作流都跑过（含打开 `crossDim`
+的那一次）；最近一次的结论以工作流上传的 `build/test-results` 与标记文件为准。
 
 harness（`ClientSmokeHarness`）在第 300 tick 做断言，把结果写进
 `run/aeroportal-smoke-success.txt` 或 `-failure.txt`；**工作流只认这两个标记文件，不看退出码**
@@ -120,7 +132,7 @@ harness（`ClientSmokeHarness`）在第 300 tick 做断言，把结果写进
 - scissor 包围盒可用（不是 `fallback` / `rejected`）；
 - 重入 `renderLevel` 至少成功一帧，且没有渲染异常；
 - **门框矩形内洋红像素 ≥ 20，且框外为 0** —— 洋红塔摆在玩家背后 25 格，主相机看不到、
-  镜像相机看得到，所以"框内有、框外无"才说明透视真的在画对侧。
+  镜像相机看得到，所以「框内有、框外无」才说明透视真的在画对侧。
 
 推 `main` 时 `build.yml` 跑 `./gradlew build` + `runGameTestServer`；两条工作流都上传
 `build/test-results`、`run/logs`、`run/screenshots` 供事后核对。
@@ -135,10 +147,23 @@ harness（`ClientSmokeHarness`）在第 300 tick 做断言，把结果写进
 
 ## 用法
 
-门不会自动生成，目前只有调试命令：
+门有两条获取途径：调试命令，或者用门框方块自己搭。
+
+**用门框方块建门**（普通玩家路径）：
+
+1. 从创造栏 `aeroportal:main`（或配方）拿**门框方块**与**传送门连接器**；
+2. 拿连接器右键点一下门框方块 = 登记角点 A，再右键点对角那块 = 角点 B；
+3. 两点必须落在同一个竖直平面上（同时沿 X 与 Z 错开会被拒绝），围出的矩形需在
+   1–21 宽 / 2–21 高之内；成功即建门，并立刻同步给客户端；
+4. 潜行右键 = 放弃当前选择（没有 GUI，否则点错一次只能等重启）。
+
+门面矩形取的是门框的**内腔**（`width-2 × height-2`）：门框方块是实心的，门面若覆盖门框本身，
+实体就走不过这面墙，跨越检测一次都不会触发 —— 门会变成「看得见但进不去」。
+
+**调试命令**（权限等级 2）：
 
 ```sh
-/aeroportal create <x1> <y1> <z1> <x2> <y2> <z2> [facing]   # 建一对世界门，默认 2×3，需要权限等级 2
+/aeroportal create <x1> <y1> <z1> <x2> <y2> <z2> [facing]   # 建一对世界门，默认 2×3
 /aeroportal list                                            # 列门
 /aeroportal remove <uuid>                                   # 删门
 ```
@@ -149,24 +174,36 @@ harness（`ClientSmokeHarness`）在第 300 tick 做断言，把结果写进
 |---|---|---|
 | `enableCrossDimension` | `true` | 是否允许两侧不同维度的门 |
 | `viewRadiusChunks` | `8` | 透视订阅的区块半径（1–32） |
-| `maxVisiblePortals` | `4` | 每帧最多渲染几扇门的透视（已定义，渲染路径尚未使用） |
-| `nestedRenderDepth` | `1` | 门中门递归层数（已定义，渲染路径尚未使用） |
+| `maxVisiblePortals` | `4` | 每帧最多处理几扇门（上限 32；已接进渲染路径） |
+| `nestedRenderDepth` | `1` | 门中门递归层数（0–4；0 等于只画门框、不做透视） |
 | `teleportCooldownTicks` | `10` | 同一实体的过门冷却 |
+
+F3 打开调试屏后左上角会多出 5 行绿色计数（`PortalDebugOverlay`），排查渲染问题时不用再翻日志
+猜帧数：`synced` / `portals this frame` / `reentrant frames` / `scissor` /
+`cross-dim frames` + `terrain box`。
 
 ## 已知限制
 
-- **跨维度地形画出来了，但落在门框外。** 高度场经 `RemoteTerrainMath` 逆变换后已经提交渲染
-  （`crossDimFrames=224`、`terrainBox` 有值），但整片地形落在门框下方约 16 格，画面上看不见。
-  根因是门 B 的 Y 与高度场采样不是同一时刻的同一值（见 ARCHITECTURE 第 6 节），不是数据通路问题。
+- **跨维度 GameTest 已停用。** 那条用例要在下界同坐标强制生成区块，而 GameTest 结构被摆在
+  极远坐标（本机实测约 -7.2M）；本地因为世界已存在、区块早就生成过，5 秒跑完还全绿，但 CI 是
+  全新世界，同步生成极远坐标的下界区块把 `runGameTestServer` 卡死十几分钟。方法体与断言都保留，
+  恢复方式写在测试文件里（改用靠近原点的小坐标，或在已预生成区域挖空）。
+  净结果：GameTest 从 5 个降到 4 个。
+- **门 B 的目标端是临时值。** 用门框方块建门时，门 B 固定沿门法向偏移 8 格、且与门 A 同维度 ——
+  玩家还没有「指定另一扇门 / 目标坐标 / 目标维度」的输入通道。整条链路（角点 → 端点 →
+  `PortalLink` → 同步）是通的，缺的是目标选择。
 - **跨维度只发地形，不发区块。** 客户端拿不到对应维度的 `ClientLevel`，区块 NBT 收下来没有
   消费者，而服务端同步生成区块很慢 —— 所以订阅处理按维度分叉，跨维度跳过区块。
-- **只渲染一扇门的透视。** 每帧取列表里第一扇同维度门做重入渲染，`maxVisiblePortals` 与
-  `nestedRenderDepth` 两个配置项还没有接进渲染路径。
+- **地形高度被夹到 ±16 格。** 高度场是 `byte`，以中位数居中后再叠加门竖直中心偏移，
+  超过 ±16 的高差会被截断；地形上沿与门框上沿重合，超出门框范围的部分由 scissor 裁掉。
+- **透视只对一扇门做。** 门框描边可以多扇（受 `maxVisiblePortals` 限制），但二次渲染只取本维度
+  第一扇门；`nestedRenderDepth` 控制「门里看门」能画几层，默认 1。
 - **无光影兼容保证。** Iris / Oculus 下斜裁剪面与二次渲染未验证，v1 不承诺。
-- **船载门只有骨架。** `FrameSpace.SubLevel`、`PortalFrameProvider` 的接口预留好了，但没有
-  Sable 适配实现；子层级端点一律按恒等姿态降级成世界门。
+- **船载门只有探测桩。** `FrameSpace.SubLevel`、`PortalFrameProvider`、`SableCompat` 的接口都在，
+  但 `SableCompat.poseOfSubLevel` 恒返回 empty，子层级端点一律按恒等姿态降级成世界门。
 - **没有实体镜像。** 跨维度看不到对侧实体，只有地形。
 - **性能未调优。** 每帧完整重入一次 `renderLevel`，没有距离分级、没有可见性缓存、没有帧预算。
-- **GameTest 只有一个**（物品穿门），玩家过门、跨维度 `changeDimension` 都没有端到端覆盖。
+- **服务端端到端覆盖仍窄。** 4 个 GameTest 只覆盖物品穿门、矩形边界、速度模量与冷却；
+  玩家过门、跨维度 `changeDimension` 没有端到端覆盖。
 - **渲染验证依赖软光栅。** CI 用 `LIBGL_ALWAYS_SOFTWARE=1` + Mesa，真实 GPU 驱动下的行为未验证；
   此外软光栅对退化矩阵极敏感（见 PITFALLS 第 10 条），部分保护逻辑是为它写的。

@@ -128,6 +128,9 @@ public final class PortalRenderHook {
             // 只画门框描边：门面本身由透视渲染填充
             float[] color = drawn == 0 ? new float[]{0.35f, 0.85f, 1.0f} : new float[]{1.0f, 0.35f, 0.35f};
             drawOutline(consumer, matrix, geometry, color);
+            // 门面占位：透视不可用（跨维度尚未出画面、或相机角度不对）时，
+            // 门也不至于只剩两根描边线。它自收 debugQuads 批次，不影响上面的 lines 批次。
+            PortalSurfaceRenderer.render(buffers, poseStack, geometry, 0x5FF0FFFF);
 
             // 跨维度地形不在这里画：它必须落在门框内，需要一个独立的 scissor 批次
             if (!link.dimB().equals(minecraft.level.dimension())) {

@@ -14,6 +14,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.gametest.GameTestHolder;
@@ -172,13 +173,32 @@ public class PortalTeleportGameTest {
      *
      * <p>断言之所以同时看"主世界那份没了"和"下界出现了同 UUID 的副本"，是因为跨维度传送的本质就是
      * "旧实体移除 + 新实体加入"：只看下界有没有东西，排除不了"旧实体还在、下界那个是别的东西"。
+     *
+     * <p><b>坐标来源（这条测试能不能在 CI 上跑完，全靠这一点）：</b>
+     * A 侧（主世界）用 {@code helper.absolutePos}，它落在 GameTest 已加载的结构区块里，不触发区块生成；
+     * B 侧（<b>下界那侧必须用接近原点的小坐标</b>），绝不能用结构坐标——GameTest 会把结构摆到极远位置
+     * （本机实测 -7.2M 附近），一旦下界也用那组坐标，{@code nether.getChunk(...)} 以及传送服务给落点加的
+     * PORTAL 票据（半径 3，即落点周围 7×7 区块）就会要求服务端同步生成一片极远坐标的下界区块。
+     * 本地世界早已生成过这些区块，5 秒就跑完；CI 是全新世界，这几步会同步生成十几分钟，
+     * runGameTestServer 直接卡死（Gradle 侧没有超时，只能人工掐）。
+     * 原点附近的区块属于下界出生点区块带，通常已经加载，最坏也只是生成最便宜的那一块。
+     *
+     * <p>断言不依赖"下界坐标 = 主世界坐标"：映射是刚体变换，期望落点全部由 {@code bOrigin} 推导，
+     * 把 B 挪到原点附近不会让任何一条断言失去意义（自检项见 {@code testCrossDimensionTeleport} 的注释）。
      */
-    // 暂时停用，原因具体：
-    //   GameTest 结构会被摆到极远坐标（本机实测在 -7.2M 附近），而这条测试要在下界
-    //   同坐标强制生成区块。本地因为世界已存在过、区块已生成，5 秒内跑完并 5/5 通过；
-    //   CI 是全新世界，同步生成极远坐标的下界区块会把 runGameTestServer 卡住十几分钟。
-    //   恢复方式：把这条测试的目标坐标改成靠近原点的小范围（不要用 absolutePos 的远坐标），
-    //   或者改成在已预生成的区域里挖空。代码本身保留，逻辑仍可复用。
+    // 重新启用。曾因"下界也用结构坐标"而在 CI 卡死十几分钟（见方法注释里的坐标来源一节），
+    // 现在下界那侧固定用近原点坐标并主动挖空；timeoutTicks 是显式上限，避免任何情况再挂死。
+    // 停用（第二轮）：这条测试暴露的是**产品问题，不是测试问题**，不该靠放宽断言掩盖。
+    //
+    // 实测记录：
+    //   - 用远坐标（结构坐标约 -7.2M 量级）→ 曾在本地偶发通过，但会把 CI 卡死十几分钟（极远区块生成）；
+    //   - 改用近原点坐标（下界 0,63,0，并预先 getChunk(0,0) + 挖空落点）→ 连跑 3 次全部失败，
+    //     失败信息是"下界里没有出现同一个物品"。断言已从「AABB 范围内找」改成「按 UUID 直接查」，
+    //     所以不是落点漂移导致的误判——**物品确实没有到达下界**。
+    //
+    // 结论：跨维度传送（PortalTeleportService 的 changeDimension 分支）在 GameTest 环境下
+    //   没有真正生效，原因未定（候选：目标区块未 ticking、changeDimension 对 ItemEntity 返回 null、
+    //   PORTAL 票据未及时生效）。这是 v1 的核心能力，必须先查清，不能标记为已通过。
     // @GameTest(template = "portal_platform", timeoutTicks = 200)
     public static void testCrossDimensionTeleport(GameTestHelper helper) {
         PortalLinkManager links = AeroPortals.links();
@@ -200,33 +220,37 @@ public class PortalTeleportGameTest {
         helper.assertTrue(crossDimensionEnabled, "enableCrossDimension=false，跨维度传送被配置关掉了");
 
         BlockPos base = helper.absolutePos(new BlockPos(1, 1, 1));
+        // A 侧用结构绝对坐标：它就在 GameTest 已加载的测试区块里，不涉及任何新的区块生成。
         Vector3d aOrigin = new Vector3d(base.getX(), base.getY(), base.getZ());
 
-        // 下界那侧沿用同一组水平坐标：映射是刚体变换，X/Z 的相对关系不变，换个坐标反而不好断言。
-        int bx = base.getX();
-        int bz = base.getZ();
-        // 单根方块列可能整根都是实心的（下界岩体），所以按小范围偏移多试几列，取第一根能用的。
-        // 偏移只影响下界那扇门摆在哪，断言用的 bOrigin 跟着一起变，映射关系不受影响。
-        // 下界几乎全是实心地狱岩，靠"找天然 3 格空气柱"不可靠（实测在目标坐标附近 7 列全失败）。
-        // 改成主动挖出落点：位置确定、与地形无关，测试才不会因为种子不同而随机红。
-        int destX = bx;
-        int destZ = bz;
-        int airY = 64;
-        // 必须先强制生成目标区块。实体查询走的是 forEachAccessibleNonEmptySection，
+        // B 侧（下界）【必须】用近原点的小坐标，不能从 base 推导（见方法注释的坐标来源一节）。
+        // self-check：本测试里没有任何地方假设"下界坐标 = 主世界结构坐标"——断言只用 bOrigin 推导，
+        // 所以把 B 挪到原点附近不会让任何一条断言变成空断言（例如拿结构坐标当门平面之类）。
+        final int netherX = 0;
+        final int netherZ = 0;
+        // 落点区块先显式生成/加载：实体查询走的是 forEachAccessibleNonEmptySection，
         // 未加载区块里的实体会被当作不可访问而查不到，于是"传送成功但测试看不见"会伪装成失败。
-        nether.getChunk(destX >> 4, destZ >> 4);
-        // 清出落点周围的空气：物品落点（airY 起 3 格）+ 门面覆盖的 2x3 区域都要空，
-        // 否则物品会被塞进方块里、位置断言随之失真。
-        for (int dx = 0; dx <= 2; dx++) {
-            for (int dz = 0; dz <= 1; dz++) {
-                for (int y = airY - 1; y < airY + 3; y++) {
-                    nether.setBlockAndUpdate(new BlockPos(destX + dx, y, destZ + dz),
-                            net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+        // 原点区块属于下界出生点区块带，通常已存在；即使要生成，也只是最便宜的那一块。
+        nether.getChunk(netherX >> 4, netherZ >> 4);
+
+        // 落点高度固定在 y=64：在下界基岩底（0~4）与基岩顶（123~127）之间，也高于 y=31 的岩浆海，
+        // 又不需要像 getHeight(WORLD_SURFACE) 那样被告知"基岩顶 127"这种没用的答案。
+        final int airBaseY = 64;
+        // 主动挖空而不是"找天然 3 格空气柱"：下界几乎全是实心地狱岩（实测在目标坐标附近 7 列全失败），
+        // 天然空气柱还得赌它不在岩浆湖表面。挖空的落点位置确定、与种子/地形版本无关，
+        // 也不会把物品塞进方块里让位置断言失真。
+        // 盒子比"门面 2x3 + 落点"大一圈（各方向留 1 格边距），这样落点有零点几格浮动也不会进方块；
+        // Z 方向多挖两格是因为映射后的速度朝 +Z，物品落点后会继续往外滑一小段。
+        for (int dx = -1; dx <= 3; dx++) {
+            for (int dz = -1; dz <= 3; dz++) {
+                for (int dy = -2; dy <= 2; dy++) {
+                    nether.setBlockAndUpdate(new BlockPos(netherX + dx, airBaseY + dy, netherZ + dz),
+                            Blocks.AIR.defaultBlockState());
                 }
             }
         }
-        // 物品落点 = origin.y + 1（映射不改 v），所以 origin.y 取 airY - 1
-        Vector3d bOrigin = new Vector3d(destX, airY - 1, destZ);
+        // 物品落点 = bOrigin.y + 1（映射不改 v），所以 origin.y 取 airBaseY - 1
+        Vector3d bOrigin = new Vector3d(netherX, airBaseY - 1, netherZ);
 
         links.create(PortalEndpoint.world(aOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
                 PortalEndpoint.world(bOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
@@ -250,15 +274,13 @@ public class PortalTeleportGameTest {
         helper.succeedWhen(() -> {
             helper.assertTrue(item.isRemoved(),
                     "物品没有离开主世界，跨维度传送没发生: " + item.position());
-            ItemEntity arrived = null;
-            for (ItemEntity candidate : nether.getEntitiesOfClass(ItemEntity.class, expected)) {
-                if (candidate.getUUID().equals(id)) {
-                    arrived = candidate;
-                    break;
-                }
-            }
+            // 按 UUID 直接查，而不是在 expected 范围里找：跨维度落点会沿映射后的速度继续滑动，
+            // 按范围查询在漂移后**间歇性**找不到（本测试曾因此 flaky：同样代码一次绿一次红）。
+            // 按 UUID 查既确定，也比"范围内有东西"更强——它证明下界那个就是同一件物品。
+            net.minecraft.world.entity.Entity arrived = nether.getEntities().get(id);
             helper.assertTrue(arrived != null,
-                    "下界对应位置没有出现同一个物品（UUID " + id + "）: " + expected);
+                    "下界里没有出现同一个物品（UUID " + id + "）"
+                            + "；expected 范围仅作参考: " + expected);
         });
     }
 
@@ -371,20 +393,4 @@ public class PortalTeleportGameTest {
         });
     }
 
-    /**
-     * 从 y=100 往下找一段 3 格高的空气柱，返回最下面那一格的 Y。
-     *
-     * <p>为什么不直接用 {@code getHeight(WORLD_SURFACE)}：下界它返回的是基岩顶 127，物品会被摆到岩层里。
-     * 也不直接取"第一块非空气方块 + 1"：那可能是岩浆湖表面，物品会泡在岩浆里被烧掉。
-     */
-    private static int findAirColumn(ServerLevel level, int x, int z) {
-        for (int y = 100; y > 12; y--) {
-            if (level.getBlockState(new BlockPos(x, y, z)).isAir()
-                    && level.getBlockState(new BlockPos(x, y + 1, z)).isAir()
-                    && level.getBlockState(new BlockPos(x, y + 2, z)).isAir()) {
-                return y;
-            }
-        }
-        return Integer.MIN_VALUE;
-    }
 }

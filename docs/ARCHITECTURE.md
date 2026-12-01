@@ -77,7 +77,10 @@ v' = R_dst→src⁻¹ ( v - v_src_frame(p) ) + v_dst_frame(p')
 | `PortalLinkManager` | 门对索引（`create` / `get` / `all` / `remove`），存储委托给存档 |
 | `PortalSavedData` | `SavedData`，挂在主世界 `dataStorage` 上，随存档持久化 |
 | `PortalTeleportService` | `ServerTickEvent.Post`：每扇门逐侧扫 AABB 内的实体，判定跨越、查冷却、执行变换 |
-| `WorldFrameProvider` | `PortalFrameProvider` 的唯一实现：世界坐标系恒等姿态，子层级返回 empty |
+| `WorldFrameProvider` | `PortalFrameProvider` 的唯一实现：世界坐标系恒等姿态，子层级返回 empty（是否可能在场的判断交给 `compat/SableCompat`） |
+| `compat/SableCompat` | Sable / Create Aeronautics 的**反射探测层**：只回答「这些类在不在场」，姿态获取仍是占位实现（见 3.2） |
+| `block/PortalFrameBlock` | 门框方块：连接器右键采集两个对角角点 → 校验竖直矩形 → 建 `PortalLink`；角点表只存内存 |
+| `registry/ModBlocks`、`ModItems`、`ModCreativeTabs` | 门框方块、传送门连接器、`aeroportal:main` 创造页。自注册走 `FMLConstructModEvent` 取 mod 总线（1.21.1 的 `DeferredRegister` 只有 `register(IEventBus)`） |
 | `AeroPortalsNetwork` | `RegisterPayloadHandlersEvent`（**MOD 总线**）注册 4 个 payload；处理订阅请求 |
 
 传送分两条路径：
@@ -90,6 +93,48 @@ v' = R_dst→src⁻¹ ( v - v_src_frame(p) ) + v_dst_frame(p')
 
 搜索范围是门四角的 AABB 外扩 2 格；门本身零厚度，所以 `boundingBox` 先补 0.5 格厚度避免退化。
 
+传送的可观察副作用就地发出，不新增网络通道：`Level#playSound`（`SoundEvents.PORTAL_TRAVEL`）与
+`ServerLevel#sendParticles`（`ParticleTypes.PORTAL`）本身就按玩家可见范围下发，再加一个 S2C 包
+只会多一条要维护的路径。
+
+### 3.1 门面矩形取门框内腔
+
+`PortalFrameBlock` 由两个对角角点推出矩形。这里有一个必须踩一次才知道的坑：**门面不能等于门框**。
+
+门框方块是实心的。如果 `PortalGeometry` 的矩形和门框外沿重合，实体要过门就得先穿过门框那圈实心
+方块 —— 走不过去，于是 `PortalCrossingDetector` 一次都不会触发，表现为「门建出来了、也画出来了，
+就是进不去」。所以宽度和高度都按 `含两端方块数 - 2` 取内腔：
+
+```java
+int width = outerWidth - 2;    // 内腔：门框实心，覆盖门框会让实体走不进去
+int height = outerHeight - 2;
+```
+
+配套的校验也按外沿算（1–21 宽 / 2–21 高），否则内腔会先被减到 0。
+
+另外三个刻意的临时值，都在代码注释里标了 TODO：
+
+- **门 B 沿法向偏移 8 格、且与门 A 同维度**：目标选择还没有输入通道。取法向而不是随便挑一个轴，
+  是为了让两侧门面严格平行 —— 变换退化成纯平移，排查时不会把「方向算错」和「目标位置是假的」混在一起；
+- **角点只存内存**（`Map<ResourceKey<Level>, BlockPos[]>`）：持久化格式应当跟 `PortalLink` 一起定，
+  现在写死一份 NBT 布局，接线时几乎一定返工；
+- **建门失败保留角点 A**：失败原因通常是环境性的（存档写不进去、端点非法），换个时刻重试即可，
+  没必要让玩家重选两个点。
+
+### 3.2 Sable 兼容层为什么全是反射
+
+Sable 只出现在部分整合包里，且 API 还在变。一旦在 `build.gradle` 里加编译期依赖，本 mod 在没有
+Sable 的环境就直接装不上；而 NeoForge 没有能保证签名稳定的「编译期可选依赖」。所以 `SableCompat`
+只在运行时用 `Class.forName(name, false, loader)` 探测候选类，探测不到就等价于「不在场」。
+
+`initialize=false` 是刻意的：Sable/Veil 的静态块可能碰 GL 上下文或注册表，探测阶段绝不能触发。
+探测过程中的一切 `Throwable` 也都吞掉（没装 / 缺依赖 / 版本不匹配全都等价于「用不了」），
+代价是错误细节被隐藏，所以 `describe()` 会把结果原样吐出来供日志与 F3 叠加层排查。
+
+`poseOfSubLevel` 现在恒返回 `Optional.empty()`。真正实现至少要回答三个问题：子层级 id 与运行时
+对象的映射、姿态的单位与朝向约定（位置是中心还是原点、四元数是否已归一化）、以及渲染帧里是否
+要按 `partialTick` 插值。在这三个问题有答案之前，任何实现都是猜的，猜错的表现是门整体错位或绕错轴。
+
 ## 4. 客户端层
 
 | 类 | 职责 |
@@ -100,13 +145,24 @@ v' = R_dst→src⁻¹ ( v - v_src_frame(p) ) + v_dst_frame(p')
 | `RemoteTerrainCache` | 外来维度的高度场（`16×16` 的 byte 数组 + 基准坐标） |
 | `RemoteLevelCache` | 探针：尝试构造不挂在真实连接上的 `ClientLevel`，结果写 `lastResult` 供 harness 断言 |
 | `ClientSmokeHarness` | 无头客户端冒烟：关掉阻塞界面、摆洋红塔、tick 300 断言、写标记文件 |
+| `PortalDebugOverlay` | F3 叠加层：`RenderGuiLayerEvent.Post` 只认 `VanillaGuiLayers#DEBUG_OVERLAY` 这一层，在左上角画 5 行运行时计数 |
 
-渲染入口只有一个事件，内部按顺序做四件事：
+渲染入口只有一个事件，内部按顺序做这几件事：
 
-1. 按 `link.dimA` 过滤出本维度的门，跳过距离 > 128 格和贴面（`signedDistance < 0.75`）的；
+1. 按 `link.dimA` 过滤出本维度的门，跳过距离 > 128 格和贴面（`signedDistance < 0.75`）的，
+   最多处理 `maxVisiblePortals` 扇；
 2. `poseStack` 平移到相机坐标系，用 `RenderType.lines()` 画门框描边；
-3. 若 `dimB` 不是当前维度，用 `RemoteTerrainCache` 的高度场画线框网格（顶点经 `RemoteTerrainMath` 映回本维度）；
-4. 取第一扇门做透视：算 scissor → 算虚拟相机 → 换相机 → 算斜裁剪投影 → `prepareCullFrustum` → 重入 `renderLevel` → finally 恢复。
+3. 若 `dimB` 不是当前维度，**另开一个 scissor 批次**：先按门框算出屏幕矩形并 `enableScissor`，
+   再画 `RemoteTerrainCache` 的高度场线框网格（顶点经 `RemoteTerrainMath` 映回本维度），
+   最后在 `finally` 里 `disableScissor`；
+4. 取本维度第一扇门做透视：算 scissor → 算虚拟相机 → 换相机 → 算斜裁剪投影 →
+   `prepareCullFrustum` → 重入 `renderLevel` → finally 恢复；`nestedRenderDepth` 作为重入守卫，
+   默认 1 只画一层。
+
+第 3 步必须独立成批，原因是顺序：描边批次 `endBatch` 之后 scissor 才被打开，地形顶点才提交；
+如果混在描边批次里画，整片线框会铺满屏幕 —— 那是「看得见但不真实」的假象，比看不见更难判断。
+跨维度地形也因此天然被裁在门框矩形内：`terrainBox` 的 y 上沿与门框上沿重合，超出门口的部分
+由 scissor 裁掉。
 
 整段包在 `try/catch (Throwable)` 里，失败一次就把 `reentrancySupported` 置 false，
 后续帧不再尝试 —— 渲染挂掉不该把客户端拖崩。
@@ -159,11 +215,11 @@ NPE，而且就算伪造 listener，后面还有 chunk source、实体、光照�
 2. **画面**：`PortalTerrainPayload` 发 `16×16` 高度场，客户端用 `RemoteTerrainMath` 把 B 侧
    顶点映回 A 侧，画成线框网格。
 
-线框网格没有光照和方块细节，但它把"透视几何对不对"和"客户端能不能持有第二个维度"彻底解耦：
-前者已经被 4 个 JUnit 钉死（往返可逆、门面中心互映、深度镜像、null 安全），后者是仍然
-未完成的探针。后续接 `ClientLevel` 时数据面已经就绪，只需要替换"怎么画"。
+线框网格没有光照和方块细节，但它把「透视几何对不对」和「客户端能不能持有第二个维度」彻底解耦：
+前者已经被 7 个 JUnit 钉死（往返可逆、门面中心互映、深度镜像、列几何竖直延伸、null 安全），
+后者是仍然未完成的探针。后续接 `ClientLevel` 时数据面已经就绪，只需要替换「怎么画」。
 
-这条线的完整链路、为什么跨维度只发地形、以及当前已知的 Y 对齐问题，见第 6 节。
+这条线的完整链路、为什么跨维度只发地形、以及 Y 对齐是怎么解决的，见第 6 节。
 
 ### 5.4 屏幕包围盒为什么自己算 view 矩阵
 
@@ -213,12 +269,14 @@ PortalTerrainPayload(维度, baseX/baseY/baseZ, 16×16 高度偏移)
                                          RemoteTerrainMath.toSourceFrame
                                          （PortalTransform 的逆变换，B → A）
                                                       │
-                                         PortalRenderHook：柱子线框（lines）
+                                         PortalRenderHook：独立 scissor 批次
+                                         → 柱子线框（lines），裁在门框矩形内
 ```
 
-`RemoteTerrainMath` 是唯一知道"B 侧坐标怎么变成 A 侧坐标"的地方，7 个 JUnit 钉死往返可逆、
-门面中心互映、深度镜像与 null 安全。渲染侧只把 `columnGeometry` 返回的柱子顶点连成线，
-不参与任何坐标推导 —— 几何错和渲染错因此永远分得开。
+`RemoteTerrainMath` 是唯一知道「B 侧坐标怎么变成 A 侧坐标」的地方，7 个 JUnit 钉死往返可逆、
+门面中心互映、深度镜像、列几何竖直延伸与 null 安全。渲染侧只把 `columnGeometry` 返回的柱子
+顶点连成线，不参与任何坐标推导；scissor 只决定「画在哪块屏幕上」，不改任何几何。
+几何错、位置错、画到框外，因此是三件能分开排查的事。
 
 ### 6.2 为什么跨维度只发地形、不发区块
 
@@ -231,30 +289,41 @@ PortalTerrainPayload(维度, baseX/baseY/baseZ, 16×16 高度偏移)
 能真正用起来），跨维度只发 `PortalTerrainPayload`。这个分叉是代码里一条显式条件，不是"顺手
 跳过" —— 将来接上跨维度 `ClientLevel` 时把条件改成恒真即可，其余不变。
 
-### 6.3 当前已知问题：Y 对齐
+### 6.3 Y 对齐：从「整片掉到门框下 16 格」到「上沿重合」
 
-地形能画出来，但整片落在门框下方约 16 格，画面上看不见。冒烟标记已经能证明链路是通的：
-
-```
-crossDimFrames=224  terrain=2  terrainBox=x[-17,-1] y[-80.9,-74.9] z[6,22]
-```
-
-`terrainBox` 有值意味着那 224 帧里确实有顶点被算出来并提交渲染 —— 问题只剩位置。
+最初的症状是：地形确实提交了渲染（`terrainBox` 有值、`crossDimFrames` 在涨），但整片落在门框
+下方约 16 格，画面上看不见。链路是通的，坏的只是位置。
 
 根因是**两个 Y 来自不同时刻的两次采样**：
 
 | 值 | 来源 | 时刻 |
 |---|---|---|
-| 门 B 的 Y（`origin.y`，同时被当成 `PortalTerrainPayload.baseY` 下发） | `AeroPortals#createSmokePortal` 从 y=70 往下扫第一块实心方块 | 玩家登录时，一次 |
+| 门 B 的 Y（`origin.y`，同时被当成 `PortalTerrainPayload.baseY` 下发） | 建门时从 y=70 往下扫第一块实心方块 | 建门时，一次 |
 | 高度场 `heights[i][j]` | `AeroPortalsNetwork#handleSubscribe` 里 `surfaceYAt` 再扫一遍 | 每次订阅请求 |
 
-两次扫描之间目标区块被生成、加载过，结果就不同（下界尤其明显：登录时可能拿到基岩顶 127/128，
-下发时约 40）。于是 `h - origin.y` 被夹到 −16，整片地形被压到门平面下方 16 格，而门框只有
+两次扫描之间目标区块被生成、加载过，结果就不同（下界尤其明显：先拿到基岩顶 127/128，
+后一次约 40）。于是 `h - origin.y` 被夹到 −16，整片地形被压到门平面下方 16 格，而门框只有
 3 格高 —— 地形整个掉出画面。
 
-修法方向明确：不在登录时缓存门 B 的 Y，而是在 `handleSubscribe` 里**同一时刻**同时算门 B 的 Y
-与高度场（最好直接用同一份扫描结果），让 `delta` 与 `baseY` 同源。改之前必须把"数据通路"和
-"位置正确"分开报告：前者已通，后者未通。
+修法两条，缺一条都还会偏：
+
+1. **高度场以中位数居中，再叠加门的竖直中心**（`round(height / 2)`）。只做「相对门 Y + 夹到 ±16」
+   是不够的：若整片地形都比门低 20 格，夹完全是 −16，地形只剩一丝和门框重叠。减去中位数让地形
+   跨在门平面上（一半在上、一半在下），相对高差原样保留；
+2. **`baseY` 与 `heights` 同源**：`baseY` 直接取门 B 的 `origin.y`，`heights` 是相对它的偏移，
+   客户端还原时不会再错位。
+
+现在的实测结果（跨维度演示门，门框 3 格高）：
+
+```
+terrainBox = y[-63.9,-56.9]        门框 = y[-59.9,-56.9]
+```
+
+上沿 −56.9 与门框上沿重合，超出门框下沿的那 4 格由独立 scissor 批次裁掉，所以画面上看到的是
+「门框里一片对侧地形」，而不是整片地形铺在门框外。
+
+剩余限制：高度场是 `byte`，夹取范围 ±16，于是超过 16 格的相对高差会被截断（远处的山会被压平）。
+要彻底解决得换 `short` 或分段下发，现在没做 —— 这是已知的精度上限，不是 bug。
 
 ## 7. 网络协议
 
@@ -273,8 +342,11 @@ crossDimFrames=224  terrain=2  terrainBox=x[-17,-1] y[-80.9,-74.9] z[6,22]
 
 ## 8. 为未完成部分预留的结构
 
-- `FrameSpace.SubLevel(uuid)` + `PortalFrameProvider`：船载门只差一个 `SubLevelFrameProvider`
-  实现，核心包不需要任何改动，也不需要 import Sable 的类。
+- `FrameSpace.SubLevel(uuid)` + `PortalFrameProvider` + `compat/SableCompat`：探测层已经在跑
+  （能回答「Sable 在不在场」），船载门只差 `poseOfSubLevel` 的真实实现；核心包不需要改动，
+  也不需要 import Sable 的类。
 - `RemoteChunkStorage`：跨维度渲染接 `ClientLevel` 时，区块数据已经在这儿了。
-- `AeroPortalsConfig` 的 `maxVisiblePortals` / `nestedRenderDepth`：字段与默认值已定义，
-  渲染路径还没有读取。
+- `PortalFrameBlock#TEMP_TARGET_OFFSET` 与内存内角点表：目标是「玩家指定另一扇门 / 坐标 / 维度」
+  的输入通道，一旦有了，门 B 的偏移与角点持久化都要跟着重做。
+- `AeroPortalsConfig` 的 `maxVisiblePortals` / `nestedRenderDepth`：**已接进渲染路径**（前者限制
+  每帧处理几扇门，后者作为重入守卫）；剩下的缺口是距离分级与可见性缓存，不是这两个开关。

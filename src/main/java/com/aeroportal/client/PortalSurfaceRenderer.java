@@ -1,0 +1,163 @@
+package com.aeroportal.client;
+
+import com.aeroportal.portal.PortalGeometry;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import net.minecraft.client.renderer.MultiBufferSource;
+import net.minecraft.client.renderer.RenderType;
+import org.joml.Matrix4f;
+import org.joml.Vector3d;
+
+/**
+ * 门面「视觉占位」渲染器：把门的矩形区域填成半透明四边形，再叠一条中线。
+ *
+ * <p><b>为什么需要这一层</b>：真正的透视画面由 {@link PortalRenderHook} 的二次渲染
+ * （虚拟相机 + 斜近裁剪 + scissor）提交，而它依赖对侧几何已经同步到客户端。
+ * 在对侧几何还没到、透视被配置关闭、或者重入渲染失败被熔断之后，
+ * 门就只剩四条描边，看上去像一个画歪的方块框，而不是门。
+ * 这一层不读任何对侧数据，只按 {@link PortalGeometry} 画一块面，
+ * 所以上面那些情况下一眼仍能认出"这里是一道门"。
+ *
+ * <p><b>它不是透视内容本身</b>：两者会叠在一起，这块半透明面正好给透视画面加一层色调；
+ * 千万别把它当成替代品去扩展（想改透视就去改 PortalRenderHook 的相机/裁剪那段）。
+ *
+ * <p>顶点坐标系：{@code geometry} 的 origin/axisW/axisH 已经是世界坐标，
+ * 调用方必须先把 PoseStack 平移到相机原点（{@code translate(-cameraPos)}），
+ * 本类再统一用 {@code poseStack.last().pose()} 变换每个顶点 —— 与描边那条路径完全一致，
+ * 否则门面会和描边错位。
+ */
+public final class PortalSurfaceRenderer {
+
+    /**
+     * 门面填充的不透明度：够看清是一整块面，又不至于把门后的世界糊成一片。
+     * 这个值直接取 0.35 而不是从 tint 的 alpha 通道读，是因为 tint 调用方通常写 0xFFFF0000
+     * 这类"不透明"常量，用它的 alpha 会让门面变成实心色块，挡住透视。
+     */
+    public static final float FACE_ALPHA = 0.35F;
+
+    /** 中线颜色：偏暖的黄色，与门面填充的冷色调错开，肉眼一眼能分出哪条是中线。 */
+    private static final int CENTER_LINE_RGB = 0xFFD24A;
+    private static final float CENTER_LINE_ALPHA = 0.85F;
+
+    /**
+     * 中线画成一个细长四边形，而不是真正的 GL 线：{@link RenderType#debugQuads()} 只有四边形，
+     * 换批次去画 lines 会多一次 draw call，而且线宽在多数驱动上恒为 1 像素，远近不可控。
+     */
+    public static final double CENTER_LINE_HALF_WIDTH = 0.03;
+
+    /**
+     * 中线沿法向抬起的距离。两个作用：
+     * ① 让它不与门面共面（共面时两者深度几乎相等，会闪）；
+     * ② 让它只出现在"进入侧"，于是从背面看门时中线被门面挡在后面 ——
+     *    这就成了肉眼分辨朝向的线索（看得见中线 = 你站在进门的那一侧）。
+     */
+    public static final double CENTER_LINE_OFFSET = 0.02;
+
+    private PortalSurfaceRenderer() {
+    }
+
+    /**
+     * 画一道门的面：半透明填充 + 中线。
+     *
+     * <p>自带 {@code endBatch}：debugQuads 是一个独立批次，如果留给调用方收尾，
+     * 漏掉一次就会静默什么都不显示（顶点留在 builder 里不提交），这种"没有报错的缺失"最难查。
+     * {@code endBatch(RenderType)} 只刷这一个类型，不会打断调用方还开着的 lines 批次，
+     * 所以在描边循环里逐个门调用是安全的。
+     *
+     * @param tintArgb 门面色调（ARGB 或 RGB 都行，alpha 会被 {@link #FACE_ALPHA} 覆盖）
+     */
+    public static void render(MultiBufferSource.BufferSource buffers, PoseStack poseStack,
+                              PortalGeometry geometry, int tintArgb) {
+        if (geometry == null) {
+            return;
+        }
+        Matrix4f matrix = poseStack.last().pose();
+        VertexConsumer consumer = buffers.getBuffer(RenderType.debugQuads());
+        Vector3d normal = geometry.normal();
+
+        drawQuad(consumer, matrix, quadCorners(geometry), normal, withAlpha(tintArgb, FACE_ALPHA));
+        drawQuad(consumer, matrix, centerLineCorners(geometry), normal,
+                withAlpha(CENTER_LINE_RGB, CENTER_LINE_ALPHA));
+
+        buffers.endBatch(RenderType.debugQuads());
+    }
+
+    /**
+     * 门面四角，顺序为「左下 → 右下 → 右上 → 左上」（相对 {@code axisW}/{@code axisH}）。
+     *
+     * <p>这个绕序不是随便定的：{@code (c1-c0) × (c2-c1)} 正好是 {@code axisW × axisH}，
+     * 也就是 {@link PortalGeometry#normal()} 的方向，于是渲染时传的法向与顶点绕序一致。
+     * 这个一致性由测试钉住：绕序一反转，法向就会与可见面相反 —— 平时看不出问题，
+     * 一旦按法向着色或排查朝向就会显示成反面，白花时间。
+     */
+    public static Vector3d[] quadCorners(PortalGeometry geometry) {
+        Vector3d origin = geometry.origin();
+        Vector3d across = new Vector3d(geometry.axisW()).mul(geometry.width());
+        Vector3d up = new Vector3d(geometry.axisH()).mul(geometry.height());
+        return new Vector3d[]{
+                new Vector3d(origin),
+                new Vector3d(origin).add(across),
+                new Vector3d(origin).add(across).add(up),
+                new Vector3d(origin).add(up)
+        };
+    }
+
+    /** 中线四角：沿门面中心竖着一条细长四边形，绕序与 {@link #quadCorners} 相同（便于共用同一份法向）。 */
+    public static Vector3d[] centerLineCorners(PortalGeometry geometry) {
+        double half = centerLineHalfWidth(geometry);
+        double midU = geometry.width() / 2.0;
+        double u0 = midU - half;
+        double u1 = midU + half;
+        Vector3d lift = new Vector3d(geometry.normal()).mul(CENTER_LINE_OFFSET);
+        return new Vector3d[]{
+                localToWorld(geometry, u0, 0.0).add(lift),
+                localToWorld(geometry, u1, 0.0).add(lift),
+                localToWorld(geometry, u1, geometry.height()).add(lift),
+                localToWorld(geometry, u0, geometry.height()).add(lift)
+        };
+    }
+
+    /**
+     * 中线的半宽。窄门（宽度小于 4 倍半宽、约 0.12 格以下的异常门）时按宽度收窄，
+     * 否则 u0 会跑到门面外，中线就"漏"出边界，看着像贴错位置。
+     */
+    public static double centerLineHalfWidth(PortalGeometry geometry) {
+        return Math.min(CENTER_LINE_HALF_WIDTH, geometry.width() / 4.0);
+    }
+
+    /** 局部 {@code (u, v)} → 世界点（门面平面内，d = 0）。 */
+    public static Vector3d localToWorld(PortalGeometry geometry, double u, double v) {
+        return new Vector3d(geometry.origin())
+                .fma(u, geometry.axisW())
+                .fma(v, geometry.axisH());
+    }
+
+    /**
+     * 把 ARGB 里的 alpha 换掉、只保留 RGB。
+     *
+     * <p>为什么不是乘一下：调用方给的 tint 常写成 0xFFFF0000（自以为是不透明的红），
+     * 相乘得到 0.35 的同时也把"我本来想表达的主色"污染了；直接替换 alpha 语义更直白 ——
+     * 这里只管色相，透明度由本类按场景决定。
+     */
+    public static int withAlpha(int argb, float alpha) {
+        int a = Math.max(0, Math.min(255, Math.round(alpha * 255.0F)));
+        return (a << 24) | (argb & 0x00FF_FFFF);
+    }
+
+    /** 4 个顶点按给定绕序喂给 QUADS：0-1-2-3 正好两个三角形，不必自己拆。 */
+    private static void drawQuad(VertexConsumer consumer, Matrix4f matrix, Vector3d[] corners,
+                                 Vector3d normal, int argb) {
+        int r = (argb >> 16) & 0xFF;
+        int g = (argb >> 8) & 0xFF;
+        int b = argb & 0xFF;
+        int a = (argb >> 24) & 0xFF;
+        float nx = (float) normal.x;
+        float ny = (float) normal.y;
+        float nz = (float) normal.z;
+        for (Vector3d corner : corners) {
+            consumer.addVertex(matrix, (float) corner.x, (float) corner.y, (float) corner.z)
+                    .setColor(r, g, b, a)
+                    .setNormal(nx, ny, nz);
+        }
+    }
+}

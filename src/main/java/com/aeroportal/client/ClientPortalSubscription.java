@@ -1,0 +1,189 @@
+package com.aeroportal.client;
+
+import com.aeroportal.AeroPortals;
+import com.aeroportal.config.AeroPortalsConfig;
+import com.aeroportal.net.PortalViewSubscribePayload;
+import com.aeroportal.portal.PortalLink;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import net.minecraft.client.Minecraft;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.network.PacketDistributor;
+
+/**
+ * 真实运行时的区块订阅：普通玩家进门后，客户端主动向服务端要目标侧的区块/地形。
+ *
+ * <p>为什么需要这个类：{@code PortalViewSubscribePayload} 此前只有冒烟 harness
+ * （{@link ClientSmokeHarness}）会发，也就是只有 CI 能拿到目标侧数据。普通玩家进门后
+ * 服务端只在登录/建门时下发 <em>门列表</em>（{@code PortalLinkSyncPayload}），
+ * 目标侧区块数据没有任何人请求，于是透视永远画不出地形。这里把"客户端发现新门 → 订阅"
+ * 接进正常 tick 循环。
+ *
+ * <p>为什么按"新增的门"而不是每 tick 全量发：服务端 {@code handleSubscribe} 会
+ * 同步生成半径内所有区块再逐个序列化，单个包就够重；每 tick 重发会把服务端打满，
+ * 网络层也会刷屏。
+ */
+@EventBusSubscriber(modid = AeroPortals.MODID, value = Dist.CLIENT)
+public final class ClientPortalSubscription {
+
+    /**
+     * 配置未加载时的兜底半径。数值必须与 {@code AeroPortalsConfig.VIEW_RADIUS_CHUNKS}
+     * 的默认值（8）一致：兜底路径只在启动早期/配置异常时走到，一旦和默认值不同，
+     * 表现就成了"有时候透视范围突然变一半"，很难查。
+     */
+    private static final int FALLBACK_RADIUS_CHUNKS = 8;
+
+    /**
+     * 无头冒烟（{@code AEROPORTAL_SMOKE=1}）时让 {@link ClientSmokeHarness} 独占订阅。
+     *
+     * <p>原因有两个：①冒烟世界是复用存档，里面留着几百万格外的历史测试门，
+     * 按配置半径 8 订阅会在那些坐标强制生成 17×17 区块，CI 里极易像此前跨维度 GameTest
+     * 那样卡死；②harness 自己用半径 2 已经覆盖了断言需要的区块，两边都发只是重复冲服务端。
+     */
+    private static final boolean SMOKE_HARNESS_OWNS_SUBSCRIPTION =
+            "1".equals(System.getenv("AEROPORTAL_SMOKE"));
+
+    /** 上一次 tick 看到的门 id。用来算出"这一帧新增了哪些门"。 */
+    private static Set<UUID> previousIds = Set.of();
+
+    /**
+     * 已经发过订阅的门。防止同一扇门每 tick 重复发包。
+     *
+     * <p>断线/切世界时清空（见 {@link #onLoggingOut}）：服务端换实例后区块数据全部作废，
+     * 重连进同一个存档时如果还记着"订阅过"，客户端就再也不会请求，画面会是空的。
+     */
+    private static final Set<UUID> subscribedIds = new LinkedHashSet<>();
+
+    private ClientPortalSubscription() {
+    }
+
+    @SubscribeEvent
+    public static void onClientTick(ClientTickEvent.Post event) {
+        if (SMOKE_HARNESS_OWNS_SUBSCRIPTION) {
+            return;
+        }
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft.level == null || minecraft.player == null) {
+            // 门集合为空时的兜底清理：没有世界就清掉订阅记录。
+            // 这条路径同时兜住"切世界没有 LoggingOut 事件"的边界——只要新世界还没同步到门，
+            // 记录就已经被清空，重新进世界后能重新订阅。
+            reset();
+            return;
+        }
+        if (minecraft.getConnection() == null) {
+            // 连接已断开但 level 字段还没清（登出中的一帧）：这时候发包会打空，顺便清记录。
+            reset();
+            return;
+        }
+
+        List<PortalLink> links = ClientPortalCache.links();
+        if (links.isEmpty()) {
+            // 没有门：等于"不在任何门的观测期"，清空记录，下次同步到门时重新订阅。
+            reset();
+            return;
+        }
+
+        Set<UUID> current = ids(links);
+        List<UUID> fresh = newIds(previousIds, current);
+        previousIds = current;
+        if (fresh.isEmpty()) {
+            return;
+        }
+
+        int radius = viewRadiusChunks();
+        for (UUID id : fresh) {
+            if (subscribedIds.add(id)) {
+                PacketDistributor.sendToServer(new PortalViewSubscribePayload(id, radius));
+            }
+        }
+        AeroPortals.LOGGER.debug("subscribed {} new portal(s) with radius {} (total tracked {})",
+                fresh.size(), radius, subscribedIds.size());
+    }
+
+    /**
+     * 断线清理。
+     *
+     * <p>用 {@code ClientPlayerNetworkEvent.LoggingOut}（已用 javap 对
+     * compiledWithNeoForge jar 确认该类存在且非抽象）而不是自己猜的等价事件：
+     * 它在 {@code ClientPacketListener} 关闭时发，正好是"服务端数据全部失效"的那一刻。
+     */
+    @SubscribeEvent
+    public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
+        reset();
+    }
+
+    private static void reset() {
+        previousIds = Set.of();
+        subscribedIds.clear();
+    }
+
+    /** 门列表 → id 集合。保留顺序，方便测试和日志稳定。 */
+    static Set<UUID> ids(Collection<PortalLink> links) {
+        Set<UUID> out = new LinkedHashSet<>();
+        if (links == null) {
+            return out;
+        }
+        for (PortalLink link : links) {
+            if (link == null || link.id() == null) {
+                // 缓存里不该有 null（服务端下发的都是完整门），但这里抛异常会打断整帧 tick，
+                // 代价远大于丢一扇门的订阅。
+                continue;
+            }
+            out.add(link.id());
+        }
+        return out;
+    }
+
+    /**
+     * 纯函数：当前集合里有哪些 id 是上一个集合没有的。
+     *
+     * <p>抽成静态纯函数是为了能脱离 Minecraft 运行时做单元测试——
+     * 订阅时机一旦写错，表现是"每 tick 刷包"或者"新门永远不订阅"，
+     * 两种都不会崩，靠肉眼很难发现。
+     */
+    static List<UUID> newIds(Set<UUID> previous, Collection<UUID> current) {
+        if (current == null || current.isEmpty()) {
+            return List.of();
+        }
+        Set<UUID> before = previous == null ? Set.of() : previous;
+        Set<UUID> seenInThisCall = new LinkedHashSet<>();
+        List<UUID> fresh = new ArrayList<>();
+        for (UUID id : current) {
+            if (id == null || before.contains(id)) {
+                continue;
+            }
+            if (seenInThisCall.add(id)) {
+                fresh.add(id);
+            }
+        }
+        return fresh;
+    }
+
+    /**
+     * 订阅半径：取配置值，配置还没加载完时退回 {@link #FALLBACK_RADIUS_CHUNKS}。
+     *
+     * <p>{@code ModConfigSpec.ConfigValue.get()} 在配置未加载时会抛
+     * {@code IllegalStateException}——客户端在 config 落盘前就开始 tick 是有可能的，
+     * 而这里只是一个半径，不值得让整个 tick 挂掉。
+     */
+    static int viewRadiusChunks() {
+        try {
+            if (AeroPortalsConfig.SPEC != null && AeroPortalsConfig.SPEC.isLoaded()) {
+                // 服务端 AeroPortalsNetwork.handleSubscribe 会把值夹到 1..16，这里原样传，
+                // 不做二次裁剪：否则配置写 24 时客户端和服务端各夹一次，行为难以解释。
+                return AeroPortalsConfig.VIEW_RADIUS_CHUNKS.get();
+            }
+        } catch (RuntimeException ignored) {
+            // 见方法注释：读配置失败退默认值，不打断 tick。
+        }
+        return FALLBACK_RADIUS_CHUNKS;
+    }
+}
