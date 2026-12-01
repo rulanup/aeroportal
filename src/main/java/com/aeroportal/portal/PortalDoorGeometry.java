@@ -52,6 +52,21 @@ public record PortalDoorGeometry(ResourceKey<Level> dimension, BlockPos a, Block
     }
 
     /**
+     * 由自由点路径（{@link DoorPlane}，不依赖门框方块）算出的门面构造一扇门。
+     *
+     * <p>为什么把换算放在这里而不是调用方：{@code a}/{@code b} 的唯一用途是"日志里说清楚是哪两个角"，
+     * 让这个与几何无关的填值处跟记录定义待在一起，调用方就只负责几何。
+     * 门面本身完全由 {@code plane} 决定，和这两个 BlockPos 没有任何关系。
+     */
+    public static PortalDoorGeometry fromPlane(ResourceKey<Level> dimension, DoorPlane plane) {
+        Vector3d cornerMax = plane.cornerMax();
+        return new PortalDoorGeometry(dimension,
+                BlockPos.containing(plane.origin().x, plane.origin().y, plane.origin().z),
+                BlockPos.containing(cornerMax.x, cornerMax.y, cornerMax.z),
+                plane.origin(), plane.axisW(), plane.axisH(), plane.width(), plane.height());
+    }
+
+    /**
      * 把这扇门框翻译成端点。
      *
      * <p>关键分支：门框可能建在<b>船（Sable 子层级）</b>上。Sable 把子层级的方块放在 plot 网格的

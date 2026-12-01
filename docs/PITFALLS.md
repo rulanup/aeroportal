@@ -527,6 +527,43 @@ int baseX = (int) Math.floor(origin.x) - size / 2;
 凡是"从 `PortalEndpoint` 里直接取数再和世界对齐"的代码，都要停下来问一句"这个数在哪个
 坐标系里"。
 
+## 23. 潜行右键永远到不了方块的 `useItemOn`：写在里面的"确认配对"是死代码
+
+**现象**：手持连接器、潜行右键门框方块，期望"配对建门"，实际什么都没发生；
+在旧实现里更糟 —— 这一下会**清空整把连接器的选点**（那时"右键空气 = 清除"）。
+
+**根因**：原版 `MultiPlayerGameMode#performUseItemOn`（客户端）与
+`ServerPlayerGameMode#useItemOn`（服务端）里，方块 `useItemOn` 的调用条件是：
+
+```java
+boolean flag1 = player.isSecondaryUseActive() && flag;   // 服务端版本还要求 !doesSneakBypassUse(...)
+if (event.getUseBlock().isTrue() || (event.getUseBlock().isDefault() && !flag1)) {
+    ... blockstate.useItemOn(...)          // 潜行时整段被跳过
+}
+...
+itemstack.useOn(useoncontext)              // 潜行走的是这里
+```
+
+`flag` 来自 `Item#doesSneakBypassUse`，普通 `Item` 的默认实现返回 `false`
+（`IItemExtension#doesSneakBypassUse` 的 default 就是 `return false`），
+所以**潜行 = 跳过方块交互、直接调用物品的 `useOn`**。
+把"确认配对"写在 `PortalFrameBlock#useItemOn` 里的 `if (player.isShiftKeyDown())` 分支，
+那段代码一次都不会执行。
+
+**修法**：把潜行语义放到**物品**这一侧（`PortalConnectorItem#useOn` / `#use`），
+方块类只保留非潜行路径。现在的分工是：非潜行点门框方块 → 方块 `useItemOn` → 内腔推导；
+潜行点任何地方 → 物品 `useOn` → 发确认包。同时**删掉**方块里那段死分支，
+并在原位留注释说明它为什么不可能被调到，避免下一个人再把它加回来。
+
+**教训**：`Item#useOn` 与 `Block#useItemOn` 不是"先后两道钩子"，而是**互斥的两条路**
+（潜行时前者、非潜行时后者）。任何"潜行 + 右键方块"的操作都必须落在 `Item#useOn` 上；
+在方块里判断 `isShiftKeyDown` 是无效的。另一个容易忽略的连带事实：
+若 `useOn` 返回 `PASS`，客户端还会继续调 `Item#use`（`Minecraft#startUseItem` 的 fallthrough），
+所以"一次点击走了两步"也可能来自这里。
+
+相关代码：`PortalConnectorItem#useOn`、`PortalFrameBlock#useItemOn`、
+`PortalLinkBuilder#confirm`。
+
 ## 附：冒烟红灯时的排查顺序
 
 1. 看 `run/aeroportal-smoke-failure.txt` 里的第一句异常，比控制台日志精确；

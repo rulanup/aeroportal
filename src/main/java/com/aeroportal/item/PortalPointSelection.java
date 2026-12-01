@@ -1,0 +1,161 @@
+package com.aeroportal.item;
+
+import com.aeroportal.portal.DoorPlane;
+import com.aeroportal.portal.PortalDoorGeometry;
+import com.aeroportal.portal.PortalLinkBuilder;
+import com.aeroportal.portal.PortalPlaneMath;
+import net.minecraft.ChatFormatting;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Vector3d;
+
+/**
+ * 自由点建门的服务端状态机：不依赖门框方块，也不依赖"竖直平面"。
+ *
+ * <h2>三次点击</h2>
+ * <pre>
+ * 第 1 点 → 记下这个点（这一侧相当于"左下"）
+ * 第 2 点 → 与第 1 点一起定出宽、以及门面所在的平面（法向取玩家此刻的视线，理由见 PortalPlaneMath）
+ * 第 3 点 → 只定高度（沿 axisH 投影）
+ * </pre>
+ *
+ * <h2>为什么服务端不自己算命中点</h2>
+ * <p>命中点来自客户端射线（见 {@code PortalSelectPointPayload} 的注释）：右键空气时服务端根本
+ * 不知道准星指向哪儿。所以这里只做「信任但有边界」的校验：
+ * 距离离谱的点直接丢弃（正常一次点击不会超过交互距离太多），
+ * 至于"这个点合不合法"（尺寸、视线平行等）由 {@link PortalPlaneMath} 判定并给出原因。
+ *
+ * <h2>为什么这里要自己发提示、而不是返回一个结果让调用方发</h2>
+ * <p>调用方是网络包处理器，它没有"交互结果"这个概念（不经过原版的
+ * {@code InteractionResult} 流程）。把提示与状态推进放在一起，网络包那边就只剩三行转发，
+ * 不会出现"某条失败分支忘了告诉玩家"的静默失败。
+ */
+public final class PortalPointSelection {
+
+    /**
+     * 单次点击到玩家眼睛的最大距离（格）。
+     *
+     * <p>交互距离是 5 格左右（创造模式 5、生存 4.5），自由点还会落在"射线尽头"，
+     * 所以留出余量到 32。这一条不是安全边界（客户端本来就是自己算完发过来的），
+     * 而是坏包与旧版本客户端的兜底：真收到一个十万格外的点，几何会大得离谱。
+     */
+    private static final double MAX_CLICK_DISTANCE = 32.0;
+
+    /** 两个点近到这个程度就当作同一个点：连按两下或预测重放不该被算成两步。 */
+    private static final double SAME_POINT = 1.0e-3;
+
+    private PortalPointSelection() {
+    }
+
+    /** 处理一次"选点"（非确认）。 */
+    public static void selectPoint(ServerPlayer player, ItemStack stack, Vector3d point) {
+        Vec3 eye = player.getEyePosition();
+        double distanceSq = new Vector3d(eye.x, eye.y, eye.z).distanceSquared(point);
+        if (!(distanceSq <= MAX_CLICK_DISTANCE * MAX_CLICK_DISTANCE)) {
+            // 静默丢弃：这不是玩家能理解的操作错误，提示只会让人困惑；
+            // 但也不能当它没发生——日志里留一条，排查"点了没反应"时有据可查
+            com.aeroportal.AeroPortals.LOGGER.warn(
+                    "{} dropped a portal point {} for {}: too far from the player",
+                    com.aeroportal.AeroPortals.MODID, point, player.getGameProfile().getName());
+            return;
+        }
+
+        PortalConnectorState state = PortalConnectorItem.stateOf(stack);
+        ResourceKey<Level> dimension = player.level().dimension();
+        PortalConnectorState.PendingSide pending = state.pending();
+
+        // 换了维度：这一侧的点必须重来。已完成的门保留——跨维度配对正是靠它。
+        if (pending != null && !dimension.equals(pending.dimension())) {
+            pending = null;
+        }
+
+        if (pending == null || (pending.firstPoint() == null && pending.plane() == null)) {
+            // 本侧还没有任何点：这一下是第 1 点。
+            // withPending 会顺手清掉门框路径的角点（一次选段只能属于一种模式）。
+            PortalConnectorItem.setState(stack, state.withPending(
+                    new PortalConnectorState.PendingSide(dimension, point, null)));
+            PortalLinkBuilder.tell(player, ChatFormatting.YELLOW, "message.aeroportal.point.first",
+                    coordinates(point));
+            return;
+        }
+
+        if (pending.plane() == null) {
+            Vector3d first = pending.firstPoint();
+            if (first == null) {
+                // 理论上到不了（上面的分支已经处理），但坏数据不该走到 NullPointerException
+                PortalConnectorItem.setState(stack, state.withPending(
+                        new PortalConnectorState.PendingSide(dimension, point, null)));
+                PortalLinkBuilder.tell(player, ChatFormatting.YELLOW, "message.aeroportal.point.first",
+                        coordinates(point));
+                return;
+            }
+            if (first.distance(point) < SAME_POINT) {
+                // 同一个点被点了两次（手抖、或者 startPrediction 重放了一次包）：
+                // 不推进状态，只提醒。直接报"宽度不合法"会让玩家以为是自己尺寸算错了。
+                PortalLinkBuilder.tell(player, ChatFormatting.RED, "message.aeroportal.point.same");
+                return;
+            }
+            // 平面在"第二次点击"这一刻定下：此刻玩家正对着想建的那面，视线方向才有意义。
+            // 放到第三点才取视线会把墙算成地板（点上方时玩家必然抬头）。
+            Vec3 look = player.getLookAngle();
+            PortalPlaneMath.Attempt attempt = PortalPlaneMath.fromTwoPointsDetailed(
+                    first, point, new Vector3d(look.x, look.y, look.z));
+            if (!attempt.ok()) {
+                // 失败保留第 1 点：玩家换个位置/角度再点第二下即可，不需要从头来
+                tellReject(player, attempt.reason());
+                return;
+            }
+            DoorPlane plane = attempt.plane();
+            PortalConnectorItem.setState(stack, state.withPending(pending.withPlane(plane)));
+            PortalLinkBuilder.tell(player, ChatFormatting.YELLOW, "message.aeroportal.point.second",
+                    PortalPlaneMath.format(plane.width()));
+            return;
+        }
+
+        PortalPlaneMath.Attempt attempt = PortalPlaneMath.withTopPointDetailed(pending.plane(), point);
+        if (!attempt.ok()) {
+            tellReject(player, attempt.reason());
+            return;
+        }
+        DoorPlane plane = attempt.plane();
+        PortalDoorGeometry door = PortalDoorGeometry.fromPlane(dimension, plane);
+        // 从这里开始与门框路径完全合流：记录一扇门 → 提示 → 等另一维度的那一扇 → 潜行确认
+        PortalLinkBuilder.recordDoor(player, stack, state, door);
+    }
+
+    /** 把失败原因翻译成玩家的操作提示。 */
+    private static void tellReject(ServerPlayer player, PortalPlaneMath.Reason reason) {
+        // 失败时 Attempt 里没有门面（plane == null），所以这里不敢打印"你算出来的尺寸是 X"，
+        // 只报允许范围——那才是玩家接下来真正需要的信息。
+        switch (reason) {
+            case POINTS_TOO_CLOSE -> PortalLinkBuilder.tell(player, ChatFormatting.RED,
+                    "message.aeroportal.point.too_close");
+            case GAZE_PARALLEL_TO_LINE -> PortalLinkBuilder.tell(player, ChatFormatting.RED,
+                    "message.aeroportal.point.parallel");
+            case WIDTH_OUT_OF_RANGE -> PortalLinkBuilder.tell(player, ChatFormatting.RED,
+                    "message.aeroportal.point.width_out_of_range",
+                    PortalPlaneMath.format(PortalPlaneMath.MIN_SPAN),
+                    PortalPlaneMath.format(PortalPlaneMath.MAX_SPAN));
+            case HEIGHT_OUT_OF_RANGE -> PortalLinkBuilder.tell(player, ChatFormatting.RED,
+                    "message.aeroportal.point.height_out_of_range",
+                    PortalPlaneMath.format(PortalPlaneMath.MIN_SPAN),
+                    PortalPlaneMath.format(PortalPlaneMath.MAX_SPAN));
+            case TOP_NOT_ABOVE_LINE -> PortalLinkBuilder.tell(player, ChatFormatting.RED,
+                    "message.aeroportal.point.top_not_above");
+            case OK -> {
+                // 成功不该走到这里；真走到了说明调用方漏判，别静默吞掉
+                com.aeroportal.AeroPortals.LOGGER.warn("{} rejected a valid door plane", com.aeroportal.AeroPortals.MODID);
+            }
+        }
+    }
+
+    /** 聊天里给人看的坐标：半格对齐后仍可能是 .5，所以不取整。 */
+    private static String coordinates(Vector3d point) {
+        return "(" + PortalPlaneMath.format(point.x) + ", "
+                + PortalPlaneMath.format(point.y) + ", "
+                + PortalPlaneMath.format(point.z) + ")";
+    }
+}

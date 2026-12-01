@@ -1,18 +1,43 @@
 package com.aeroportal.item;
 
+import com.aeroportal.AeroPortalsNetwork;
+import com.aeroportal.portal.PortalPlaneMath;
 import com.aeroportal.registry.ModDataComponents;
-import net.minecraft.ChatFormatting;
 import net.minecraft.core.component.DataComponentType;
-import net.minecraft.network.chat.Component;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.InteractionResultHolder;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Vector3d;
 
 /**
- * 传送门连接器：拿着它右键门框方块选角点、潜行右键配对建门，右键空气清除全部选点。
+ * 传送门连接器：选点、配对、建门的入口物品。
+ *
+ * <h2>两条选点路径</h2>
+ * <ul>
+ *   <li><b>门框路径</b>：对着门框方块右键登记两个对角角点，取门框内腔当门面。
+ *       这条路径由 {@code PortalFrameBlock#useItemOn} 接住（非潜行右键方块），几何对齐方块、必然竖直。</li>
+ *   <li><b>自由点路径</b>：对着任意位置（方块或空气）右键，三点定一扇任意平面的门。
+ *       命中点只有客户端知道，因此由本类把点算好后发 {@code PortalSelectPointPayload} 给服务端，
+ *       服务端状态机在 {@link PortalPointSelection}。</li>
+ * </ul>
+ * <p>两条路径完成一扇门之后完全合流（同一份状态、同一个 {@code PortalLinkBuilder}）。
+ *
+ * <h2>手势</h2>
+ * <pre>
+ * 右键（方块或空气）    → 放一个点
+ * 潜行 + 右键           → 确认配对建门（缺一半则提示缺什么）
+ * 左键                  → 撤销上一个点（不挖方块）
+ * 潜行 + 左键           → 清空全部选点
+ * </pre>
+ * <p>为什么"右键空气 = 清除"这个旧手势被撤掉：右键空气现在是自由点路径在空中放点的唯一方式。
+ * 清除入口搬到左键（{@code PortalConnectorUndoHandler}），与参考实现一致。
  *
  * <h2>为什么选点状态存在物品上，而不是服务端静态表</h2>
  * <p>旧实现把「玩家 UUID → 选点」放进 {@code PortalFrameBlock} 的静态 {@code Map}，
@@ -38,37 +63,76 @@ public class PortalConnectorItem extends Item {
     }
 
     /**
-     * 右键空气：清除这把连接器上的全部选点（角点 + 两扇已记录的门框）。
+     * 右键空气：把准星指向的世界点交给服务端，作为自由点路径的一次选点（潜行时改为"确认配对"）。
      *
-     * <p>为什么需要这个入口：建门是一条不归路（会写存档），所以状态机在失败时一律保留选点；
-     * 保留得太多之后，玩家没有任何办法把它清干净——只能把连接器扔了重做一把。
-     * 右键空气是「不指向任何东西」的手势，不会与选角点（必须点门框方块）冲突。
+     * <p>为什么要发包：1.21.1 的 {@code Item#use} 拿不到命中点——原版只发
+     * {@code ServerboundUseItemPacket}（带朝向，不带射线结果），服务端因此不知道玩家到底点了哪儿。
+     * 既然命中点只有客户端知道，就在客户端算好发过去（详见 {@code PortalSelectPointPayload}）。
      *
-     * <p>空的时候也要提示：一声不响会让玩家以为右键没生效/物品坏了，
-     * 而这恰好是「清除」这个动作最容易被误解的场合。
+     * <p>为什么清除不再在这里：右键空气现在是"放点"，这个手势已经被占用了。
+     * 清空入口搬到了左键（{@code PortalConnectorUndoHandler}：左键撤销一步、潜行左键清空），
+     * 和参考实现一致——它也用左键撤销选点。
      */
     @Override
     public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
         ItemStack stack = player.getItemInHand(hand);
         if (level.isClientSide) {
-            // 客户端只负责摆手反馈：判定与写组件都留在服务端，否则两端各写一次、
-            // 还会因为客户端先改导致「看起来清了但服务端没清」
+            // 只有客户端发：服务端那条 use() 不需要做任何事（判定全在收包侧），
+            // 两端各自推进一次状态会让"一次点击 = 走两步"。
+            AeroPortalsNetwork.sendSelection(player, hand, aimPoint(player), player.isShiftKeyDown());
             return InteractionResultHolder.sidedSuccess(stack, true);
         }
-
-        PortalConnectorState state = stateOf(stack);
-        boolean hadSomething = !state.isEmpty();
-        if (hadSomething) {
-            setState(stack, PortalConnectorState.EMPTY);
-        }
-
-        // 用 action bar（第二个参数 true）而不是聊天栏：清除是高频、可重复的手势，
-        // 每次都往聊天里刷一行会把真正的建门提示顶掉
-        player.displayClientMessage(Component.translatable(hadSomething
-                        ? "message.aeroportal.connector.cleared"
-                        : "message.aeroportal.connector.already_empty")
-                .withStyle(hadSomething ? ChatFormatting.GREEN : ChatFormatting.GRAY), true);
         return InteractionResultHolder.sidedSuccess(stack, false);
+    }
+
+    /**
+     * 右键方块（不含门框方块——那种情况被 {@code PortalFrameBlock#useItemOn} 先接住了）：
+     * 把点击落点交给服务端选点。
+     *
+     * <p>为什么连方块点击也走包、而不是让服务端直接用自己的 {@code UseOnContext}：
+     * 那会变成"方块由服务端算、空气由客户端算"两条链路，落点对齐规则、潜行判断各写一遍，
+     * 迟早会出现"同一次点击两条路给出不同结果"。现在两端都只有一件事——
+     * 客户端把点算好发出去，服务端只认包。
+     *
+     * <p>返回值必须是 {@link InteractionResult#SUCCESS}（consumesAction）：
+     * 否则原版 {@code Minecraft#startUseItem} 会继续调 {@code Item#use}，
+     * 同一次右键就发两个包——玩家看到的是"点一下跳了两步"。
+     */
+    @Override
+    public InteractionResult useOn(UseOnContext context) {
+        Player player = context.getPlayer();
+        if (player == null) {
+            return InteractionResult.PASS;
+        }
+        if (context.getLevel().isClientSide) {
+            Vec3 hit = context.getClickLocation();
+            AeroPortalsNetwork.sendSelection(player, context.getHand(),
+                    PortalPlaneMath.align(new Vector3d(hit.x, hit.y, hit.z)), player.isShiftKeyDown());
+        }
+        return InteractionResult.SUCCESS;
+    }
+
+    /**
+     * 准星指向的世界点：命中方块就用命中点，否则取视线尽头的那个点。
+     *
+     * <p>为什么用 {@code pick} 而不是直接读 {@code Minecraft.hitResult}：右键空气时
+     * {@code hitResult} 是 MISS（没有方块），而这里需要一个具体的空气点作为门角。
+     * "射线尽头"是玩家对"准星指向哪儿"最自然的理解。
+     *
+     * <p>为什么对齐到半格：不加这一层，玩家永远得不到整/半格尺寸的门（每次都是 2.734 宽），
+     * 也没法和门框路径的整数尺寸对上观感。
+     */
+    private static Vector3d aimPoint(Player player) {
+        double reach = player.blockInteractionRange();
+        HitResult hit = player.pick(reach, 1.0F, false);
+        if (hit.getType() == HitResult.Type.BLOCK) {
+            Vec3 location = hit.getLocation();
+            return PortalPlaneMath.align(new Vector3d(location.x, location.y, location.z));
+        }
+        Vec3 eye = player.getEyePosition();
+        Vec3 look = player.getLookAngle();
+        return PortalPlaneMath.align(new Vector3d(
+                eye.x + look.x * reach, eye.y + look.y * reach, eye.z + look.z * reach));
     }
 
     /** 读取这件物品上的选点状态；从未写过时返回 {@link PortalConnectorState#EMPTY}（组件缺失，不是错误）。 */

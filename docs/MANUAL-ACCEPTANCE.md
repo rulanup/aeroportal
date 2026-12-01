@@ -109,6 +109,27 @@ pwsh scripts/sync-remote.ps1
 > 于是：**想让"人站在船上就能看见门"，船那扇必须是后完成的那扇。**
 > 顺序就是：先去另一个维度选一扇 → 再回船上选船上的门框 → 潜行右键。
 
+### 路径一之二：自由点（三点，任意平面，不需要门框方块）
+
+1. 手持连接器，对着**任意位置**（方块表面或空气）右键 = 第 1 点；
+2. 右键第 2 点：两点定宽度，同时按**你此刻的视线**定出门面平面（正对墙 → 那面墙；低头 → 地板）；
+3. 右键第 3 点：定高度（沿门面高度方向投影）；
+4. 一扇完成 → 换维度再完成一扇 → **潜行右键**配对建门。
+
+```text
+手势：右键 = 放点   潜行右键 = 配对/放弃   左键 = 撤销一步   潜行左键 = 全清
+```
+
+> **限制（【代码】）：斜门只有"能建出来"，没有真机观感证据。** 数据层与渲染层都支持任意
+> 正交基底（见验收项 H），但三点手势本身、半格对齐的落点手感、以及"门内画面在斜面上朝向
+> 是否正确"全部没有观测。
+>
+> **限制（【代码】）：对着门框方块右键仍然走门框路径。** 想在门框方块上放自由点，
+> 把准星挪到相邻方块或空气。
+>
+> **限制（【代码】）：同维度两扇门依旧配不上。** 与门框路径共用 `withCompletedDoor`，
+> "同维度 = 重选"的规则没变，所以自由点路径也**只能配跨维度门**。
+
 ### 路径二：`/aeroportal` 命令（权限等级 2）
 
 ```sh
@@ -249,6 +270,19 @@ pwsh scripts/sync-remote.ps1
 
 ---
 
+## 7.5 验收项 H：自由点建门 + 斜着放的门（任意平面）
+
+| 项 | 内容 |
+| --- | --- |
+| **前置** | 创造模式；两把连接器（主手一把即可，但配错时要能重来）；一个空场地（悬空或平地上方都行，**不需要任何门框方块**） |
+| **步骤** | ① 正对一堵墙，右键点两下（同一水平高度、相距 3 格）→ 提示"宽度 3.00，点第三点定高"；② 向上点第三点 → 提示"已记录"；③ 换维度再这样建一扇 → 潜行右键配对；④ 回到第一扇，站远一点观察门内画面；⑤ **斜着放**：低头 45° 对着地面/墙的斜向棱边点前两点，第三点向上 → 得到一扇斜面门；⑥ 左键一次（撤销一个点）、再潜行左键（全清），观察提示 |
+| **期望（当前实现应有）** | ① 每一下点击都有聊天反馈，第 1/2/3 点分别提示坐标、宽度、完成；② 门建好后 `/aeroportal list` 多一条，F3 第 1 行 `synced portals` 加一；③ 6 米外的门内能看到对面维度地形（跨维度时是线框地形，验收项 F）；④ 斜门也能建出来，门面矩形贴合你点的三点；⑤ 左键撤销时**不挖掉方块**（手持连接器且有选点时左键只撤销）；⑥ 视线几乎沿着两点连线点第二下 → 提示"视线几乎沿着这条边"，而不是静默失败 |
+| **失败典型** | **点了没反应** → 客户端没发 `PortalSelectPointPayload`（`Item#use` 只在该路径发）或服务端判了距离（看日志 `dropped a portal point … too far`）；**一次点击进了两步**（跳过某个点）→ `startPrediction` 重放了包，但服务端有"同点不推进"的守卫，若仍然发生说明 `useOn` 没返回 consumable；**潜行右键没反应** → 确认是否走到了 `useOn`（[PITFALLS.md](PITFALLS.md) 第 23 条）；**门建出来但进不去/画面在背面** → 法向符号（`PortalPlaneMath#fromTwoPointsDetailed` 的符号归一）或渲染端选边，参见验收项 A 的失败典型 |
+| **判据来源** | `PortalPlaneMath`（纯函数：平面推导、越界与退化拒绝）、`PortalPointSelection`（三次点击状态机）、`PortalConnectorItem#use/useOn`（客户端射线 + 发包）、`PortalSelectPointPayload`（协议）、`PortalLinkBuilder#recordDoor/confirm`（与门框路径合流）；单测 `PortalPlaneMathTest`（16 条，含 500 组随机基底往返）、`PortalConnectorStateTest`（自由点状态与撤销）、`PayloadCodecTest`（选点包编解码） |
+| **无实测依据** | 这整条路径**没有进过游戏**：三点手势的落点手感、半格对齐观感、斜门内画面朝向、左键拦截挖掘的客户端表现，全部待观测 |
+
+---
+
 ## 8. 判据来源总表（每条验收项对应到代码）
 
 | 验收项 | 主要代码位置 | 相关自动化覆盖 |
@@ -260,6 +294,7 @@ pwsh scripts/sync-remote.ps1
 | E 同维度不闪回 | `SableCompat#clearPlotPosition`、`PortalTeleportService.java:269-271`/290-295 | 无（反射路径、需要真 Sable + 真玩家） |
 | F 跨维度地形 | `PortalRenderHook#drawRemoteTerrain`、`AeroPortalsNetwork#handleSubscribe`、`RemoteTerrainMath` | `RemoteTerrainMathTest`、`PayloadCodecTest`、xvfb `terrain=`/`terrainBox=` |
 | G 多门同屏 | `PortalRenderHook#onRenderLevel` 的循环与上限 | `ClientPortalCache` 同步计数、`ClientPortalSubscriptionTest` |
+| H 自由点 / 斜门 | `PortalPlaneMath`、`PortalPointSelection`、`PortalConnectorItem#use/useOn`、`PortalSelectPointPayload`、`PortalLinkBuilder` | `PortalPlaneMathTest`、`PortalConnectorStateTest`、`PayloadCodecTest`（**全是纯函数/编解码，没有任何游戏内观测**） |
 
 ---
 
@@ -293,5 +328,7 @@ pwsh scripts/sync-remote.ps1
 4. **真人视角的渲染观感**：所有渲染证据来自无头客户端 + 软光栅 + 固定机位像素断言；
    第三人称、转身、贴面、遮挡、光影（Iris/Oculus）都没验证过。
 5. **所有性能数字**：本文没有给出任何实测耗时/帧率，只引用代码常量（128 格、0.75 格、4 扇、10 tick、16×16、±16、32 粒）。
+6. **验收项 H 整条**：自由点（三点）建门与斜着放的门只有纯函数与编解码测试；
+   客户端射线取点、半格对齐、左键撤销的拦截行为都没有进过游戏。
 6. **`-Daeroportal.velocityDebug` 的接线方式**：`build.gradle` 里确实没有对应的 `-P` 开关，
    本文给的两种做法（临时加 `jvmArguments` / 直接带参数启动）都**没有在本仓库验证过**。

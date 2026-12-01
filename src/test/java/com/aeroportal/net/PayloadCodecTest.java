@@ -21,7 +21,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * 网络包编解码往返测试。
  *
- * <p>为什么单独测这些 payload：四个包都是手写字段顺序的 {@code StreamCodec}，编码侧和解码侧
+ * <p>为什么单独测这些 payload：每个包都是手写字段顺序的 {@code StreamCodec}，编码侧和解码侧
  * 各写一遍。一旦某一侧多写/少读一个字段，线上表现不是抛异常，而是客户端静默收到错位数据
  * （门 id 变成坐标、NBT 长度吃掉下一个字段）。只有在同一份 ByteBuf 上往返一次、并断言
  * "decode 正好读完 encode 写出的字节"，才能把这类不对称在单元测试阶段抓出来。
@@ -310,6 +310,43 @@ class PayloadCodecTest {
         assertEquals(300, decoded.radiusChunks(), "超出单字节的半径也要往返一致");
     }
 
+    // ------------------------------------------- PortalSelectPointPayload
+
+    /**
+     * 选点包往返。
+     *
+     * <p>这个包是自由点建门唯一的客户端 → 服务端通道，字段顺序（confirm, offhand, x, y, z）
+     * 一侧写错就会让服务端把"是否潜行"读成"哪只手"，症状是"潜行点了一下结果放了个点"。
+     */
+    @Test
+    void selectPointRoundTrip() {
+        PortalSelectPointPayload payload = new PortalSelectPointPayload(false, true, 1.5, 64.0, -3.25);
+
+        // 2 个 boolean + 3 个 double：全部定宽，字节数本身就是协议契约
+        assertEquals(2 + 8 * 3, encodedSize(PortalSelectPointPayload.STREAM_CODEC, payload),
+                "选点包应为 2 字节布尔 + 24 字节坐标");
+
+        PortalSelectPointPayload decoded = roundTrip(PortalSelectPointPayload.STREAM_CODEC, payload);
+        assertFalse(decoded.confirm(), "非潜行是选点而不是确认");
+        assertTrue(decoded.offhand(), "副手标志");
+        assertEquals(1.5, decoded.x(), 0.0, "半格坐标必须原样过线（不能被量化成整数）");
+        assertEquals(64.0, decoded.y(), 0.0, "y");
+        assertEquals(-3.25, decoded.z(), 0.0, "负坐标");
+    }
+
+    @Test
+    void selectPointConfirmFlagRoundTrip() {
+        // 确认包里坐标没有意义，但协议仍然对称编码：只测标志位，防止有人"优化"掉坐标字段
+        PortalSelectPointPayload payload = new PortalSelectPointPayload(true, false, 0.0, 0.0, 0.0);
+
+        assertEquals(2 + 8 * 3, encodedSize(PortalSelectPointPayload.STREAM_CODEC, payload),
+                "确认包与选点包必须是同一份字段布局");
+
+        PortalSelectPointPayload decoded = roundTrip(PortalSelectPointPayload.STREAM_CODEC, payload);
+        assertTrue(decoded.confirm(), "潜行右键是确认配对");
+        assertFalse(decoded.offhand(), "主手");
+    }
+
     // ------------------------------------------------------------ 协议 id
 
     @Test
@@ -323,5 +360,7 @@ class PayloadCodecTest {
                 PortalTerrainPayload.TYPE.id(), "PortalTerrainPayload 注册 id");
         assertEquals(ResourceLocation.fromNamespaceAndPath("aeroportal", "view_subscribe"),
                 PortalViewSubscribePayload.TYPE.id(), "PortalViewSubscribePayload 注册 id");
+        assertEquals(ResourceLocation.fromNamespaceAndPath("aeroportal", "select_point"),
+                PortalSelectPointPayload.TYPE.id(), "PortalSelectPointPayload 注册 id");
     }
 }

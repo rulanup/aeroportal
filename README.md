@@ -39,6 +39,7 @@
 | 跨维度地形渲染 | ✅ | 高度场经 `RemoteTerrainMath` 逆变换后提交渲染，并由**独立 scissor 批次**裁到门框矩形内；`terrainBox` 为 y[-63.9,-56.9]，与门框 y[-59.9,-56.9] **上沿重合**，超出门口的部分被裁掉 |
 | 跨维度**画面对齐** | ✅ | 高度场改「中位数居中 + 门竖直中心偏移」，`baseY` 与 `heights` 同源，不再有两次采样错位 |
 | 门框方块建门 | ✅ | 门框方块 + 连接器采集两个对角角点 → 校验竖直矩形 → 建 `PortalLink`；两扇门各用**自己**的维度键与几何配对（不再有"同维度沿法向偏移 8 格"的临时目标端），`/aeroportal settarget <id> <dimension> [x y z]` 可以事后改 B 侧维度/坐标 |
+| 自由点建门（任意平面） | ✅ 代码 / ⚠️ 未进游戏验证 | 手持连接器对着**任意位置**右键三次（第 1-2 点定宽与朝向、第 3 点定高）即可建门，**不需要任何门框方块**。几何是纯函数 `PortalPlaneMath`：两轴正交归一、没有"上方向"硬约束，所以斜着放的门能直接建出来；命中点由客户端射线算出、经 `PortalSelectPointPayload` 发给服务端（`Item#use` 拿不到命中点）。左键撤销一步、潜行左键清空。**门框方块路径完整保留**（对着门框方块右键仍然走原来的内腔推导） |
 | **船载建门入口** | ✅（代码） | `PortalFrameBlock.Door#endpoint(ServerLevel)` 先问 Sable「这个位置属于哪个子层级」；属于就 `transformPositionInverse` 换算成**局部坐标**存 `PortalEndpoint.onSubLevel`，拿不到姿态才退回世界坐标。在船上建的门框因此会变成真正的子层级端点，而不是一扇记在 plot 极远坐标上的世界门 |
 | 创造栏与配方 | ✅ | `aeroportal:main` 创造页含门框与连接器；两者各有 shaped 配方 |
 | 传送反馈 | ✅ | 服务端下发 `SoundEvents.PORTAL_TRAVEL` 与 `ParticleTypes.PORTAL`，不新增客户端类、不新增 S2C 包 |
@@ -47,8 +48,8 @@
 | Sable 依赖 | ✅ | `jarJar(api('dev.ryanhcode.sable-companion:sable-companion-common-1.21.1:1.6.0'))`，maven `https://maven.ryanhcode.dev/releases`（用 `exclusiveContent` 只放行 `dev.ryanhcode.sable-companion` 这一个 group）。产物里的坐标是 `META-INF/jarjar/sable-companion-common-1.21.1-1.6.0.jar` |
 | 性能优化 | ⬜ 未做 | 透视是**逐扇重入** `renderLevel`（代价与门数成正比，上限 `maxVisiblePortals`）；`nestedRenderDepth` 已接进渲染路径。没有距离分级、没有可见性缓存、没有帧预算。另见「已知限制」里 Sable 每 tick 全枚举那条 |
 
-测试源集当前共 **28 个测试类 / 215 个 `@Test`**，其中 **3 个是 `@Disabled`**，全部集中在
-`RenderMathPropertyTest`，每条都注明了"实测不成立"的具体原因，不是漏跑。
+测试源集当前共 **34 个测试类 / 304 个 `@Test`**（`./gradlew test` 报告 304 tests / 3 skipped / 0 failed）。
+3 个 skipped 集中在 `RenderMathPropertyTest`，每条都注明了"实测不成立"的具体原因，不是漏跑。
 
 逐类清点（`src/test` 静态扫描，2026-12-01）：
 
@@ -59,13 +60,14 @@
 | `SetTargetParseTest` | 13 | "指定门 B 目标"的解析 |
 | `PortalSurfaceRendererTest` | 12 | 门面占位四边形 |
 | `PortalLinkEdgeCaseTest` | 12 | 门对持久化边界与损坏存档 |
-| `PayloadCodecTest` | 11 | 4 个 payload 的编解码 |
+| `PayloadCodecTest` | 13 | 5 个 payload 的编解码 |
 | `PortalTransformRotationTest` | 11 | 非对角配对的基底映射（PITFALLS 第 11 条） |
 | `CrossingLocalFrameTest` | 11 | 局部坐标穿越判定与假阳性 |
 | `PortalCrossingEdgeCaseTest` | 10 | 跨越检测边界 |
 | `PortalGeometryEdgeCaseTest` | 10 | 门面几何边界 |
 | `PoseDiffVelocityTrackerTest` | 9 | 姿态差分测速（含 dt≤0、四元数最短弧、容量） |
-| `PortalFrameSelectionTest` | 8 | 角点表容量裁剪 |
+| `PortalPlaneMathTest` | 16 | 自由点门面推导：竖直/斜/地板平面、退化与越界拒绝、随机基底往返 |
+| `PortalConnectorStateTest` | 18 | 连接器状态机（角点/自由点/配对/撤销）与组件编解码 |
 | `PortalLinkPersistenceTest` | 8 | 门对持久化 |
 | `RemoteTerrainMathTest` | 7 | 跨维度地形映射 |
 | `ClientPortalSubscriptionTest` | 6 | 客户端订阅 |
@@ -187,18 +189,49 @@ harness（`ClientSmokeHarness`）在第 300 tick 做断言，把结果写进
 
 ## 用法
 
-门有两条获取途径：调试命令，或者用门框方块自己搭。
+门有三条获取途径：调试命令、用门框方块自己搭、或者干脆不用方块（自由点）。
 
-**用门框方块建门**（普通玩家路径）：
+**手势总表**（手持连接器）：
+
+| 手势 | 作用 |
+|---|---|
+| 右键（方块或空气） | 放一个点（自由点路径） |
+| 对着**门框方块**右键（非潜行） | 登记门框角点（门框路径，见下） |
+| 潜行 + 右键（任意位置） | 确认配对建门；只有半截选点时 = 放弃该次选择 |
+| 左键 | 撤销上一个选点（不会挖掉方块） |
+| 潜行 + 左键 | 清空全部选点（含已记录、待配对的门） |
+
+**路径一：自由点建门（不需要任何门框方块，任意平面）**
+
+1. 右键点第 1 点（这一侧的"左下"）；
+2. 右键点第 2 点：两点定出**宽度**，同时按**你此刻的视线**定出门面所在的平面
+   ——正对着一面墙点就是那面墙，低头朝地板点就是地板；
+3. 右键点第 3 点：只定**高度**（沿门面高度方向投影）；
+4. 完成一扇 → 提示"已记录，去另一个维度"；在另一个维度再完成一扇 → 潜行右键配对建门。
+
+三点的落点都对齐到**半格**，所以常见操作会得到整/半格尺寸。要斜着放门就斜着点：
+门面由前两点的连线与视线决定，没有任何"必须竖直"的限制。
+
+> 为什么第 2 点就定平面、而不是等第 3 点：去点第三个点（门的上沿）时玩家一定会抬头，
+> 那一刻的视线已经不是"正对门面"了，拿它定平面会把一堵墙算成一块地板。
+>
+> 为什么会失败：两点重合、视线几乎沿着两点连线（看不出一张"面"）、宽/高超出 0.5–32 格、
+> 第三点落在连线下方 —— 每种都有各自的提示，失败时已选的进度一律保留。
+
+**路径二：门框方块 + 连接器**（旧路径，完整保留）：
 
 1. 从创造栏 `aeroportal:main`（或配方）拿**门框方块**与**传送门连接器**；
 2. 拿连接器右键点一下门框方块 = 登记角点 A，再右键点对角那块 = 角点 B；
 3. 两点必须落在同一个竖直平面上（同时沿 X 与 Z 错开会被拒绝），围出的矩形需在
    1–21 宽 / 2–21 高之内；成功即建门，并立刻同步给客户端；
-4. 潜行右键 = 放弃当前选择（没有 GUI，否则点错一次只能等重启）。
+4. 潜行右键 = 配对建门 / 放弃当前选择。
 
 门面矩形取的是门框的**内腔**（`width-2 × height-2`）：门框方块是实心的，门面若覆盖门框本身，
 实体就走不过这面墙，跨越检测一次都不会触发 —— 门会变成「看得见但进不去」。
+
+> 两条路径在"一扇门完成"之后完全合流：同一份物品状态、同一个配对入口，
+> 所以可以一侧用门框方块、另一侧用自由点。**注意**：对着门框方块右键永远走门框路径，
+> 想在门框方块的位置放自由点，把准星挪到相邻方块或空气上。
 
 **调试命令**（权限等级 2）：
 

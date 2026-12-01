@@ -8,7 +8,7 @@
   "message.aeroportal.frame.ready": "两个角点已就绪：宽 %s，高 %s。",
   "message.aeroportal.frame.recorded": "门框已记录（%s：%sx%s）。请到另一个维度再建一扇门框，然后潜行右键配对。",
   "message.aeroportal.frame.door_ready": "本维度门框已就绪（%s：%sx%s）。与 %s 已记录的门框潜行右键即可建门。",
-  "message.aeroportal.frame.pair_incomplete": "还缺另一侧：已在 %s 记录一扇门框，请到另一个维度再选两个角点。",
+  "message.aeroportal.frame.pair_incomplete": "还缺另一侧：已在 %s 记录一扇门。请到另一个维度再建一扇门，然后潜行右键配对。",
   "message.aeroportal.frame.dimension_missing": "维度 %s 当前不可用，未建门；已记录的两扇门框保留。",
   "message.aeroportal.frame.same_point": "两次点的是同一个方块，围不出矩形：请点对角位置。",
   "message.aeroportal.frame.size_mismatch": "两侧门面尺寸不同（%sx%s 与 %sx%s）：从较大一侧进入可能从框外出来。",
@@ -17,5 +17,14 @@
   "message.aeroportal.frame.cleared": "已取消角点选择。",
   "message.aeroportal.connector.cleared": "已清除这把连接器上的选点与已记录的门框。",
   "message.aeroportal.connector.already_empty": "这把连接器上没有选点记录，无需清除。",
+  "message.aeroportal.connector.undo": "已撤销上一个选点。潜行左键可清空全部。",
+  "message.aeroportal.point.first": "第 1 点：%s。右键这条边的另一端——前两点决定宽度与门的朝向。",
+  "message.aeroportal.point.second": "宽度 %s。右键门的上沿来定高度。",
+  "message.aeroportal.point.same": "与上一个点位置相同，请先把准星移开再点。",
+  "message.aeroportal.point.too_close": "两点太近，围不出门的一条边。",
+  "message.aeroportal.point.parallel": "视线几乎沿着这条边，门面朝向无法确定：请正对门面再点一次。",
+  "message.aeroportal.point.width_out_of_range": "门宽超出允许范围（%s..%s 格）。",
+  "message.aeroportal.point.height_out_of_range": "门高超出允许范围（%s..%s 格）。",
+  "message.aeroportal.point.top_not_above": "第三点必须落在刚才那条边的高度侧（通常是上方）。",
   "itemGroup.aeroportal.main": "传送门"
 }

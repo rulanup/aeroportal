@@ -1,18 +1,14 @@
 package com.aeroportal.block;
 
-import com.aeroportal.AeroPortals;
-import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.item.PortalConnectorItem;
 import com.aeroportal.item.PortalConnectorState;
 import com.aeroportal.portal.PortalDoorGeometry;
 import com.aeroportal.portal.PortalEndpoint;
-import com.aeroportal.portal.PortalLink;
+import com.aeroportal.portal.PortalLinkBuilder;
 import com.aeroportal.portal.PortalLinkManager;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
-import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
-import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.ItemInteractionResult;
@@ -32,6 +28,10 @@ import org.joml.Vector3d;
  * <p>职责：配合「传送门连接器」采集角点、校验它们能围出一个竖直矩形，
  * 再把两扇门框翻译成两侧 {@link PortalEndpoint} 交给 {@link PortalLinkManager} 建门。
  *
+ * <p>本类只覆盖"按方块内腔开洞"这一条路径（几何对齐方块、必然是竖直平面）。
+ * 任意平面、任意位置的门靠自由点路径（三个点 + 视线定平面），见
+ * {@link com.aeroportal.portal.PortalPlaneMath}；那条路径不需要任何方块。
+ *
  * <p>建门本身不在这里实现：{@code PortalLinkManager} 持有服务器实例和存档数据
  * （{@code PortalSavedData}），方块只负责把"玩家选中的几何"翻译成端点。
  *
@@ -42,14 +42,14 @@ import org.joml.Vector3d;
  * 能成立的模型只有一种：<b>每个维度各自选一对角点，得到一扇门框；再把两扇门框配对</b>。
  * 因此每把连接器最多持有一扇"已记录待配对"的门（{@link PortalDoorGeometry}）和一扇"刚完成、等确认"的门。
  *
- * <h2>状态机（全部由「手持连接器 + 右键门框方块」驱动）</h2>
+ * <h2>状态机（门框路径；全部由「手持连接器 + 右键门框方块」驱动）</h2>
  *
  * <pre>
  * 每个维度内：右键 1 次 → 角点 A；右键对角位置 → 该维度的门框完成（几何在此刻算好并记住）
  * 第一扇完成 → awaiting（提示去另一个维度）
  * 第二扇完成（维度不同于 awaiting）→ fresh（提示潜行右键配对）
  * 同一维度重选 → 覆盖 awaiting 并作废 fresh（否则下次配对的会是新门 + 一张过期门）
- * 潜行右键 → awaiting + fresh 都在则建门；只有一半则提示缺什么（状态保留）
+ * 潜行右键（任意位置）→ awaiting + fresh 都在则建门；只有一半则提示缺什么（状态保留）
  * </pre>
  *
  * <p>已知取舍：同一维度里完成第二扇门会被当成"重选"覆盖掉前一扇，所以<b>两扇门必须分属两个不同维度</b>。
@@ -57,8 +57,19 @@ import org.joml.Vector3d;
  * 将来若要支持同维度两地点相连，应当加显式的第三个槽位，而不是复用这两个槽位的语义。
  *
  * <p>潜行右键之所以承担"确认配对"而不是"取消选择"，是因为建门是一次不可撤销的副作用，
- * 值得多一次显式确认；取消的入口是"只有半截选点（A 已选、B 未选）时潜行右键"，
- * 那种状态下潜行没有任何别的含义。
+ * 值得多一次显式确认；取消的入口是左键（撤销一步）与潜行左键（清空）。
+ *
+ * <p><b>注意潜行右键不会进到本类</b>：原版在潜行时会跳过方块的 {@code useItemOn}
+ * 直接调用物品的 {@code Item#useOn}（{@code doesSneakBypassUse} 对普通物品返回 false）。
+ * 因此"确认配对"的实现不在这个方块里，而在 {@code PortalConnectorItem#useOn} →
+ * {@link com.aeroportal.portal.PortalLinkBuilder#confirm}；本类只负责"非潜行点方块"这条路径。
+ *
+ * <h2>与自由点路径的关系</h2>
+ *
+ * <p>不依赖门框方块的三点路径在 {@link com.aeroportal.item.PortalPointSelection}（客户端发点、
+ * 服务端推进状态），两条路径在"一扇门完成"之后完全合流：
+ * 都写进同一份 {@link PortalConnectorState}，都用 {@link PortalLinkBuilder} 配对建门。
+ * 因此门框方块<b>不再是唯一入口</b>，它只是"按方块内腔精确切矩形"的那条快捷路径。
  *
  * <p>失败一律保留已选状态：玩家重试的最小代价是"再点一次对角位置"或"再潜行一次"，
  * 而不是重选两个维度的四个角点。真正清空只发生在建门成功之后。
@@ -113,12 +124,13 @@ public class PortalFrameBlock extends Block {
         // 表现为"副手选的点跑到主手去了"，而且两边状态会互相覆盖。
         PortalConnectorState selection = PortalConnectorItem.stateOf(stack);
 
-        // 潜行右键 = 「确认配对建门」（或在只选了一半时放弃）。两种分支都在 confirmPair 里说明原因。
-        // 注意：这里刻意不按维度区分——配对用的两扇门本来就分属两个维度，
-        // 玩家站在哪一侧潜行右键都应当等效。
-        if (serverPlayer.isShiftKeyDown()) {
-            return confirmPair(level.getServer(), serverPlayer, stack, selection);
-        }
+        // 这里**没有**"潜行右键 = 确认配对"分支，不是因为不需要，而是因为它永远到不了这里：
+        // 原版 MultiPlayerGameMode#performUseItemOn / ServerPlayerGameMode#useItemOn 里，
+        // 潜行时会跳过方块的 useItemOn 直接调用物品的 Item#useOn
+        // （flag1 = isSecondaryUseActive() && flag，flag 来自 Item#doesSneakBypassUse，
+        // 而连接器是普通 Item，该方法的默认实现返回 false）。
+        // 旧代码把配对写在这个分支里，于是"潜行右键配对"这条路径一次都不会被执行。
+        // 现在潜行入口在 PortalConnectorItem#useOn（按潜行状态发 confirm 包）。
         return selectCorner(serverPlayer, level.dimension(), pos, stack, selection);
     }
 
@@ -143,15 +155,15 @@ public class PortalFrameBlock extends Block {
         // 状态 1：当前维度还没有角点 → 这一下成为角点 A
         if (selection.cornerA() == null) {
             PortalConnectorItem.setState(stack, selection.withCorner(dimension, pos));
-            tell(player, ChatFormatting.YELLOW, "message.aeroportal.frame.first_corner",
-                    pos.toShortString());
+            PortalLinkBuilder.tell(player, ChatFormatting.YELLOW,
+                    "message.aeroportal.frame.first_corner", pos.toShortString());
             return ItemInteractionResult.SUCCESS;
         }
 
         // 同一个方块点两次：两个角点重合，宽高都会算成 0 或负数，永远围不出矩形。
         // 单独给一条提示，比让它掉进"尺寸不合法"里更好懂（那里会打印 0 宽 0 高，玩家会以为是 bug）。
         if (pos.equals(selection.cornerA())) {
-            tell(player, ChatFormatting.RED, "message.aeroportal.frame.same_point");
+            PortalLinkBuilder.tell(player, ChatFormatting.RED, "message.aeroportal.frame.same_point");
             return ItemInteractionResult.SUCCESS;
         }
 
@@ -161,153 +173,10 @@ public class PortalFrameBlock extends Block {
             return ItemInteractionResult.SUCCESS;
         }
 
-        // 本维度选点完成：角点交接给门框，"选了一半"的状态随之清掉，
-        // 否则下一记右键会被当成同一扇门的第三个角点。
-        // 「同维度覆盖 awaiting 并作废 fresh」这条规则在 withCompletedDoor 里，这里不重复。
-        PortalConnectorState next = selection.withCompletedDoor(door);
-        PortalConnectorItem.setState(stack, next);
-
-        if (next.fresh() == null) {
-            // 新门成为待配对的那一扇（没有更早的门，或与它同维度）——此时 fresh 一定是空的
-            tell(player, ChatFormatting.YELLOW, "message.aeroportal.frame.recorded",
-                    dimensionName(dimension), (int) door.width(), (int) door.height());
-            return ItemInteractionResult.SUCCESS;
-        }
-
-        // 新门在另一个维度 → 两扇门齐了，只差玩家潜行右键确认
-        tell(player, ChatFormatting.YELLOW, "message.aeroportal.frame.door_ready",
-                dimensionName(dimension), (int) door.width(), (int) door.height(),
-                dimensionName(next.awaiting().dimension()));
-        return ItemInteractionResult.SUCCESS;
-    }
-
-    /**
-     * 潜行右键：确认配对建门。
-     *
-     * <p>只有 {@code awaiting} 与 {@code fresh} 都在时才真的建门——建门会写入存档，是唯一的不可撤销副作用，
-     * 所以需要一次显式确认。缺一条腿时只提示缺什么并<b>保留</b>状态（规则：失败不清空）。
-     *
-     * <p>唯一会清空的情况是"只选了一个角点、还没凑成一扇门"：此时潜行没有第二种含义，
-     * 当作放弃选择（{@code message.aeroportal.frame.cleared}）最不容易误伤已完成的门框。
-     *
-     * <p>建门成功后清空的是<b>手里这把连接器</b>（{@code stack}），不是"这个玩家的"状态：
-     * 玩家另一只手里那把连接器上的选点不该被顺手清掉。
-     */
-    private static ItemInteractionResult confirmPair(MinecraftServer server, ServerPlayer player,
-                                                     ItemStack stack, PortalConnectorState selection) {
-        PortalDoorGeometry first = selection.awaiting();
-        PortalDoorGeometry second = selection.fresh();
-
-        if (first != null && second != null) {
-            // 传参顺序 = A/B 顺序：刚完成的那扇（second）做 A 侧，理由见 buildLink 的注释（渲染只认 dimA）
-            return buildLink(server, player, stack, second, first);
-        }
-        if (first != null) {
-            // 只记录了一扇：告诉玩家还缺哪一步，状态原样保留
-            tell(player, ChatFormatting.GRAY, "message.aeroportal.frame.pair_incomplete",
-                    dimensionName(first.dimension()));
-            return ItemInteractionResult.SUCCESS;
-        }
-        if (selection.cornerA() != null) {
-            // 只有半截选点：显式放弃，避免玩家被一个误点的角点卡住
-            PortalConnectorItem.setState(stack, selection.withoutCorner());
-            tell(player, ChatFormatting.GRAY, "message.aeroportal.frame.cleared");
-            return ItemInteractionResult.SUCCESS;
-        }
-        tell(player, ChatFormatting.GRAY, "message.aeroportal.frame.nothing_selected");
-        return ItemInteractionResult.SUCCESS;
-    }
-
-    /**
-     * 把两扇已完成的门框配成一扇门。两侧各用<b>自己</b>的维度键与几何，不再有同维度偏移的临时行为。
-     *
-     * <p>参数顺序就是 A/B 顺序：{@code nearSide} 落 {@code endpoint a + dimA}，{@code farSide} 落
-     * {@code endpoint b + dimB}。调用方刻意传"刚完成的那扇"做 A 侧，理由是渲染方向不对称：
-     * {@code PortalRenderHook} 只画 {@code link.dimA() == 当前维度} 的门，B 侧仅仅作为"透过 A 看到的远端"存在。
-     * 把玩家确认时所在的那一侧定为 A，他才有机会立刻看到门里有画面；反过来（旧门做 A）会让刚建好的门完全不渲染，
-     * 玩家会以为"点了没反应"。传送本身是双向的（{@code PortalTeleportService} 两侧互为目的地），所以这只影响可见性。
-     */
-    private static ItemInteractionResult buildLink(MinecraftServer server, ServerPlayer player, ItemStack stack,
-                                                   PortalDoorGeometry nearSide, PortalDoorGeometry farSide) {
-        // 建门要服务器实例：PortalLinkManager 自己持有 server，但它的来源 AeroPortals.links()
-        // 要等 ServerStartedEvent 之后才非空；这里两个都判空，缺任何一个都当作"暂时不能建门"，
-        // 而不是抛 NPE 把整个交互打挂（方块方法在数据生成/测试环境里也可能被非 ServerLevel 的 Level 调到）。
-        PortalLinkManager manager = AeroPortals.links();
-        if (manager == null || server == null) {
-            AeroPortals.LOGGER.warn("{} cannot create portal link: links={} server={}",
-                    AeroPortals.MODID, manager, server);
-            tell(player, ChatFormatting.RED, "message.aeroportal.frame.link_failed", "no server");
-            return ItemInteractionResult.SUCCESS;
-        }
-
-        // 两侧维度都必须真的存在。PortalLink 只存 ResourceKey，维度缺失时这门永远进不去，
-        // 与其建一扇"看得见但用不了"的门，不如当场拒绝并保留两扇门框，换掉数据包/维度后还能重试。
-        if (server.getLevel(nearSide.dimension()) == null) {
-            tell(player, ChatFormatting.RED, "message.aeroportal.frame.dimension_missing",
-                    dimensionName(nearSide.dimension()));
-            return ItemInteractionResult.SUCCESS;
-        }
-        if (server.getLevel(farSide.dimension()) == null) {
-            tell(player, ChatFormatting.RED, "message.aeroportal.frame.dimension_missing",
-                    dimensionName(farSide.dimension()));
-            return ItemInteractionResult.SUCCESS;
-        }
-
-        PortalLink link;
-        try {
-            link = manager.create(nearSide.endpoint(server.getLevel(nearSide.dimension())),
-                    farSide.endpoint(server.getLevel(farSide.dimension())),
-                    nearSide.dimension(), farSide.dimension());
-        } catch (RuntimeException failure) {
-            // 只 catch RuntimeException：Error（OOM 等）不该被吞掉，让它照常冒到崩溃报告里。
-            AeroPortals.LOGGER.error("{} failed to create portal link {}:{} -> {}:{} ({}x{} / {}x{})",
-                    AeroPortals.MODID,
-                    dimensionName(nearSide.dimension()), nearSide.a().toShortString(),
-                    dimensionName(farSide.dimension()), farSide.a().toShortString(),
-                    (int) nearSide.width(), (int) nearSide.height(),
-                    (int) farSide.width(), (int) farSide.height(), failure);
-            tell(player, ChatFormatting.RED, "message.aeroportal.frame.link_failed",
-                    failure.getClass().getSimpleName());
-            return ItemInteractionResult.SUCCESS;
-        }
-
-        // create 的契约是"返回刚建好的门"，返回 null 说明契约被破坏了。
-        // 按失败处理而不是继续往下走：否则玩家会收到一条"建门成功 + id null"的假提示。
-        if (link == null) {
-            AeroPortals.LOGGER.error("{} PortalLinkManager#create returned null ({}x{} / {}x{})",
-                    AeroPortals.MODID,
-                    (int) nearSide.width(), (int) nearSide.height(),
-                    (int) farSide.width(), (int) farSide.height());
-            tell(player, ChatFormatting.RED, "message.aeroportal.frame.link_failed", "null link");
-            return ItemInteractionResult.SUCCESS;
-        }
-
-        // 成功才清空手里这把连接器的全部状态：否则下一次点击会接在这一对上，
-        // 玩家会以为"新门没生效"，其实是旧的一对还在等他确认。
-        PortalConnectorItem.setState(stack, PortalConnectorState.EMPTY);
-
-        // 客户端只认服务端下发的门列表（ClientPortalCache）；不推一次的话，
-        // 这扇门要等玩家重登才会被渲染，看起来就像"点了没反应"。
-        AeroPortalsNetwork.syncTo(player);
-
-        String shortId = link.id().toString().substring(0, 8);
-        AeroPortals.LOGGER.info(
-                "{} created portal link {}: {}:{} -> {}:{}",
-                AeroPortals.MODID, shortId,
-                dimensionName(nearSide.dimension()), nearSide.a().toShortString(),
-                dimensionName(farSide.dimension()), farSide.a().toShortString());
-        tell(player, ChatFormatting.GREEN, "message.aeroportal.frame.linked",
-                (int) nearSide.width(), (int) nearSide.height(), shortId);
-
-        // 两侧内腔尺寸不一致时 PortalTransform 只做刚体映射、不做缩放：
-        // 从较大一侧靠近边缘进入，出口会落在目标门面矩形之外（传送本身仍然发生）。
-        // 不拒绝是因为"门大小不同"也可能是玩家有意为之（例如高门对宽门），但必须提示。
-        if (Math.abs(nearSide.width() - farSide.width()) > 1.0E-6
-                || Math.abs(nearSide.height() - farSide.height()) > 1.0E-6) {
-            tell(player, ChatFormatting.YELLOW, "message.aeroportal.frame.size_mismatch",
-                    (int) nearSide.width(), (int) nearSide.height(),
-                    (int) farSide.width(), (int) farSide.height());
-        }
+        // 本维度选点完成：状态推进（把半成品交接给门）+ 两条提示都在 PortalLinkBuilder 里，
+        // 与自由点路径共用同一段逻辑。复制一份的话，第一次"只改了一边的提示文案"
+        // 就会让两条入口的行为悄悄分叉。
+        PortalLinkBuilder.recordDoor(player, stack, selection, door);
         return ItemInteractionResult.SUCCESS;
     }
 
@@ -326,7 +195,7 @@ public class PortalFrameBlock extends Block {
         // 门是竖直平面上的矩形：两个对角点若同时沿 X 和 Z 错开，矩形就没有唯一朝向，
         // 后续 PortalEndpoint 的 axisW/axisH 无法确定，所以这里直接拒绝。
         if (dx > 0 && dz > 0) {
-            tell(player, ChatFormatting.RED, "message.aeroportal.frame.not_coplanar");
+            PortalLinkBuilder.tell(player, ChatFormatting.RED, "message.aeroportal.frame.not_coplanar");
             return null;
         }
 
@@ -342,7 +211,7 @@ public class PortalFrameBlock extends Block {
         if (outerWidth < MIN_WIDTH || outerWidth > MAX_WIDTH
                 || outerHeight < MIN_HEIGHT || outerHeight > MAX_HEIGHT
                 || width < 1 || height < 2) {
-            tell(player, ChatFormatting.RED, "message.aeroportal.frame.size_out_of_range",
+            PortalLinkBuilder.tell(player, ChatFormatting.RED, "message.aeroportal.frame.size_out_of_range",
                     outerWidth, MIN_WIDTH, MAX_WIDTH, outerHeight, MIN_HEIGHT, MAX_HEIGHT);
             return null;
         }
@@ -409,12 +278,4 @@ public class PortalFrameBlock extends Block {
                 new Vector3d(originX, minY, originZ), axisW, axisH, width, height);
     }
 
-    /** 维度键 → 聊天里给人看的短名（"minecraft:the_nether" 比 ResourceKey.toString() 干净）。 */
-    private static String dimensionName(ResourceKey<Level> dimension) {
-        return dimension.location().toString();
-    }
-
-    private static void tell(ServerPlayer player, ChatFormatting color, String key, Object... args) {
-        player.displayClientMessage(Component.translatable(key, args).withStyle(color), false);
-    }
 }

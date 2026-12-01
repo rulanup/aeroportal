@@ -1,5 +1,6 @@
 package com.aeroportal.item;
 
+import com.aeroportal.portal.DoorPlane;
 import com.aeroportal.portal.PortalDoorGeometry;
 import io.netty.buffer.Unpooled;
 import net.minecraft.core.BlockPos;
@@ -284,6 +285,114 @@ class PortalConnectorStateTest {
         var decoded = PortalConnectorState.CODEC.parse(NbtOps.INSTANCE, encoded.result().get());
         assertTrue(decoded.result().isPresent(), "decode 失败：" + decoded);
         assertEquals(state, decoded.result().get());
+    }
+
+    // ------------------------------------------------ 自由点（三点）选段
+
+    /** 一扇"已定平面、等第三点"的半成品；几何值固定，断言失败时可直接比对。 */
+    private static PortalConnectorState.PendingSide pendingPlane(ResourceKey<Level> dimension) {
+        DoorPlane plane = new DoorPlane(new Vector3d(1.0, 64.0, 2.0),
+                new Vector3d(1.0, 0.0, 0.0), new Vector3d(0.0, 1.0, 0.0), 2.0, 2.0);
+        return new PortalConnectorState.PendingSide(dimension, new Vector3d(1.0, 64.0, 2.0), plane);
+    }
+
+    @Test
+    void pendingPlaneRoundTripsThroughNbt() {
+        PortalConnectorState state = PortalConnectorState.EMPTY.withPending(pendingPlane(NETHER));
+
+        PortalConnectorState decoded = PortalConnectorState.fromTag(state.toTag());
+
+        // 选中的三点状态要跨存档：丢了它玩家就得从第一个点重选
+        assertEquals(state, decoded);
+        assertNotNull(decoded.pending());
+        assertEquals(NETHER, decoded.pending().dimension());
+        assertEquals(new Vector3d(1.0, 64.0, 2.0), decoded.pending().firstPoint());
+        assertEquals(2.0, decoded.pending().plane().width());
+        assertEquals(new Vector3d(0.0, 1.0, 0.0), decoded.pending().plane().axisH());
+    }
+
+    @Test
+    void pendingFirstPointRoundTripsWithoutPlane() {
+        PortalConnectorState state = PortalConnectorState.EMPTY.withPending(
+                new PortalConnectorState.PendingSide(OVERWORLD, new Vector3d(0.5, 64.0, -0.5), null));
+
+        PortalConnectorState decoded = PortalConnectorState.fromTag(state.toTag());
+
+        assertEquals(state, decoded);
+        assertNull(decoded.pending().plane(), "只点了一个点时不该凭空长出一个平面");
+    }
+
+    @Test
+    void completedDoorClearsPendingPoints() {
+        PortalConnectorState state = PortalConnectorState.EMPTY
+                .withPending(pendingPlane(OVERWORLD))
+                .withCompletedDoor(door(OVERWORLD, new BlockPos(0, 64, 0)));
+
+        // 门已经完成，留着半截选点只会让下一次点击接在同一扇门上
+        assertNull(state.pending(), "完成一扇门之后半成品选点必须清掉");
+        assertNotNull(state.awaiting());
+    }
+
+    @Test
+    void cornerAndPendingAreMutuallyExclusive() {
+        // 一次选段只能属于一种模式：否则"下一次右键走哪条规则"要靠玩家猜
+        PortalConnectorState withPending = PortalConnectorState.EMPTY.withCorner(OVERWORLD, new BlockPos(1, 64, 1))
+                .withPending(pendingPlane(OVERWORLD));
+        assertNull(withPending.cornerA(), "开始自由点选段必须作废门框角点");
+        assertNotNull(withPending.pending());
+
+        PortalConnectorState withCorner = PortalConnectorState.EMPTY.withPending(pendingPlane(OVERWORLD))
+                .withCorner(OVERWORLD, new BlockPos(2, 64, 2));
+        assertNull(withCorner.pending(), "开始门框选段必须作废自由点半成品");
+        assertEquals(new BlockPos(2, 64, 2), withCorner.cornerA());
+    }
+
+    @Test
+    void undoTakesBackOneStepAtATime() {
+        // 半成品自由点 → 先退平面（回到"只点了第一个点"），再退第一个点
+        PortalConnectorState withPlane = PortalConnectorState.EMPTY.withPending(pendingPlane(OVERWORLD));
+        PortalConnectorState withoutPlane = withPlane.undo();
+        assertNotNull(withoutPlane.pending(), "退平面不该连第一个点一起丢");
+        assertNull(withoutPlane.pending().plane());
+        assertEquals(new Vector3d(1.0, 64.0, 2.0), withoutPlane.pending().firstPoint());
+
+        PortalConnectorState empty = withoutPlane.undo();
+        assertNull(empty.pending());
+        assertTrue(empty.isEmpty());
+
+        // 门框角点 → 退掉即空
+        PortalConnectorState corner = PortalConnectorState.EMPTY.withCorner(OVERWORLD, new BlockPos(0, 64, 0));
+        assertTrue(corner.undo().isEmpty());
+
+        // 两扇已完成的门 → 先退较晚的那扇，再退较早的那扇
+        PortalConnectorState paired = PortalConnectorState.EMPTY
+                .withCompletedDoor(door(OVERWORLD, new BlockPos(0, 64, 0)))
+                .withCompletedDoor(door(NETHER, new BlockPos(0, 64, 0)));
+        PortalConnectorState onlyAwaiting = paired.undo();
+        assertNotNull(onlyAwaiting.awaiting(), "较早那扇门不该被一起退掉");
+        assertNull(onlyAwaiting.fresh());
+        assertTrue(onlyAwaiting.undo().isEmpty());
+    }
+
+    @Test
+    void brokenPendingDecodesToNothing() {
+        // 平面被手改成非单位轴：只应该丢掉这个半成品，不该在加载背包时抛异常
+        CompoundTag tag = new CompoundTag();
+        CompoundTag pending = new CompoundTag();
+        pending.putString("dim", "minecraft:overworld");
+        CompoundTag plane = new CompoundTag();
+        plane.putDouble("wx", 3.0); // 非单位轴
+        plane.putDouble("wy", 0.0);
+        plane.putDouble("wz", 0.0);
+        plane.putDouble("hx", 0.0);
+        plane.putDouble("hy", 1.0);
+        plane.putDouble("hz", 0.0);
+        plane.putDouble("width", 2.0);
+        plane.putDouble("height", 2.0);
+        pending.put("plane", plane);
+        tag.put("pending", pending);
+
+        assertNull(PortalConnectorState.fromTag(tag).pending(), "坏掉的平面必须降级成'没有平面'");
     }
 
     @Test

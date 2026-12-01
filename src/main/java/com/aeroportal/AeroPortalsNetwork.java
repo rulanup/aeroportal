@@ -1,14 +1,22 @@
 package com.aeroportal;
 
 import com.aeroportal.client.ClientPortalCache;
+import com.aeroportal.item.PortalConnectorItem;
+import com.aeroportal.item.PortalPointSelection;
 import com.aeroportal.net.PortalChunkPayload;
+import com.aeroportal.net.PortalSelectPointPayload;
 import com.aeroportal.net.PortalTerrainPayload;
 import com.aeroportal.client.RemoteTerrainCache;
 import com.aeroportal.net.PortalLinkSyncPayload;
 import com.aeroportal.net.PortalViewSubscribePayload;
 import com.aeroportal.client.RemoteChunkStorage;
+import com.aeroportal.portal.PortalLinkBuilder;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
+import org.joml.Vector3d;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
@@ -50,6 +58,52 @@ public final class AeroPortalsNetwork {
                         handleSubscribe(payload, serverPlayer);
                     }
                 }));
+
+        // 自由点建门的唯一服务端入口：选点与"确认配对"都走这一个包。
+        // 为什么不像方块那样分成 useOn/use 两条路：右键空气时服务端拿不到命中点，
+        // 而两条路各自判断潜行/维度会让"一次点击走了两步"或"什么都没发生"这类分歧
+        // 出现在两端的条件判断里，很难在代码里看出全貌。收成一个入口之后，
+        // 服务端只有 PortalPointSelection（选点）与 PortalLinkBuilder（配对）两件事。
+        registrar.playToServer(PortalSelectPointPayload.TYPE, PortalSelectPointPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> handleSelectPoint(payload, context.player())));
+    }
+
+    /**
+     * 客户端送达的一次选点/确认。
+     *
+     * <p>这里做三道校验，全部是"信任但有边界"，不是安全边界（坐标本来就由客户端算）：
+     * 手里那只手必须真的是连接器（防止别的物品被误发状态）、
+     * 连接器必须还在（包在按键与到达之间可能已经被丢弃/切换）、
+     * 以及选点距离由 {@link PortalPointSelection} 再把一次关。
+     */
+    private static void handleSelectPoint(PortalSelectPointPayload payload, Player player) {
+        if (!(player instanceof ServerPlayer serverPlayer)) {
+            return;
+        }
+        InteractionHand hand = payload.offhand() ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+        ItemStack stack = serverPlayer.getItemInHand(hand);
+        if (!(stack.getItem() instanceof PortalConnectorItem)) {
+            return;
+        }
+        if (payload.confirm()) {
+            PortalLinkBuilder.confirm(serverPlayer.server, serverPlayer, stack,
+                    PortalConnectorItem.stateOf(stack));
+        } else {
+            PortalPointSelection.selectPoint(serverPlayer, stack,
+                    new Vector3d(payload.x(), payload.y(), payload.z()));
+        }
+    }
+
+    /**
+     * 把准星算出来的世界点发给服务端。**只允许在客户端调用**。
+     *
+     * <p>放在这里而不是 {@code PortalConnectorItem} 里：物品是两端共用的类，
+     * 而"发包"只在客户端发生；集中到网络类，物品那边只需要一行
+     * {@code if (level.isClientSide) send...}，不必引入 {@code PacketDistributor}。
+     */
+    public static void sendSelection(Player player, InteractionHand hand, Vector3d point, boolean confirm) {
+        PacketDistributor.sendToServer(new PortalSelectPointPayload(confirm,
+                hand == InteractionHand.OFF_HAND, point.x, point.y, point.z));
     }
 
     /** 客户端订阅某扇门的目标侧区块：把目标维度半径内的区块序列化发过去。 */
