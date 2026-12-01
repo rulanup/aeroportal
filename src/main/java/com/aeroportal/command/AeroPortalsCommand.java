@@ -28,9 +28,10 @@ import org.joml.Vector3d;
 /**
  * 调试用命令：手工建门/列门/删门。
  *
- * <p>参数解析全部下沉成静态纯函数（{@link #parseCreateCrossDimension}、{@link #matchIdPrefix}、
- * {@link #formatLinkLine}）。这些函数只碰字符串与 {@link ResourceKey}，不依赖 {@link CommandSourceStack}，
- * 才能在纯 JUnit 里覆盖；命令本体只负责把解析结果接到世界和 {@link PortalLinkManager} 上。
+ * <p>参数解析全部下沉成静态纯函数（{@link #parseCreateCrossDimension}、{@link #parseSetTarget}、
+ * {@link #matchIdPrefix}、{@link #formatLinkLine}、{@link #formatListLine}）。这些函数只碰字符串与
+ * {@link ResourceKey}，不依赖 {@link CommandSourceStack}，才能在纯 JUnit 里覆盖；
+ * 命令本体只负责把解析结果接到世界和 {@link PortalLinkManager} 上。
  */
 public final class AeroPortalsCommand {
 
@@ -49,6 +50,15 @@ public final class AeroPortalsCommand {
     /** 跨维度建门的解析结果；维度在解析阶段只做语法校验，是否存在要到运行时查注册表。 */
     public record CrossDimCreateArgs(BlockPos a, BlockPos b, Direction facing,
                                      ResourceKey<Level> dimA, ResourceKey<Level> dimB) {
+    }
+
+    /**
+     * settarget 的解析结果。
+     *
+     * <p>{@code coords} 为 null 表示只换目标维度、B 端点坐标保持不变——这是“同一扇门换个世界”
+     * 的常见用法，不给坐标就不该搬门。
+     */
+    public record SetTargetArgs(ResourceKey<Level> dimB, BlockPos coords) {
     }
 
     public enum IdLookupStatus {
@@ -130,6 +140,37 @@ public final class AeroPortalsCommand {
             return Optional.empty();
         }
         return Optional.of(new CrossDimCreateArgs(corners.get().a(), corners.get().b(), facing, dimA, dimB));
+    }
+
+    /**
+     * settarget 的参数解析：{@code <dimension> [x y z]}。
+     *
+     * <p>维度是必填的：省略维度时“只换维度”和“只挪坐标”都讲得通，纯函数分不清玩家的意图，
+     * 宁可报错也不要猜一个默认维度把门挪到别处。坐标要么一个都不给（B 端点原地不动），
+     * 要么必须给满三个——给一半说明打错了，静默补全会把门挪到玩家没想到的位置。
+     */
+    public static Optional<SetTargetArgs> parseSetTarget(String[] tokens) {
+        if (tokens == null || tokens.length == 0) {
+            return Optional.empty();
+        }
+        // 维度必须在解析阶段就过语法关：等到删完旧门才发现维度写错，代价太大
+        Optional<ResourceKey<Level>> dimB = parseDimension(tokens[0]);
+        if (dimB.isEmpty()) {
+            return Optional.empty();
+        }
+        if (tokens.length == 1) {
+            return Optional.of(new SetTargetArgs(dimB.get(), null));
+        }
+        if (tokens.length != 4) {
+            return Optional.empty();
+        }
+        try {
+            BlockPos pos = new BlockPos(Integer.parseInt(tokens[1]), Integer.parseInt(tokens[2]),
+                    Integer.parseInt(tokens[3]));
+            return Optional.of(new SetTargetArgs(dimB.get(), pos));
+        } catch (NumberFormatException e) {
+            return Optional.empty();
+        }
     }
 
     /**
@@ -232,12 +273,43 @@ public final class AeroPortalsCommand {
                 + " " + formatSize(link.a());
     }
 
+    /** 两侧维度不同即为跨维度门；v1 里这种门要跨世界传送，排障时最容易出问题。 */
+    public static boolean isCrossDimension(PortalLink link) {
+        return !link.dimA().equals(link.dimB());
+    }
+
+    /**
+     * list 专用的行格式：在 {@link #formatLinkLine} 之后补一个 {@code *cross*} 标记。
+     *
+     * <p>标记只加在 list 行上：create/settarget 的确认行紧挨着结果前缀、只有一行，保持固定排版；
+     * 而 list 往往几十行连排，需要一眼扫出跨维度门。两个函数都保留，既有断言的输出也不受影响。
+     */
+    public static String formatListLine(PortalLink link) {
+        return isCrossDimension(link) ? formatLinkLine(link) + " *cross*" : formatLinkLine(link);
+    }
+
     private static String formatPosition(Vector3d p) {
         return String.format(Locale.ROOT, "(%.1f, %.1f, %.1f)", p.x, p.y, p.z);
     }
 
     private static String formatSize(PortalEndpoint endpoint) {
         return String.format(Locale.ROOT, "%.1fx%.1f", endpoint.width(), endpoint.height());
+    }
+
+    /**
+     * 只替换端点原点，坐标系/门面轴/尺寸原样保留。
+     *
+     * <p>用 record 构造函数而不是 {@link PortalEndpoint#world}：B 端点可能挂在子层级（飞船）上，
+     * 换成 {@code world()} 会把它从子层级坐标系里摘出来，位置与渲染都会错位。
+     */
+    public static PortalEndpoint withOrigin(PortalEndpoint current, Vector3d origin) {
+        return new PortalEndpoint(current.space(), origin, current.axisW(), current.axisH(),
+                current.width(), current.height());
+    }
+
+    /** 方块坐标 → 方块中心，与 create 的 {@code + 0.5} 约定一致；不同约定写出的坐标会对不上。 */
+    private static Vector3d blockCenter(BlockPos pos) {
+        return new Vector3d(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
     }
 
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
@@ -249,7 +321,13 @@ public final class AeroPortalsCommand {
                 .then(Commands.literal("list").executes(AeroPortalsCommand::list))
                 .then(Commands.literal("remove")
                         .then(Commands.argument("id", StringArgumentType.word())
-                                .executes(AeroPortalsCommand::remove))));
+                                .executes(AeroPortalsCommand::remove)))
+                // 维度与坐标都塞进 greedyString 再自己切：settarget 的参数个数是 1 或 4，
+                // brigadier 里声明成可选组会导致 "给一半" 在语法层就被判为不完整，拿不到我们想要的 usage 文案
+                .then(Commands.literal("settarget")
+                        .then(Commands.argument("id", StringArgumentType.word())
+                                .then(Commands.argument("args", StringArgumentType.greedyString())
+                                        .executes(AeroPortalsCommand::setTarget)))));
     }
 
     private static int create(CommandContext<CommandSourceStack> ctx) {
@@ -311,10 +389,38 @@ public final class AeroPortalsCommand {
             return 0;
         }
         for (PortalLink link : all) {
-            String line = formatLinkLine(link);
+            String line = formatListLine(link);
             ctx.getSource().sendSuccess(() -> Component.literal(line), false);
         }
         return all.size();
+    }
+
+    /**
+     * 短码没唯一命中时打印统一错误；返回 true 表示 {@code lookup.id()} 可用。
+     *
+     * <p>remove 与 settarget 共用同一套反馈：两条命令对“写错/没找到/有歧义”的措辞必须一致，
+     * 否则玩家得先猜是哪条命令的解析规则不同。
+     */
+    private static boolean resolveLookupOrReport(CommandContext<CommandSourceStack> ctx, String token,
+                                                 List<UUID> ids, IdLookup lookup) {
+        switch (lookup.status()) {
+            case INVALID -> ctx.getSource().sendFailure(Component.literal(
+                    "invalid id: expected 1-32 hex characters, e.g. 1a2b3c4d"));
+            case NOT_FOUND -> ctx.getSource().sendFailure(
+                    Component.literal("no portal matches '" + token + "'"));
+            case AMBIGUOUS -> {
+                // 冲突时报完整 UUID：候选的 8 位短码此刻必然相同，只列短码等于什么都没说
+                List<UUID> candidates = matchingIds(token, ids);
+                String shown = candidates.stream().limit(4).map(UUID::toString)
+                        .collect(Collectors.joining(", "));
+                ctx.getSource().sendFailure(Component.literal("ambiguous id '" + token + "' matches "
+                        + candidates.size() + " portals: " + shown + (candidates.size() > 4 ? ", ..." : "")));
+            }
+            case MATCHED -> {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static int remove(CommandContext<CommandSourceStack> ctx) {
@@ -325,34 +431,95 @@ public final class AeroPortalsCommand {
         String token = StringArgumentType.getString(ctx, "id");
         List<UUID> ids = links.all().stream().map(PortalLink::id).toList();
         IdLookup lookup = matchIdPrefix(token, ids);
-        // 用 switch 表达式而不是语句：枚举被全覆盖，语句形式在末尾还会多出一条“不可达 return”
-        return switch (lookup.status()) {
-            case INVALID -> {
-                ctx.getSource().sendFailure(Component.literal(
-                        "invalid id: expected 1-32 hex characters, e.g. 1a2b3c4d"));
-                yield 0;
-            }
-            case NOT_FOUND -> {
-                ctx.getSource().sendFailure(Component.literal("no portal matches '" + token + "'"));
-                yield 0;
-            }
-            case AMBIGUOUS -> {
-                // 冲突时报完整 UUID：候选的 8 位短码此刻必然相同，只列短码等于什么都没说
-                List<UUID> candidates = matchingIds(token, ids);
-                String shown = candidates.stream().limit(4).map(UUID::toString)
-                        .collect(Collectors.joining(", "));
-                ctx.getSource().sendFailure(Component.literal("ambiguous id '" + token + "' matches "
-                        + candidates.size() + " portals: " + shown + (candidates.size() > 4 ? ", ..." : "")));
-                yield 0;
-            }
-            case MATCHED -> {
-                UUID id = lookup.id();
-                boolean removed = links.remove(id);
-                ctx.getSource().sendSuccess(
-                        () -> Component.literal(removed ? "removed " + shortId(id) + " (" + id + ")" : "not found"),
-                        false);
-                yield removed ? 1 : 0;
-            }
-        };
+        if (!resolveLookupOrReport(ctx, token, ids, lookup)) {
+            return 0;
+        }
+        // resolveLookupOrReport 只在 MATCHED 时放行，所以这里的 id 必然非空
+        UUID id = lookup.id();
+        boolean removed = links.remove(id);
+        ctx.getSource().sendSuccess(
+                () -> Component.literal(removed ? "removed " + shortId(id) + " (" + id + ")" : "not found"),
+                false);
+        return removed ? 1 : 0;
+    }
+
+    /**
+     * 把门的 B 端点改到新维度（可选同时改坐标）。
+     *
+     * <p>只动 B 侧：A 端点、门的朝向/尺寸、A 侧维度都保持原样，玩家看到的还是同一扇门，
+     * 只是它现在通往别处。
+     *
+     * <p>实现上刻意不新增 {@link PortalLinkManager} 方法（这个改动只允许碰本文件）：
+     * 只能 remove(旧 id) + create(新 A, 新 B, dimA, 新 dimB)，代价是 UUID 与短码都会变，
+     * 所以结果里必须把新短码直接打给玩家。
+     */
+    private static int setTarget(CommandContext<CommandSourceStack> ctx) {
+        PortalLinkManager links = AeroPortals.links();
+        if (links == null) {
+            ctx.getSource().sendFailure(Component.literal("no server"));
+            return 0;
+        }
+        String token = StringArgumentType.getString(ctx, "id");
+        String raw = StringArgumentType.getString(ctx, "args");
+        Optional<SetTargetArgs> parsed = parseSetTarget(raw.trim().split("\\s+"));
+        if (parsed.isEmpty()) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "usage: /aeroportal settarget <id> <dimension> [x y z]"));
+            return 0;
+        }
+        SetTargetArgs args = parsed.get();
+
+        List<UUID> ids = links.all().stream().map(PortalLink::id).toList();
+        IdLookup lookup = matchIdPrefix(token, ids);
+        if (!resolveLookupOrReport(ctx, token, ids, lookup)) {
+            return 0;
+        }
+        UUID oldId = lookup.id();
+        Optional<PortalLink> existingLookup = links.get(oldId);
+        if (existingLookup.isEmpty()) {
+            // 刚查到就没了：不能沿用 remove 的 "not found"，那会让玩家以为短码写错了
+            ctx.getSource().sendFailure(
+                    Component.literal("portal vanished before it could be retargeted"));
+            return 0;
+        }
+        PortalLink existing = existingLookup.get();
+
+        // 与 create 一样：解析阶段只校验字符串，维度是否真的存在要在这里查注册表，
+        // 否则会存下一条永远传送不过去的门
+        if (ctx.getSource().getServer().getLevel(args.dimB()) == null) {
+            ctx.getSource().sendFailure(Component.literal("unknown dimension: " + args.dimB().location()));
+            return 0;
+        }
+
+        // 没给坐标就原样保留 B 端点（连子层级坐标系一起保留）：只换维度，门在目标世界的落点不变
+        PortalEndpoint newB = args.coords() == null
+                ? existing.b()
+                : withOrigin(existing.b(), blockCenter(args.coords()));
+
+        boolean removed = links.remove(oldId);
+        if (!removed) {
+            ctx.getSource().sendFailure(Component.literal("could not remove " + shortId(oldId)));
+            return 0;
+        }
+        PortalLink created;
+        try {
+            created = links.create(existing.a(), newB, existing.dimA(), args.dimB());
+        } catch (RuntimeException e) {
+            // remove + create 不是原子的：create 抛异常时旧门已经不在表里了。
+            // 用原参数把门建回去——哪怕 id 再换一次，也比丢一扇门好
+            links.create(existing.a(), existing.b(), existing.dimA(), existing.dimB());
+            ctx.getSource().sendFailure(Component.literal("retarget failed (" + e.getMessage()
+                    + "); original portal restored with a new id"));
+            return 0;
+        }
+
+        UUID newId = created.id();
+        ctx.getSource().sendSuccess(
+                () -> Component.literal("retargeted " + shortId(oldId) + " -> " + formatLinkLine(created)), false);
+        // 玩家必须马上知道短码变了，否则接下来 list/remove 还会拿旧短码去查
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "note: changing the target rebuilds the link, so its id changed: "
+                        + shortId(oldId) + " -> " + shortId(newId) + " (use the new short id)"), false);
+        return 1;
     }
 }

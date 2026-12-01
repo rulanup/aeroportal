@@ -1,11 +1,12 @@
 # 踩坑记录
 
 每个坑按 **现象 → 根因 → 修法** 记。绝大多数是已经修掉的代码缺陷，留着是为了别踩第二次 ——
-其中好几条的"现象"和"根因"几乎没有因果关系，光看报错永远猜不到。三条例外：
+其中好几条的"现象"和"根因"几乎没有因果关系，光看报错永远猜不到。四条例外：
 
 - 第 13 条是流程纪律，不是代码缺陷；
-- 第 14 条对应的问题已绕过（那条 GameTest 被停用），代码仍在，别照原样复活；
-- 第 15 条是环境残留，不是代码问题。
+- 第 14 条是测试环境问题（"本地世界已存在"≠"CI 的干净世界"），那条用例已按修法改好并重新启用；
+- 第 15 条是环境残留，不是代码问题；
+- 第 16 条是推理纪律：把"查不到"当成"不存在"，方向会被带偏。
 
 ## 1. 重入渲染后，门框里只剩天空
 
@@ -269,10 +270,14 @@ Matrix3d s = new Matrix3d()
    不等于"在干净世界上绿"。要证明后者，就得让测试靠近原点，或先在已预生成区域里做，
    不要直接拿 `absolutePos` 的远坐标去当"目标位置"。
 2. **给 GameTest 显式 `timeoutTicks`。** 不写超时的用例卡住时不会失败，只会永远挂着，
-   CI 表现为"一直跑不完"，而日志里没有任何线索。当前 4 个用例都设了 `timeoutTicks = 200`。
+   CI 表现为"一直跑不完"，而日志里没有任何线索。当前 5 个用例都设了 `timeoutTicks = 200`。
 
-**处置**：那条用例的 `@GameTest` 注解被注释掉 —— 方法体与断言全部保留，恢复方式写在注释里
-（改用靠近原点的小坐标，或在已预生成区域挖空）。净结果：GameTest 从 5 个降到 4 个。
+**处置**：那条用例已按上面第 1 条改好并**恢复启用** —— 下界侧改用接近原点的小坐标（`netherX = 0`,
+`netherZ = 0`），主动挖出一块 5×5×5 的空气盒子，不再从结构坐标推导；恢复后的结论是 5/5 通过、
+连跑 3 次稳定。所以 GameTest 现在是 **5 个**，不是"停用留档"。
+
+修法能成立只有两个前提，都写进了测试注释：目标侧坐标必须近原点（否则会强制生成极远区块），
+落点区块必须显式 `setChunkForced`（否则实体留在待插入队列，见第 16 条）。
 
 相关代码：`gametest/PortalTeleportGameTest#testCrossDimensionTeleport`。
 
@@ -289,6 +294,38 @@ GameTest 批量失败，实际一个测试都没跑到。
 **修法**：跑之前先删 `run/world/session.lock`（删整个 `run/world/` 也能解决，代价是重新生成世界、
 更慢）。CI 上同理：缓存了 `run/` 的流水线在任务被取消之后，下一次很可能直接撞上这个锁。
 
+## 16. "查不到 == 不存在"是错误推断：实体查询返回 0 个 ≠ 传送失效
+
+**现象**：跨维度 GameTest 的断言是"下界里没有出现同一个物品"。当时把能想到的查法都试了 ——
+`ServerLevel#getEntities().get(uuid)`（byId）和 `getEntities().getAll()` 全表扫描 —— 都是 0 个
+物品实体，看起来就是 `changeDimension` 没把实体送过去。而传送前后没有任何异常。
+
+**根因**：传送其实一直是好的。诊断日志显示 `changeDimension` 返回了非 null 实体、UUID 与目标位置
+都正确（`target=(1,64,0.35)`、`oldRemoved=true`）。差的是**目标区块只是"已加载"、还不是"实体
+ticking"**：`changeDimension` 末尾通过 `addDuringTeleport` 把新实体放进
+`PersistentEntitySectionManager` 的**待插入队列**，等区块进入 entity-ticking 才真正落位。
+在那之前两种查询都看不到它 —— `getEntities()` 遍历的是各 section 里**已经就位**的实体。
+`getChunk(...)` / `getChunk(..., true)` 只能保证"已加载"，不保证"在 tick"。
+真机上由 `TicketType.PORTAL` 票据（半径 3，落点周围 7×7 区块）加玩家距离把它推进 ticking，
+测试里没有任何东西替它保证。
+
+**修法**：对落点区块显式 `setChunkForced(cx, cz, true)` 后再查询；断言信息里同时打印
+`byId` / 扫描 / `itemEntities` 三个计数，下次失败能直接看出是哪一层没到位。
+产品侧不用改：`PortalTeleportService#teleport` 的跨维度分支本来就已经先加 PORTAL 票据。
+
+**教训（主）**：**"查不到"只是"我没看见"，不是"它不存在"。** 遇到"对象不存在"类断言失败，
+先确认它到底有没有被加入世界 —— 读那条被调用源码看它怎么加入（这里是 `addDuringTeleport`），
+再打日志看返回值（`changeDimension` 返回 null 才是真的没迁成），最后才怀疑产品逻辑。
+方向搞反的代价特别高：它会让人去改一段本来正确的传送代码。
+
+**教训（副）**：**读未编译的 Minecraft 源码不要按行号定位。** 同一份反编译产物在不同批次/版本里
+行号会漂（这次记录里 `changeDimension` 在 2574、`teleportTo` 在 2771，和实际产物对不上），
+按记录的行号跳过去读到的是无关代码，结论自然全错。正确做法是按**内容**搜索（方法签名、
+`addDuringTeleport` 这样的关键字），让搜索结果自己报位置。
+
+相关代码：`gametest/PortalTeleportGameTest#testCrossDimensionTeleport`、
+`teleport/PortalTeleportService#teleport`。
+
 ## 附：冒烟红灯时的排查顺序
 
 1. 看 `run/aeroportal-smoke-failure.txt` 里的第一句异常，比控制台日志精确；
@@ -303,4 +340,6 @@ GameTest 批量失败，实际一个测试都没跑到。
    `crossDimFrames>0` 但门框里看不到地形 → 看 `terrainBox`：为空说明 scissor 矩形没算出来
    （回到 5.4 节的 view 矩阵问题），有值但位置不对 → 高度场以中位数居中、且有 ±16 的夹取
    （ARCHITECTURE 第 6.3 节），不是渲染失败；
-10. GameTest 一条都没跑、只有 `Failed to start the minecraft server` → 第 15 条（先删 `run/world/session.lock`）。
+10. GameTest 一条都没跑、只有 `Failed to start the minecraft server` → 第 15 条（先删 `run/world/session.lock`）；
+11. 跨维度断言"目标维度里查不到实体"、`byId` 与 `getAll` 都是 0 → **先查第 16 条**（目标区块是否
+    entity-ticking），不要先去动传送代码。

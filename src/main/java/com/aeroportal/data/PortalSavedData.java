@@ -25,9 +25,22 @@ public final class PortalSavedData extends SavedData {
     public static PortalSavedData load(CompoundTag tag, HolderLookup.Provider provider) {
         PortalSavedData data = new PortalSavedData();
         ListTag list = tag.getList("links", Tag.TAG_COMPOUND);
+        int skipped = 0;
         for (int i = 0; i < list.size(); i++) {
-            PortalLink link = PortalLink.fromTag(list.getCompound(i));
-            data.links.put(link.id(), link);
+            // 单条损坏不能拖垮整表：读档路径没有别的补救机会，
+            // 一条坏记录抛异常就等于玩家的所有门一起消失（缺 id 会 NPE、id 长度错会 IAE）。
+            try {
+                PortalLink link = PortalLink.fromTag(list.getCompound(i));
+                data.links.put(link.id(), link);
+            } catch (RuntimeException broken) {
+                skipped++;
+                com.aeroportal.AeroPortals.LOGGER.warn(
+                        "skipping unreadable portal link entry #{}: {}", i, broken.toString());
+            }
+        }
+        if (skipped > 0) {
+            com.aeroportal.AeroPortals.LOGGER.warn(
+                    "{} portal link entries were unreadable and skipped", skipped);
         }
         return data;
     }

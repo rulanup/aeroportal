@@ -87,11 +87,19 @@ v' = R_dst→src⁻¹ ( v - v_src_frame(p) ) + v_dst_frame(p')
 
 - **同维度**：`entity.teleportTo(x, y, z)` + 直接设 `deltaMovement` / `yaw` / `pitch`
   （LivingEntity 还要同步 `yHeadRot` / `yBodyRot`，否则第三人称视角会歪），然后刷新采样。
-- **跨维度**：先在目标位置加 `TicketType.PORTAL` 区块票（否则 `changeDimension` 落地时区块
-  可能没加载、实体直接掉进虚空），再走 `changeDimension(DimensionTransition)`，最后丢掉采样
-  （换维度后上一位姿没有意义）。
+- **跨维度**：先在目标位置加 `TicketType.PORTAL` 区块票（半径 3，即落点周围 7×7 区块；否则
+  `changeDimension` 落地时区块可能没加载、实体直接掉进虚空），再走
+  `changeDimension(DimensionTransition)`，最后丢掉采样（换维度后上一位姿没有意义）。
 
-搜索范围是门四角的 AABB 外扩 2 格；门本身零厚度，所以 `boundingBox` 先补 0.5 格厚度避免退化。
+跨维度还有一层容易被误读的时序：`changeDimension` **不会**当场把新实体放进目标世界。它末尾走
+`addDuringTeleport`，把实体放进 `PersistentEntitySectionManager` 的**待插入队列**，等目标区块进入
+**entity-ticking** 才真正落位。所以"传送成功"和"查得到实体"是两个时刻：落点区块只是被 `getChunk`
+拿到"已加载"时，`getEntities().get(id)` 与全表扫描都返回 0 个，看起来像传送失效，实际是实体还没进世界。
+真机上上面那张 PORTAL 票据加上玩家距离就会把区块推进 ticking，产品侧不需要额外动作；测试里没有玩家，
+必须显式 `setChunkForced(..., true)`（见 PITFALLS 第 16 条）。
+
+搜索范围是门四角的 AABB **外扩 2.5 格**（先 `inflate(0.5)` 补厚度、再 `inflate(2.0)` 搜索边距）；
+门本身零厚度，那 0.5 格是为了避免 AABB 退化成一个平面。
 
 传送的可观察副作用就地发出，不新增网络通道：`Level#playSound`（`SoundEvents.PORTAL_TRAVEL`）与
 `ServerLevel#sendParticles`（`ParticleTypes.PORTAL`）本身就按玩家可见范围下发，再加一个 S2C 包

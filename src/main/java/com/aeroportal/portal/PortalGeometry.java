@@ -15,16 +15,18 @@ public record PortalGeometry(Vector3d origin, Vector3d axisW, Vector3d axisH, do
     private static final double EPS = 1e-6;
 
     public PortalGeometry {
-        if (Math.abs(axisW.length() - 1.0) > EPS) {
+        // 全部写成**肯定式**（!(x <= EPS) 而不是 x > EPS）：NaN 参与任何比较都是 false，
+        // 用 ">" 时 NaN 会让校验整体放行 —— 本仓库实测过 NaN 尺寸/NaN 轴能一路通过校验。
+        if (!(Math.abs(axisW.length() - 1.0) <= EPS)) {
             throw new IllegalArgumentException("axisW must be normalized, got length " + axisW.length());
         }
-        if (Math.abs(axisH.length() - 1.0) > EPS) {
+        if (!(Math.abs(axisH.length() - 1.0) <= EPS)) {
             throw new IllegalArgumentException("axisH must be normalized, got length " + axisH.length());
         }
-        if (Math.abs(axisW.dot(axisH)) > EPS) {
+        if (!(Math.abs(axisW.dot(axisH)) <= EPS)) {
             throw new IllegalArgumentException("axisW and axisH must be orthogonal, got dot " + axisW.dot(axisH));
         }
-        if (width <= 0 || height <= 0) {
+        if (!(width > 0) || !(height > 0)) {
             throw new IllegalArgumentException("width/height must be positive");
         }
         // 防御性拷贝：记录组件是可变对象
