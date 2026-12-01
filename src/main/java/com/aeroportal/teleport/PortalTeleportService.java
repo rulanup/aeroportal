@@ -266,6 +266,9 @@ public final class PortalTeleportService {
                 living.setYHeadRot(yaw);
                 living.setYBodyRot(yaw);
             }
+            // Sable 可能在这个实体上记着"我在哪艘船的 plot 坐标"；同维度传送后它仍指向旧船，
+            // 下一 tick 的 updateSubLevelPosition 会把实体重投影回去（表现为过门后闪回）。
+            com.aeroportal.compat.SableCompat.clearPlotPosition(entity);
             // 立刻刷新采样，避免下一 tick 的线段横跨两扇门
             samples.put(entity.getUUID(), new Sample(newPos, level.getGameTime()));
             playTeleportFeedback(level, newPos);
@@ -285,6 +288,9 @@ public final class PortalTeleportService {
         // changeDimension 在实体无法迁移时返回 null（例如实体已被移除/该维度拒绝），
         // 那种情况不能给反馈——否则玩家会听到"传过去了"的声音却还在原地。
         if (moved != null) {
+            // 跨维度天然安全（新维度查不到旧船的 plot），但清一下更稳：
+            // 万一 changeDimension 保留了实体的 Sable 扩展状态，也不会被拉回。
+            com.aeroportal.compat.SableCompat.clearPlotPosition(moved);
             playTeleportFeedback(target, newPos);
         }
         samples.remove(entity.getUUID());

@@ -756,6 +756,46 @@ public final class SableCompat {
         return level == null ? 0 : sideOf(level).ranges().pendingCount();
     }
 
+    /**
+     * 传送后清掉 Sable 记在实体上的"我在哪艘船的 plot 坐标"。
+     *
+     * <p><b>为什么需要：</b>Sable 的 {@code entities_stick_sublevels/EntityMixin#sable$updateSubLevelPosition}
+     * 每个 tick 都做：
+     * <pre>
+     *   if (plotPosition != null) {
+     *       sub = getContaining(level, plotPosition);
+     *       if (sub == null) setTrackingSubLevel(null);
+     *       else setPos(sub.logicalPose().transformPosition(plotPosition));   // ← 拉回船
+     *   }
+     * </pre>
+     * 跨维度传送天然安全（{@code level} 变了，新维度里查不到旧船的 plot，会自动清空）；
+     * 但<b>同维度</b>传送后 {@code plotPosition} 仍指向旧船，下一 tick 会被重投影回去，
+     * 表现为"过门后闪回原地"。
+     *
+     * <p>普通实体（物品、僵尸）的 {@code plotPosition} 一般是 null（只有
+     * {@code sable$plotLerpTo} 会设置它），所以现有同维度用例一直是绿的；
+     * 真正会撞上的是**玩家**——移动包会给他设 plotPosition。
+     *
+     * <p>用反射而不是直接调用：{@code EntityStickExtension} 在 Sable 主 jar 里，
+     * 而我们的编译期依赖只有 companion。取不到就当没这回事，绝不抛。
+     */
+    public static void clearPlotPosition(net.minecraft.world.entity.Entity entity) {
+        if (entity == null || !isAvailable()) {
+            return;
+        }
+        try {
+            Class<?> extension = Class.forName(
+                    "dev.ryanhcode.sable.mixinterface.entity.entities_stick_sublevels.EntityStickExtension");
+            if (!extension.isInstance(entity)) {
+                return;
+            }
+            extension.getMethod("sable$setPlotPosition", net.minecraft.world.phys.Vec3.class)
+                    .invoke(entity, new Object[]{null});
+        } catch (Throwable ignored) {
+            // 方法名/包名随 Sable 版本变；拿不到就退化成"不清"，比抛异常好
+        }
+    }
+
     /** 探测结果的人类可读描述，供日志与调试叠加层显示。保证非空。 */
     public static String describe() {
         if (!isAvailable()) {
