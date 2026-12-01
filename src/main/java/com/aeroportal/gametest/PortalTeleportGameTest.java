@@ -1,15 +1,20 @@
 package com.aeroportal.gametest;
 
 import com.aeroportal.AeroPortals;
+import com.aeroportal.config.AeroPortalsConfig;
 import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.PortalLinkManager;
+import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.gametest.framework.GameTest;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.gametest.GameTestHolder;
 import org.joml.Vector3d;
@@ -150,5 +155,230 @@ public class PortalTeleportGameTest {
                     "portal changed the velocity magnitude: " + crossed.length()
                             + " vs reference " + reference.length());
         });
+    }
+
+    /**
+     * 验证跨维度传送：A 在主世界（测试结构所在维度）、B 在下界，物品穿过 A 后必须出现在下界对应位置。
+     *
+     * <p>这不是"维度字段不同但世界相同"的降级方案。GameTestServer 的世界维度取自
+     * {@code WorldPresets.FLAT}，而该预设与普通世界一样声明了 overworld/nether/end 三个
+     * {@code LevelStem}（见 {@code WorldPresets.Bootstrap#registerCustomOverworldPreset} 里的
+     * {@code Map.of(OVERWORLD, …, NETHER, …, END, …)}），所以服务端启动时就存在真正的下界
+     * {@code ServerLevel}，{@code server.getLevel(Level.NETHER)} 不会返回 null。
+     *
+     * <p>为什么必须换 ServerLevel 才算验证到东西：{@code PortalTeleportService#teleport} 对同维度走
+     * {@code entity.teleportTo(...)}，对跨维度走 {@code entity.changeDimension(...)}——后者会移除旧实体、
+     * 在目标维度新建同 UUID 副本、并给目标区块加 PORTAL 票据。两条分支完全不同，同维度测试覆盖不到后者。
+     *
+     * <p>断言之所以同时看"主世界那份没了"和"下界出现了同 UUID 的副本"，是因为跨维度传送的本质就是
+     * "旧实体移除 + 新实体加入"：只看下界有没有东西，排除不了"旧实体还在、下界那个是别的东西"。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 200)
+    public static void testCrossDimensionTeleport(GameTestHelper helper) {
+        PortalLinkManager links = AeroPortals.links();
+        helper.assertTrue(links != null, "portal link manager not initialised");
+
+        ServerLevel overworld = helper.getLevel();
+        MinecraftServer server = overworld.getServer();
+        ServerLevel nether = server.getLevel(Level.NETHER);
+        // 这是本测试的前提，不是放宽断言：环境里没有下界，就没法验证跨维度分支。
+        helper.assertTrue(nether != null, "下界 ServerLevel 不存在，跨维度测试的前提不成立");
+        // 跨维度开关也必须开着，否则服务端在冷却判定之前就跳过这条门（同维度不受影响）。
+        // 配置未加载时按默认 true 处理，与 PortalTeleportService#crossDimensionEnabled 的兜底一致。
+        boolean crossDimensionEnabled;
+        try {
+            crossDimensionEnabled = AeroPortalsConfig.ENABLE_CROSS_DIMENSION.get();
+        } catch (IllegalStateException configNotLoadedYet) {
+            crossDimensionEnabled = true;
+        }
+        helper.assertTrue(crossDimensionEnabled, "enableCrossDimension=false，跨维度传送被配置关掉了");
+
+        BlockPos base = helper.absolutePos(new BlockPos(1, 1, 1));
+        Vector3d aOrigin = new Vector3d(base.getX(), base.getY(), base.getZ());
+
+        // 下界那侧沿用同一组水平坐标：映射是刚体变换，X/Z 的相对关系不变，换个坐标反而不好断言。
+        int bx = base.getX();
+        int bz = base.getZ();
+        // 单根方块列可能整根都是实心的（下界岩体），所以按小范围偏移多试几列，取第一根能用的。
+        // 偏移只影响下界那扇门摆在哪，断言用的 bOrigin 跟着一起变，映射关系不受影响。
+        // 下界几乎全是实心地狱岩，靠"找天然 3 格空气柱"不可靠（实测在目标坐标附近 7 列全失败）。
+        // 改成主动挖出落点：位置确定、与地形无关，测试才不会因为种子不同而随机红。
+        int destX = bx;
+        int destZ = bz;
+        int airY = 64;
+        // 必须先强制生成目标区块。实体查询走的是 forEachAccessibleNonEmptySection，
+        // 未加载区块里的实体会被当作不可访问而查不到，于是"传送成功但测试看不见"会伪装成失败。
+        nether.getChunk(destX >> 4, destZ >> 4);
+        // 清出落点周围的空气：物品落点（airY 起 3 格）+ 门面覆盖的 2x3 区域都要空，
+        // 否则物品会被塞进方块里、位置断言随之失真。
+        for (int dx = 0; dx <= 2; dx++) {
+            for (int dz = 0; dz <= 1; dz++) {
+                for (int y = airY - 1; y < airY + 3; y++) {
+                    nether.setBlockAndUpdate(new BlockPos(destX + dx, y, destZ + dz),
+                            net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+                }
+            }
+        }
+        // 物品落点 = origin.y + 1（映射不改 v），所以 origin.y 取 airY - 1
+        Vector3d bOrigin = new Vector3d(destX, airY - 1, destZ);
+
+        links.create(PortalEndpoint.world(aOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                PortalEndpoint.world(bOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                overworld.dimension(), nether.dimension());
+
+        ItemEntity item = helper.spawnItem(Items.STONE, 0.5f, 0.5f, 0.5f);
+        item.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z + 2.5);
+        item.setNoGravity(true);
+        item.setDeltaMovement(0, 0, -CROSSING_SPEED);
+        UUID id = item.getUUID();
+
+        // 期望落点：穿越点在局部坐标 (u=1, v=1, d≈0)，映射 (u,v,d) -> (W-u, v, -d)，
+        // 所以下界侧是 (bOrigin.x + 1, bOrigin.y + 1, bOrigin.z)。
+        // 法向（Z）轴容差给得宽：物品在下界会沿映射后的速度继续滑走，而 X/Y 不受这个影响，用紧容差。
+        double expectedX = bOrigin.x + 1.0;
+        double expectedY = bOrigin.y + 1.0;
+        AABB expected = new AABB(
+                expectedX - 1.0, expectedY - 0.75, bOrigin.z - 1.5,
+                expectedX + 1.0, expectedY + 0.75, bOrigin.z + 3.0);
+
+        helper.succeedWhen(() -> {
+            helper.assertTrue(item.isRemoved(),
+                    "物品没有离开主世界，跨维度传送没发生: " + item.position());
+            ItemEntity arrived = null;
+            for (ItemEntity candidate : nether.getEntitiesOfClass(ItemEntity.class, expected)) {
+                if (candidate.getUUID().equals(id)) {
+                    arrived = candidate;
+                    break;
+                }
+            }
+            helper.assertTrue(arrived != null,
+                    "下界对应位置没有出现同一个物品（UUID " + id + "）: " + expected);
+        });
+    }
+
+    /**
+     * 验证冷却挡住"贴面乒乓"：物品穿过 A 之后，映射后的速度会让它下一 tick 就朝 B 的门平面反穿回去，
+     * 此时冷却未过期，所以必须留在 B 侧。
+     *
+     * <p>为什么不需要人为把它推回去：{@code PortalTransform} 把法向取反（{@code (u,v,d) -> (W-u,v,-d)}），
+     * 于是物品落点在 B 平面<b>背面</b>、速度却被映射成朝平面正向。它自己就会立刻再穿一次——
+     * 这正是真实玩家站在门里会遇到的乒乓场景，冷却就是为它存在的。
+     *
+     * <p>为什么要带一组"冷却过期后必须传回去"的对照：只断言"没被传送回去"是假绿高危项——
+     * 物品可能压根没穿回平面。对照组用同一条路径在冷却过期后再穿一次，只有它成功传回，
+     * 前面那次"没传送"才能归因到冷却上。
+     *
+     * <p>用 {@code onEachTick} 而不是 {@code succeedWhen}：后者的条件抛异常只被静默重试，
+     * 失败只能看到一个笼统的超时；这里的状态机需要"抛异常即失败"的语义才能给出准确原因。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 200)
+    public static void testCooldownPreventsImmediateReturn(GameTestHelper helper) {
+        PortalLinkManager links = AeroPortals.links();
+        helper.assertTrue(links != null, "portal link manager not initialised");
+
+        BlockPos base = helper.absolutePos(new BlockPos(1, 1, 1));
+        Vector3d aOrigin = new Vector3d(base.getX(), base.getY(), base.getZ());
+        // B 放在 A 正上方 8 格：同一区块列，物品在目标侧仍然处于 entity-ticking 区块里。
+        // 如果像 testStaticPortalTeleportsEntity 那样横向挪 16 格，目标侧可能不在 ticking 范围，
+        // "传过去之后再反穿回来"根本不会发生，测试就会变成假绿/假红。
+        Vector3d bOrigin = new Vector3d(base.getX() + 0.5, base.getY() + 8.0, base.getZ() + 0.5);
+
+        ResourceKey<Level> dim = helper.getLevel().dimension();
+        links.create(PortalEndpoint.world(aOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                PortalEndpoint.world(bOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT), dim, dim);
+
+        // 冷却时长从配置读，不写死 10。配置尚未加载时 get() 会抛 IllegalStateException，按默认值兜底
+        // （与 PortalTeleportService 读同一个键的防御写法一致）。
+        int configuredCooldown;
+        try {
+            configuredCooldown = AeroPortalsConfig.TELEPORT_COOLDOWN_TICKS.get();
+        } catch (IllegalStateException configNotLoadedYet) {
+            configuredCooldown = 10;
+        }
+        // 下面的 lambda 要捕获这个值，必须是 effectively final；
+        // try/catch 里的赋值让原变量不满足，所以复制一份 final。
+        final int cooldownTicks = configuredCooldown;
+        // 冷却窗口至少要有 2 tick，否则反穿恰好落在冷却刚过期的那一刻，"被冷却挡住"这个前提就不成立。
+        helper.assertTrue(cooldownTicks >= 2,
+                "teleportCooldownTicks=" + cooldownTicks + " 太小，无法验证冷却拦截");
+
+        ItemEntity item = helper.spawnItem(Items.STONE, 0.5f, 0.5f, 0.5f);
+        item.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z + 2.5);
+        item.setNoGravity(true);
+        item.setDeltaMovement(0, 0, -CROSSING_SPEED);
+
+        // 用状态机而不是写死 tick 数：首次穿门发生在哪个 tick 取决于实体 tick 与
+        // ServerTickEvent.Post 的先后顺序，写死会让测试对调度顺序敏感。
+        int[] phase = {0};
+        long[] teleportTick = {0};
+        // B 的门平面就是 z = bOrigin.z（两侧法向都是 +Z）
+        double planeZ = bOrigin.z;
+        // "在哪一侧"用 Y 判：A 侧 y ≈ aOrigin.y + 1，B 侧 y ≈ aOrigin.y + 9，差 8 格没有浮点歧义。
+        double sideThreshold = aOrigin.y + 5.0;
+
+        helper.onEachTick(() -> {
+            long now = helper.getTick();
+            switch (phase[0]) {
+                case 0 -> {
+                    // 等首次穿门：映射不改 v，所以传送到 B 之后 Y 会抬到 aOrigin.y + 9
+                    if (item.getY() > sideThreshold) {
+                        teleportTick[0] = now;
+                        phase[0] = 1;
+                    }
+                }
+                case 1 -> {
+                    // 反穿若真的被送回去，会先命中这里，报出来的是"冷却没生效"而不是含糊的超时
+                    helper.assertTrue(item.getY() > sideThreshold,
+                            "反向穿越立刻被传送回原侧（冷却没生效）: " + item.position() + " t=" + now);
+                    // 落点略在 B 平面背面，速度朝平面正向，所以下一 tick 就会越过平面。
+                    // z 越过平面 0.2 格即证明"反向穿越确实发生过"，后面的负断言才有意义。
+                    if (item.getZ() > planeZ + 0.2) {
+                        phase[0] = 2;
+                    }
+                }
+                case 2 -> {
+                    // 冷却窗口内逐 tick 断言：位置必须仍在 B 侧
+                    helper.assertTrue(item.getY() > sideThreshold,
+                            "冷却期内被传送回原侧: " + item.position()
+                                    + " t=" + now + "（首次传送 t=" + teleportTick[0] + "）");
+                    // 停住它：继续沿 +Z 会飘出服务端搜索盒，对照组就再也打不到这扇门了
+                    item.setDeltaMovement(Vec3.ZERO);
+                    if (now >= teleportTick[0] + cooldownTicks + 2) {
+                        // 对照：冷却已过期，用同样的方式（放到 B 平面背面 + 朝平面的速度）再穿一次，
+                        // 这次必须传回 A 侧。没有这一步，"冷却期内没传送"可能只是"压根没穿"。
+                        item.setPos(item.getX(), item.getY(), planeZ - 0.6);
+                        item.setDeltaMovement(0, 0, CROSSING_SPEED);
+                        phase[0] = 3;
+                    }
+                }
+                default -> {
+                    if (item.getY() < sideThreshold) {
+                        helper.succeed();
+                        return;
+                    }
+                    // 还没传回来就继续等；给 20 tick 余量后判失败，比笼统的全局超时更容易定位。
+                    helper.assertTrue(now < teleportTick[0] + cooldownTicks + 20,
+                            "冷却过期后同一条路径没能传回原侧，说明前面的'没传送'不是冷却造成的: "
+                                    + item.position() + " t=" + now);
+                }
+            }
+        });
+    }
+
+    /**
+     * 从 y=100 往下找一段 3 格高的空气柱，返回最下面那一格的 Y。
+     *
+     * <p>为什么不直接用 {@code getHeight(WORLD_SURFACE)}：下界它返回的是基岩顶 127，物品会被摆到岩层里。
+     * 也不直接取"第一块非空气方块 + 1"：那可能是岩浆湖表面，物品会泡在岩浆里被烧掉。
+     */
+    private static int findAirColumn(ServerLevel level, int x, int z) {
+        for (int y = 100; y > 12; y--) {
+            if (level.getBlockState(new BlockPos(x, y, z)).isAir()
+                    && level.getBlockState(new BlockPos(x, y + 1, z)).isAir()
+                    && level.getBlockState(new BlockPos(x, y + 2, z)).isAir()) {
+                return y;
+            }
+        }
+        return Integer.MIN_VALUE;
     }
 }

@@ -5,6 +5,9 @@
   "message.aeroportal.frame.restarted": "已重新开始选择，角点 A 改为 %s。",
   "message.aeroportal.frame.not_coplanar": "两个角点必须在同一竖直平面内（只能沿一个水平轴错开）。",
   "message.aeroportal.frame.size_out_of_range": "门框尺寸不合法：宽 %s（允许 %s..%s），高 %s（允许 %s..%s）。",
-  "message.aeroportal.frame.ready": "两个角点已就绪：宽 %s，高 %s，等待接线。",
-  "message.aeroportal.frame.cleared": "已取消角点选择。"
+  "message.aeroportal.frame.ready": "两个角点已就绪：宽 %s，高 %s。",
+  "message.aeroportal.frame.linked": "传送门已建立：%s x %s，编号 %s。",
+  "message.aeroportal.frame.link_failed": "建门失败：%s。角点 A 已保留，右键对角位置可重试。",
+  "message.aeroportal.frame.cleared": "已取消角点选择。",
+  "itemGroup.aeroportal.main": "传送门"
 }

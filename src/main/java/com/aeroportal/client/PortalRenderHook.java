@@ -58,7 +58,8 @@ public final class PortalRenderHook {
     /** 最近一次 scissor 矩形（像素断言用）。 */
     public static volatile PortalScreenBounds.Bounds lastBoundsRect;
 
-    private static boolean rendering;
+    /** 当前重入深度：nestedRenderDepth 控制「门里看门」能画几层。 */
+    private static int renderDepth;
     private static boolean reentrancySupported = true;
     /** 门到相机的最大渲染距离（方块）。 */
     private static final double MAX_RENDER_DISTANCE = 128.0;
@@ -72,7 +73,11 @@ public final class PortalRenderHook {
 
     @SubscribeEvent
     public static void onRenderLevel(RenderLevelStageEvent event) {
-        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS || rendering) {
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
+            return;
+        }
+        // 重入守卫：默认 nestedRenderDepth=1，只画一层；调大后门里能看见门
+        if (renderDepth >= nestedRenderDepth()) {
             return;
         }
         List<PortalLink> links = ClientPortalCache.links();
@@ -96,8 +101,15 @@ public final class PortalRenderHook {
 
         PortalGeometry first = null;
         PortalGeometry firstMirror = null;
+        PortalLink crossDimLink = null;
+        PortalGeometry crossDimA = null;
+        PortalGeometry crossDimB = null;
+        int maxPortals = maxVisiblePortals();
         int drawn = 0;
         for (PortalLink link : links) {
+            if (drawn >= maxPortals) {
+                break;
+            }
             if (!link.dimA().equals(minecraft.level.dimension())) {
                 continue;
             }
@@ -117,10 +129,11 @@ public final class PortalRenderHook {
             float[] color = drawn == 0 ? new float[]{0.35f, 0.85f, 1.0f} : new float[]{1.0f, 0.35f, 0.35f};
             drawOutline(consumer, matrix, geometry, color);
 
-            // 跨维度：用服务端下发的高度场把对侧地形画出来
+            // 跨维度地形不在这里画：它必须落在门框内，需要一个独立的 scissor 批次
             if (!link.dimB().equals(minecraft.level.dimension())) {
-                PortalGeometry mirrorGeometry = link.b().resolve(space -> Optional.of(Pose.IDENTITY));
-                drawRemoteTerrain(consumer, matrix, link, geometry, mirrorGeometry);
+                crossDimLink = link;
+                crossDimA = geometry;
+                crossDimB = mirror;
             }
             if (first == null) {
                 first = geometry;
@@ -135,15 +148,75 @@ public final class PortalRenderHook {
             framesWithPortals++;
         }
 
+        // 跨维度地形单独成批：线框只应该出现在门框矩形内，
+        // 混在描边批次里画会铺满整屏（那是"看得见但不真实"的假象）。
+        if (crossDimLink != null && crossDimA != null) {
+            drawRemoteTerrainClipped(minecraft, event, crossDimA, crossDimB, crossDimLink);
+        }
+
         if (first != null && reentrancySupported && PORTAL_VIEW_ENABLED) {
             renderPortalView(minecraft, event, first, firstMirror);
+        }
+    }
+
+    /**
+     * 读渲染相关配置；配置未加载时（早期 tick / GameTest）回落到默认值。
+     * 用 try/catch 而不是静态缓存，是因为配置可以在运行时被 /reload 改掉。
+     */
+    private static int nestedRenderDepth() {
+        try {
+            return com.aeroportal.config.AeroPortalsConfig.NESTED_RENDER_DEPTH.get();
+        } catch (IllegalStateException notLoadedYet) {
+            return 1;
+        }
+    }
+
+    private static int maxVisiblePortals() {
+        try {
+            return com.aeroportal.config.AeroPortalsConfig.MAX_VISIBLE_PORTALS.get();
+        } catch (IllegalStateException notLoadedYet) {
+            return 4;
+        }
+    }
+
+    /** 把跨维度地形画在门框矩形内（独立 scissor 批次）。 */
+    private static void drawRemoteTerrainClipped(Minecraft minecraft, RenderLevelStageEvent event,
+                                                 PortalGeometry portal, PortalGeometry mirrorTarget,
+                                                 PortalLink link) {
+        int screenW = minecraft.getWindow().getWidth();
+        int screenH = minecraft.getWindow().getHeight();
+        Vector3d cameraPos = new Vector3d(
+                event.getCamera().getPosition().x,
+                event.getCamera().getPosition().y,
+                event.getCamera().getPosition().z);
+        Optional<PortalScreenBounds.Bounds> computed = PortalScreenBounds.compute(
+                event.getProjectionMatrix(), cameraPos, event.getCamera().rotation(), portal, screenW, screenH);
+        if (computed.isEmpty()) {
+            return;
+        }
+        PortalScreenBounds.Bounds b = computed.get();
+        if (b.width() <= 0 || b.height() <= 0 || b.width() > screenW || b.height() > screenH) {
+            return;
+        }
+        RenderSystem.enableScissor(b.x(), screenH - b.y() - b.height(), b.width(), b.height());
+        try {
+            PoseStack poseStack = event.getPoseStack();
+            poseStack.pushPose();
+            poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
+            MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
+            VertexConsumer consumer = buffers.getBuffer(RenderType.lines());
+            drawRemoteTerrain(consumer, poseStack.last().pose(), link, portal, mirrorTarget);
+            buffers.endBatch(RenderType.lines());
+            poseStack.popPose();
+        } finally {
+            RenderSystem.disableScissor();
         }
     }
 
     /** 探针 B：摆虚拟相机 + 重入 renderLevel。 */
     private static void renderPortalView(Minecraft minecraft, RenderLevelStageEvent event,
                                          PortalGeometry portal, PortalGeometry mirrorTarget) {
-        rendering = true;
+        renderDepth++;
         boolean scissor = false;
         try {
             int screenW = minecraft.getWindow().getWidth();
@@ -254,7 +327,7 @@ public final class PortalRenderHook {
             if (scissor) {
                 RenderSystem.disableScissor();
             }
-            rendering = false;
+            renderDepth--;
         }
     }
 

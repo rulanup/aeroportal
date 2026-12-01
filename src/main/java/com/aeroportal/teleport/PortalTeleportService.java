@@ -13,10 +13,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.TicketType;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.ChunkPos;
@@ -33,6 +36,20 @@ public final class PortalTeleportService {
 
     private static final int SAMPLE_MAX_AGE = 40;
     private static final double SEARCH_MARGIN = 2.0;
+
+    /**
+     * 传送反馈参数。
+     *
+     * <p>音量取 0.5 而不是 1.0：船载门会连续不断地发出 PORTAL_AMBIENT 环境音，
+     * 满音量的 PORTAL_TRAVEL 叠上去是一声刺耳的爆响，玩家反而听不出"我过去了"。
+     * 音高固定 1.0 是刻意的——随距离/门大小改变音高会让同一次传送听起来像 bug。
+     */
+    private static final float FEEDBACK_VOLUME = 0.5F;
+    private static final float FEEDBACK_PITCH = 1.0F;
+
+    /** 粒子数量与三轴散布（格）。32 个在 1 格见方的范围里刚好能被看成"一团"，再多就糊成一片。 */
+    private static final int FEEDBACK_PARTICLE_COUNT = 32;
+    private static final double FEEDBACK_PARTICLE_SPREAD = 0.5;
 
     /**
      * 跨维度被拒只记一次日志。
@@ -165,6 +182,7 @@ public final class PortalTeleportService {
             }
             // 立刻刷新采样，避免下一 tick 的线段横跨两扇门
             samples.put(entity.getUUID(), new Sample(newPos, level.getGameTime()));
+            playTeleportFeedback(level, newPos);
             return;
         }
 
@@ -174,11 +192,40 @@ public final class PortalTeleportService {
         }
         BlockPos anchor = BlockPos.containing(newPos.x, newPos.y, newPos.z);
         target.getChunkSource().addRegionTicket(TicketType.PORTAL, new ChunkPos(anchor), 3, anchor);
-        entity.changeDimension(new DimensionTransition(target,
+        Entity moved = entity.changeDimension(new DimensionTransition(target,
                 new Vec3(newPos.x, newPos.y, newPos.z),
                 new Vec3(newVel.x, newVel.y, newVel.z),
                 yaw, pitch, DimensionTransition.DO_NOTHING));
+        // changeDimension 在实体无法迁移时返回 null（例如实体已被移除/该维度拒绝），
+        // 那种情况不能给反馈——否则玩家会听到"传过去了"的声音却还在原地。
+        if (moved != null) {
+            playTeleportFeedback(target, newPos);
+        }
         samples.remove(entity.getUUID());
+    }
+
+    /**
+     * 传送成功后的音效与粒子反馈。
+     *
+     * <p>全部走服务端 API，不新增客户端类、也不发自定义 S2C 包：{@code Level#playSound} 在
+     * {@code ServerLevel} 上会被 {@code playSeededSound} 广播给附近玩家，
+     * {@code ServerLevel#sendParticles} 同样按玩家可见范围下发。既然原版这两条通道已经覆盖了
+     * "谁该听到/看到"，再加一层网络包只会多一个注册点——而注册面（AeroPortalsNetwork）
+     * 属于并发改动的热点，碰它换不来任何表现上的收益。
+     *
+     * <p>坐标取实体的落点而非门原点：跨维度时实体已经被塞进目标维度，只有落点才和玩家
+     * 实际出现的位置重合；船载门的门框位置每 tick 都在动，用门原点会让反馈漂在门外面。
+     *
+     * <p>只发一次：本方法仅在"确实执行了传送"的分支里调用（同维度 teleportTo 之后、
+     * 跨维度 changeDimension 返回非 null 之后），不参与逐 tick 扫描，所以不会刷屏。
+     */
+    private static void playTeleportFeedback(ServerLevel level, Vector3d at) {
+        level.playSound(null, at.x, at.y, at.z, SoundEvents.PORTAL_TRAVEL, SoundSource.PLAYERS,
+                FEEDBACK_VOLUME, FEEDBACK_PITCH);
+        level.sendParticles(ParticleTypes.PORTAL, at.x, at.y, at.z,
+                FEEDBACK_PARTICLE_COUNT,
+                FEEDBACK_PARTICLE_SPREAD, FEEDBACK_PARTICLE_SPREAD, FEEDBACK_PARTICLE_SPREAD,
+                0.0);
     }
 
     private void prune(MinecraftServer server) {

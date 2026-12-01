@@ -5,6 +5,9 @@
   "message.aeroportal.frame.restarted": "Selection restarted; corner A moved to %s.",
   "message.aeroportal.frame.not_coplanar": "Both corners must lie in the same vertical plane (offset along one horizontal axis only).",
   "message.aeroportal.frame.size_out_of_range": "Portal frame rejected: width %s (allowed %s..%s), height %s (allowed %s..%s).",
-  "message.aeroportal.frame.ready": "Both corners ready: %s wide, %s high. Waiting for link wiring.",
-  "message.aeroportal.frame.cleared": "Corner selection cleared."
+  "message.aeroportal.frame.ready": "Both corners ready: %s wide, %s high.",
+  "message.aeroportal.frame.linked": "Portal linked: %s x %s, id %s.",
+  "message.aeroportal.frame.link_failed": "Portal creation failed: %s. Corner A kept; right-click the opposite corner to retry.",
+  "message.aeroportal.frame.cleared": "Corner selection cleared.",
+  "itemGroup.aeroportal.main": "Aero Portals"
 }
