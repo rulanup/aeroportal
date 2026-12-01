@@ -95,16 +95,10 @@ public class AeroPortals {
             int nz = (int) Math.floor(origin.z);
             // 目标区块未生成时 getHeight 返回 0，必须先强制生成
             nether.getChunk(nx >> 4, nz >> 4);
-            // 下界的 getHeight 采到的是基岩顶（127/128），不是洞底；必须自己从顶部往下扫。
-            // 门 B 的 Y 决定"透过门看到哪一层"，放在顶上会把地形映射到玩家脚下 100 格处。
-            int surfaceY = 32;
-            for (int y = 100; y > 0; y--) {
-                var state = nether.getBlockState(new net.minecraft.core.BlockPos(nx, y, nz));
-                if (!state.isAir() && state.isSolidRender(nether, new net.minecraft.core.BlockPos(nx, y, nz))) {
-                    surfaceY = y + 1;
-                    break;
-                }
-            }
+            // 门 B 的 Y 必须和下发高度场用的是同一个来源，否则"透过门看到哪一层"永远对不上。
+            // 高度场按 WORLD_SURFACE 采样，这里就用同一个函数取 Y。
+            int surfaceY = nether.getHeight(
+                    net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, nx, nz);
             Vector3d netherOrigin = new Vector3d(origin.x, surfaceY, origin.z);
             links.create(
                     PortalEndpoint.world(origin, axisW, axisH, 2, 3),
