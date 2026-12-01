@@ -1,12 +1,22 @@
 # 速度来源（velocity source）
 
-状态：**已实现并接线，端到端未验证**。本文描述"过门时继承门的速度"这条链路里**速度从哪里来**，
-以及"怎么证明它是对的"。
+状态：**采样链路（差分 + 直供）已实现；传送侧改用相对语义，不再读参考系速度**（2026-12-01 同步）。
+本文描述"过门时速度从哪里来"，以及"怎么证明它是对的"。
+
+> **本次同步的最大变化：传送不再加减参考系速度。**
+> `PortalTeleportService#teleport` 现在只有 `d' = R·d`（`PortalTransform#mapRelativeVelocity`），
+> 因为 `Entity#getDeltaMovement()` 在 Sable 载具上**不含船速**——旧公式 `R·(d − v_src) + v_dst`
+> 扣掉的是一个本来不存在的量。推导、两种失败形态与代码位置见 1.6 节、5.5 节。
+> 连带后果：`SableCompat` 的速度出口（`velocityAt` / `velocityOfSubLevel`）与第 4 节的"直供优先"
+> 策略**当前没有生产调用方**，只剩单测/GameTest 与调试计数在用（第 4 节末的状态注记）。
+> 依据：`git log b771d60`（"map velocity in the portal's relative frame; deltaMovement never
+> contains ship speed"）与 `PortalTeleportService.java:191-204`。
 
 - 证据标记：【代码】= 直接读本仓库源码核对过；【反编译】= 用 `javap -c` 反编译 Sable 2.0.6
   （`sable-companion-common-1.21.1-1.6.0` + `sable_rapier-1.21.1-2.0.6`）确认的实现形状；
   【推断】= 由前两者推出来的结论，未实测；【未验证】= 明确不知道，本文不假设。
-- **本轮只新增文档，没有运行 Gradle、没有跑测试**。按仓库约束，构建在远程机执行，
+  【仓库注释】= 结论只来自本仓库的代码注释（它引用了某次反编译，但本轮**没有重跑 javap 复核**）。
+- **本次同步只改文档：没有运行 Gradle、没有跑测试**。按仓库约束，构建在远程机执行，
   因此本文任何"能编译"的说法都不成立。
 - 相关：[FRAME-VELOCITY.md](FRAME-VELOCITY.md)（速度继承的**语义与动机**，本文不重复推导）、
   [SABLE-INTEGRATION.md](SABLE-INTEGRATION.md)（姿态接入本身）。
@@ -30,16 +40,20 @@ FrameVelocity(linear, angular, center)
    ▼
 SableCompat.velocityOfSubLevel(id) : Optional<FrameVelocity>
    │  orElse(FrameVelocity.ZERO)
+   ✂ 到此为止：**传送路径已经不再读它**（旧版本还有一跳 frameVelocity → mapVelocity）
+   ·
+   ·  传送路径现在的实际链路（与上面这条采样链无交集）：
+   ·
+entity.getDeltaMovement()      ← 「相对载具」的速度，不是世界速度
+   │
    ▼
-PortalTeleportService.frameVelocity(FrameSpace)
-   │  两侧各取一次：源侧要扣、目标侧要加
+PortalTransform.mapRelativeVelocity(src, dst, d)     ← 只剩一次旋转：d' = R·d
+   │
    ▼
-PortalTransform.mapVelocity(src, dst, p, v, srcFrame, dstFrame)
-   ▼
-entity.setDeltaMovement(...) / DimensionTransition.speed
+entity.setDeltaMovement(d') / DimensionTransition.speed
 ```
 
-【代码】链路上每一环的落点：
+【代码】链路上每一环的落点（采样链与传送链分开列，因为两者**目前没有连接**）：
 
 | 环节 | 文件 |
 | --- | --- |
@@ -47,8 +61,9 @@ entity.setDeltaMovement(...) / DimensionTransition.speed
 | 采样 | `compat/SableCompat#index` → `velocity().observe(...)` |
 | 差分 | `frame/PoseDiffVelocityTracker#observe` / `difference` / `angularVelocity` |
 | 缓存读取 | `frame/PoseDiffVelocityTracker#lastKnown` ← `SableCompat#velocityOfSubLevel` |
-| 选择来源 | `teleport/PortalTeleportService#frameVelocity` |
-| 映射 | `portal/PortalTransform#mapVelocity` |
+| 直供读取 | `compat/SableCompat#velocityAt` / `velocityOfSubLevel` → `SableVelocityUnits#pointVelocityToFrame` |
+| 传送读取 | `teleport/PortalTeleportService#teleport`：`entity.getDeltaMovement()`（**不取参考系速度**） |
+| 映射 | `portal/PortalTransform#mapRelativeVelocity`（`d' = R·d`）；`mapVelocity` 仍在，但只剩单测/GameTest 调用 |
 | 速度场值对象 | `portal/FrameVelocity`（`at(p) = linear + angular × (p − center)`） |
 
 ### 1.2 采样时机：不是"每 tick 无条件采一次"
@@ -143,17 +158,78 @@ Vector3d omega = new Vector3d(delta.x, delta.y, delta.z).div(sinHalf).mul(angle 
 "这条速度是几 tick 前的"。船 5 tick 没被采样时，返回的仍然是 5 tick 前那次区间的平均值，
 而调用方看起来和"本 tick 的速度"一模一样。见第 2 节第 4 条。
 
-### 1.6 读取与映射
+### 1.6 读取与映射：传送用的是相对语义，不是"扣源侧再加目标侧"
 
 【代码】`velocityOfSubLevel(id)` 在两种情况下返回 `empty`：
 
 1. `!SableCompat.isAvailable()`（Sable 不在场）；
-2. `!CACHE.containsKey(id)`（索引里没有这条船：刚出现、已被淘汰、或声明范围漏了）。
+2. 服务端条目 `SERVER_ACCESS` 与该 UUID 的 `CACHE` 条目**都没有**（索引里没有这条船：
+   刚出现、已被淘汰、或声明范围漏了）。
 
 两者都被 `orElse(FrameVelocity.ZERO)` 吃掉——**"取不到"的语义是零速度，不是失败**。
 调用方因此不需要为"船刚加载""第一次采样""没装 Sable""世界坐标系端点"分别写分支。
+（注意：这条出口**目前没有生产调用方**，见本节末。）
 
-【代码】`mapVelocity` 的两半：
+#### 1.6.1 传送路径的实际代码
+
+【代码】`PortalTeleportService#teleport` 只做一次旋转（第 196–204 行）：
+
+```java
+Vec3 delta = entity.getDeltaMovement();
+Vector3d newVel = PortalTransform.mapRelativeVelocity(src, dst,
+        new Vector3d(delta.x, delta.y, delta.z));
+// mapRelativeVelocity = rotateDirection(src, dst, d)：d' = R·d
+```
+
+【代码】`PortalTransform#mapRelativeVelocity`（第 98–102 行）函数体只有一句
+`return rotateDirection(src, dst, relative);`——它**不接收任何 `FrameVelocity` 参数**，
+所以既不会扣源侧、也不会加目标侧，也就不会踩"该在哪一点采样参考系速度"这个坑。
+
+#### 1.6.2 为什么参考系速度整项消掉了（这是本次改动的全部理由）
+
+【代码注释】`PortalTransform#mapRelativeVelocity` 的 javadoc 给出推导：
+
+```
+世界速度        w  = d + v_s                （载具把实体抬着走，d 是它自己的位移）
+过门后应有      w' = R·(w − v_s) + v_d       （相对速度按两门间的旋转 R 搬过去）
+deltaMovement   d' = w' − v_d = R·d
+```
+
+关键在于 **`w = d + v_s` 这一步的前提**：Sable 的载具是**靠每 tick 改写实体位置**携带实体的，
+不是给实体加速度。`PortalTransform` 的 javadoc 与 `VelocitySemanticsGameTest` 的注释都引用了
+反编译结论：`EntitySubLevelUtil#setOldPosNoMovement` 把 `xOld/xo/yOld/yo/zOld/zo` 全设成同一个
+位置值，位移在插值层被抹平——**`deltaMovement` 因此停在"相对载具"的数值上，不含船速**。
+【仓库注释】这两条结论来自本仓库代码注释所记的反编译结果，**本轮没有重跑 `javap` 复核**。
+
+于是旧公式的实际行为（【代码】`PortalRelativeVelocityTest` 逐条钉住，船速取
+`SHIP = 0.5` 格/tick = 10 格/秒）：
+
+| 几何 / 场景 | 旧公式 `mapVelocity` 输出 | 实际表现 |
+| --- | --- | --- |
+| 两门面对面（`R = I`）、同船 | 0 | **碰巧正确**——这就是缺陷长期没被发现的原因 |
+| 两门同基底（`R = diag(−1,1,−1)`）、同船 | `−2·SHIP` | `deltaMovement` 到 2 倍船速，世界速度 **3 倍船速** |
+| 面对面 + 目标门静止 | `+SHIP` | 人被**反向射出** 1 倍船速（与船速方向相反） |
+| 同基底 + 目标门静止 | `−SHIP` | 又碰巧正确 |
+| 船朝人开（源静止、目标在动） | `−SHIP` | 世界速度 2 倍船速，相对甲板以 0.5 格/tick 滑出 |
+
+依据：`PortalRelativeVelocityTest#legacyDoublesShipSpeedForSameBasisPairing`（2 倍 `deltaMovement`、
+3 倍世界速度）、`#legacyReversesEjectionOntoStaticDestination`（反向 = 1 倍船速）、
+`#legacyCatapultsWhenShipApproaches`（2 倍世界速度）、`#legacyIsAccidentallyCorrectForOpposedPairing`
+与 `#legacyIsAccidentallyCorrectForSameBasisStaticDestination`（两处"碰巧对"）。
+提交依据：`git log b771d60`。
+
+#### 1.6.3 新语义保证什么、不保证什么
+
+【代码注释】同一段 javadoc 明确写了取舍——这是**知情选择，不是待修 bug**：
+
+- 保证：**相对参考系的轨迹连续**。同船 `d = 0` → 输出 0，人稳稳站在甲板上；
+  目标侧静止且 `d = 0` → 输出 0，人**不会**带着船速飞出去。
+- 不保证：**世界动量连续**。若将来要"船上的人穿过静止门后被以船速抛出"，公式得改成
+  `R·(d + v_s) − v_d`；那样"同船静止"就不再是 0。两者不可兼得。
+
+#### 1.6.4 旧映射入口还在，但只剩测试调用
+
+【代码】`PortalTransform#mapVelocity` 没有被删除，函数体仍是"扣源侧 → 旋转 → 加目标侧"：
 
 ```java
 Vector3d relative = new Vector3d(v).sub(srcFrame.at(p));       // 扣源侧（p = 实体当前世界位置）
@@ -161,9 +237,49 @@ Vector3d mapped   = rotateDirection(src, dst, relative);      // 旋转到目标
 return mapped.add(dstFrame.at(mapPosition(src, dst, p)));      // 加目标侧（用映射后的位置！）
 ```
 
-两个必须写对的点：目标侧的 `at(...)` 用**映射后**的位置（速度场是位置相关的）；
-`v` 用的是 `entity.getDeltaMovement()`（格/tick），**前提是它已经含有船的携带速度**——
-这个前提没有验证过，见第 6 节第 3 条。
+它的入参契约是**世界系真实速度**（javadoc 原文："调用方必须传已经含参考系拖带的速度"），
+而 `getDeltaMovement()` 恰恰不是这个值——这正是 1.6.2 那组失败形态的来源。
+传送路径已改为 `mapRelativeVelocity`；`mapVelocity` 现在只被
+`PortalTransformTest`、`PortalRelativeVelocityTest`、`VelocitySemanticsGameTest` 调用
+（`grep mapVelocity src/main` 在生产代码里仅命中 `SableCompat` 的注释与 `PortalTransform` 自身）。
+
+两个仍然必须写对的点（改这个函数时）：目标侧的 `at(...)` 用**映射后**的位置
+（速度场是位置相关的）；两侧都传 `FrameVelocity.ZERO` 时它必须退化成纯旋转
+（`VelocitySemanticsGameTest#testStaticDoorsPreserveSpeedMagnitude` 钉住模长与方向）。
+
+### 1.7 传送前的另一个动作：先 `stopRiding()`
+
+【代码】`PortalTeleportService#teleport` 在算出 `newPos` / `newVel` 之后、真正执行
+`teleportTo` / `changeDimension` 之前，先做一次下船（第 206–219 行）：
+
+```java
+if (entity.getVehicle() != null) {
+    entity.stopRiding();
+}
+```
+
+**理由（防 Sable 的 teleport 包改写坐标）**，【代码注释】同一段的注释把条件分支写清了：
+Sable 用 `@WrapOperation` 包了 `ServerGamePacketListenerImpl.teleport(DDDFF)`，按三种情况分流——
+
+| 条件 | 行为 |
+| --- | --- |
+| `getVehicle() == null` | 原样调用原版 teleport |
+| `getContaining(vehicle) == null` | 原样调用原版 teleport |
+| 其余（有载具且载具在某子层级里） | `absMoveTo(世界坐标)` + 手动发 `ClientboundPlayerPositionPacket`（**plot 坐标**） |
+
+第三条分支按**源船**的 pose 做 `transformPositionInverse`；而传送完成后玩家已经不在那艘船上了，
+客户端收到的坐标必然是错的，表现是"骑载具过门后被拉回原船 / 位置瞬移"。先 `stopRiding()`
+让实体回到第一分支（`getVehicle() == null`），绕开整条改写路径。
+
+两点必须说清：
+
+- **站着的玩家本来就不受影响**（无载具 → 第一分支）。这行防的是"骑着船上的矿车/船过门"。
+- **本轮没有测试覆盖这条**：`grep stopRiding src/` 只命中这一行生产代码，`PortalTeleportGameTest` /
+  `LivingEntityTeleportGameTest` 都是无载具实体。`GameTestHelper` 也没有骑乘 API，
+  真机骑乘过门只能在客户端手测。**别把"代码里有这一行"当成"骑乘过门已验证"。**
+- 依据来源需要标注：这一处是目前**工作区里未提交的改动**（`git status` 显示
+  `M src/main/java/com/aeroportal/teleport/PortalTeleportService.java`），
+  不在 `b771d60` 及更早的提交里。
 
 ---
 
@@ -317,9 +433,18 @@ if (access instanceof ServerSubLevel sub) {                    // 服务端分�
 
 ## 4. 两种来源的对比与切换策略
 
+> **状态注记（2026-12-01 同步）**：本节描述的"直供优先、差分兜底"**已经在
+> `SableCompat` 内部实现**（`velocityOfSubLevel` 先试直供、失败退回 `lastKnown`；
+> `describe()` 里的 `direct=/fallback=` 就是这两条路径的累计计数）。
+> 但**传送路径不再消费它**：`b771d60` 从 `PortalTeleportService` 删掉了私有的
+> `frameVelocity(...)`，改用 `mapRelativeVelocity`（见 1.6）。
+> 于是 `velocityAt` / `velocityOfSubLevel` **目前没有生产调用方**——
+> `grep velocityOfSubLevel src/main` 只剩 `SableCompat` 自身与注释；
+> `velocityAt` 同理。本节因此是"给将来重新接线时的取舍说明"，不是现状描述。
+
 ### 4.1 对比表
 
-| 维度 | 差分（现状） | Sable 直供（未接线） |
+| 维度 | 差分（兜底路径） | Sable 直供（主路径，但无生产调用方） |
 | --- | --- | --- |
 | 语义 | 区间平均速度 | 物理状态里的瞬时速度 |
 | 相位 | 滞后 dt/2 | 无 |
@@ -335,23 +460,30 @@ if (access instanceof ServerSubLevel sub) {                    // 服务端分�
 
 ### 4.2 切换策略：直供优先，差分兜底
 
+【代码】`SableCompat#velocityOfSubLevel` 里的实际顺序（不是提案）：
+
 选择顺序（每一 tick、每个参考系独立判定）：
 
-1. **直供**：`SableCompat.isAvailable()` 且索引里有该 id 的 `SubLevelAccess`（`CACHE` 里存的
-   就是 access，不需要再 `getContaining`）→ 调 4 参 `getVelocity`。
-2. **差分**：直供不可用（不在场 / 索引 miss / 抛异常）但 tracker 有历史 → 用 `lastKnown`。
-3. **ZERO**：两者都没有。
+1. **直供**：`SableCompat.isAvailable()` 且能拿到该 id 的 `SubLevelAccess`
+   （服务端优先 `SERVER_ACCESS`，退回 `CACHE`；见 `SableCompat#accessFor`）→ 调 4 参 `getVelocity`，
+   并把 `direct` 计数加一。
+2. **差分**：直供不可用（不在场 / 索引 miss / 抛异常）但 tracker 有历史 → 用 `lastKnown`，
+   并把 `fallback` 计数加一。
+3. **ZERO**：两者都没有（`lastKnown` 在从没采样过时返回 `FrameVelocity.ZERO`）。
 
 三条实现约束（都是"写错了不会报错、只会让速度静默错掉"的那种）：
 
-- **单位换算只做一次，且只放在适配层。** 直供值 × 0.05 → 格/tick。不要放进
-  `PortalTransform#mapVelocity`：那个函数必须对单位无感，否则差分路径会被误乘一次，
-  表现为"静止门过门后速度慢 20 倍"。
-- **速度场重建要自洽。** `FrameVelocity` 的契约是 `at(center) == linear`。用直供时最省事的
-  自洽写法是：`center` = 门的**世界**原点（`pose.transform(局部原点)`）、
-  `linear` = 直供在该点（传**局部**原点）的值 × 0.05、`angular` 暂置 0。
-  若把 `center` 设成 `pose.position()` 却把 `linear` 填成"门那一点的速度"，`at(门)`
-  会多算一次 `ω × r`——门离刚体原点越远，错得越多。
+- **单位换算只做一次，且只放在适配层。** 直供值 `× 0.05` → 格/tick，落在
+  `frame/SableVelocityUnits#perSecondToPerTick`（证据见该类注释的"四条互相独立的证据"）。
+  不要放进 `PortalTransform` 的任何一个映射函数：那里必须对单位无感，
+  否则差分路径会被误乘一次，表现为"静止门过门后速度慢 20 倍"。
+- **速度场重建要自洽。** `FrameVelocity` 的契约是 `at(center) == linear`。
+  【代码】现行实现（`SableVelocityUnits#pointVelocityToFrame`）的做法是：
+  `center` = 被查询的那个**世界点**、`linear` = 该点的直供值 × 0.05、`angular` 置 0——
+  因为 `getVelocity` 给的是**点速度**（已含 `ω × r`），再补一项就是重复计算。
+  代价写在类注释里：这种速度场**只在采样点精确**，对别的点 `at(p')` 退化成纯平移。
+  换句话说，本文早先推荐的"center = 门的世界原点"写法**没有被采用**，
+  现行代码把代价转嫁给了"只在锚点精确"，而不是"锚点与 linear 不自洽"。
 - **角速度置 0 的误差是可算的**：实体过门时离门面不超过门宽的一半（本项目门是 2×3），
   取 `|Δp| ≤ 1`、`|ω| = 0.02 rad/tick` → 误差 0.02 格/tick = 0.4 格/秒。
   要更准就得反解 `ω`（取两点速度差）或读 `RigidBodyHandle#getAngularVelocity`（非稳定面）。

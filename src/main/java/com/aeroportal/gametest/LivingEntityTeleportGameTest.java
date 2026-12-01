@@ -134,4 +134,71 @@ public class LivingEntityTeleportGameTest {
             }
         });
     }
+
+    /**
+     * 骑着载具过门时，必须先下船。
+     *
+     * <p><b>为什么这条防护是必须的（不是洁癖）：</b>Sable 的 {@code ServerPlayerMixin} 用
+     * {@code @WrapOperation} 包了 {@code ServerGamePacketListenerImpl.teleport(DDDFF)}，分支是：
+     * <pre>
+     *   getVehicle() == null            → 原样调用
+     *   getContaining(vehicle) == null  → 原样调用
+     *   否则                             → absMoveTo(世界坐标)
+     *                                     + 手动发 ClientboundPlayerPositionPacket(plot 坐标)
+     * </pre>
+     * 最后那条用**源船**的 pose 做 {@code transformPositionInverse}；而传送后玩家已经不在那艘船上，
+     * 客户端收到的坐标必然是错的。
+     *
+     * <p>这条测试用矿车 + 僵尸复现"骑着载具"，断言传送后乘客关系已被解除。
+     * 它验证的是**我们那一半**（传送前 stopRiding），不验证 Sable 的改写分支本身
+     * （那个需要真实子层级，GameTest 里造不出来）。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living")
+    public static void testRidingPassengerDismountsBeforeTeleport(GameTestHelper helper) {
+        PortalLinkManager links = AeroPortals.links();
+        helper.assertTrue(links != null, "portal link manager not initialised");
+        ServerLevel level = helper.getLevel();
+
+        BlockPos aBase = helper.absolutePos(new BlockPos(1, 1, 1));
+        BlockPos bBase = helper.absolutePos(new BlockPos(6, 1, 1));
+        Vector3d aOrigin = new Vector3d(aBase.getX(), aBase.getY(), aBase.getZ());
+        Vector3d bOrigin = new Vector3d(bBase.getX(), bBase.getY(), bBase.getZ());
+
+        links.create(PortalEndpoint.world(aOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                PortalEndpoint.world(bOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                level.dimension(), level.dimension());
+
+        // 乘客与载具都放在门面进入侧。
+        Zombie rider = helper.spawnWithNoFreeWill(EntityType.ZOMBIE, 1, 1, 1);
+        rider.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z + 0.4);
+        rider.setNoGravity(true);
+        rider.setInvulnerable(true);
+
+        net.minecraft.world.entity.vehicle.Minecart cart =
+                helper.spawn(EntityType.MINECART, 1, 1, 1);
+        cart.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z + 0.4);
+        cart.setNoGravity(true);
+        // 让僵尸骑上矿车：这就是 Sable 改写分支的触发条件（getVehicle() != null）。
+        rider.startRiding(cart, true);
+        helper.assertTrue(rider.getVehicle() != null, "前置条件不成立：僵尸没有骑上矿车");
+
+        helper.onEachTick(() -> {
+            // **必须给载具速度，不是给乘客**：骑乘实体的位置由载具的 positionRider 决定，
+            // 对乘客 setDeltaMovement 不会让它移动（实测位置一动不动、180 tick 都没过门）。
+            if (!cart.isRemoved()) {
+                cart.setDeltaMovement(0, 0, -CROSSING_SPEED);
+            }
+            if (!rider.isRemoved()) {
+                rider.setDeltaMovement(0, 0, -CROSSING_SPEED);
+            }
+            if (rider.position().distanceToSqr(bOrigin.x + 1.0, bOrigin.y + 1.0, bOrigin.z) < 9.0) {
+                // 核心断言：过门后乘客关系已被解除（这就是传送前 stopRiding 的效果）。
+                helper.assertTrue(rider.getVehicle() == null,
+                        "过门后仍骑着载具；Sable 的 teleport 包改写会把客户端坐标算错");
+                helper.succeed();
+            }
+            helper.assertTrue(helper.getTick() < 180,
+                    "180 tick 内没有过门；当前 " + rider.position() + " 载具 " + rider.getVehicle());
+        });
+    }
 }

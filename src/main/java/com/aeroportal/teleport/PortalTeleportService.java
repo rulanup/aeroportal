@@ -203,6 +203,21 @@ public final class PortalTeleportService {
         Vector3d newVel = PortalTransform.mapRelativeVelocity(src, dst,
                 new Vector3d(delta.x, delta.y, delta.z));
 
+        // 传送前先下船。
+        //
+        // 为什么必须：Sable 的 ServerPlayerMixin 用 @WrapOperation 包了
+        // ServerGamePacketListenerImpl.teleport(DDDFF)，条件分支是
+        //   getVehicle() == null            → 原样调用
+        //   getContaining(vehicle) == null  → 原样调用
+        //   否则                             → absMoveTo(世界坐标) + 手动发
+        //                                      ClientboundPlayerPositionPacket(plot 坐标)
+        // 最后那条按**源船**的 pose 做 transformPositionInverse——而传送之后玩家已经不在那艘船上了，
+        // 客户端收到的坐标必然是错的（表现为：骑载具过门后被拉回原船 / 位置瞬移）。
+        // 站着的玩家（无载具）走第一条分支，本来就不受影响；这里防的是"骑着船上的矿车/船过门"。
+        if (entity.getVehicle() != null) {
+            entity.stopRiding();
+        }
+
         Vec3 look = entity.getLookAngle();
         Vector3d newLook = PortalTransform.rotateDirection(src, dst, new Vector3d(look.x, look.y, look.z));
         float yaw = (float) Math.toDegrees(Math.atan2(-newLook.x, newLook.z));
