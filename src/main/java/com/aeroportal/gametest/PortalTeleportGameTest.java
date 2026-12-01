@@ -403,6 +403,11 @@ public class PortalTeleportGameTest {
                 arrived = findItemNear(nether, expectedX, expectedY, expectedZ);
                 uuidChanged = arrived != null;
             }
+            // 先判"源实体是否已移除"：位置回退命中的可能是别的石头物品，
+            // 只有"源已移除 + 落点有石头"同时成立才说明传送真的发生了。
+            if (arrived != null && !source[0].isRemoved()) {
+                arrived = null;
+            }
             if (arrived == null) {
                 helper.assertTrue(now <= arrivalDeadline[0],
                         "物品没有在下界出现（UUID " + movedId[0] + "，等待 " + ARRIVAL_DEADLINE_TICKS
@@ -493,8 +498,12 @@ public class PortalTeleportGameTest {
      */
     private static Entity findItemNear(ServerLevel level, double x, double y, double z) {
         for (Entity candidate : level.getEntities().getAll()) {
-            if (candidate instanceof ItemEntity
-                    && candidate.distanceToSqr(x, y, z) < 16.0) {
+            // 必须同时满足「是石头物品」：探针是泥土，用石头能把它排除掉。
+            // 容差也不能给太宽——16.0 的平方距离是 4 格，足够把 8 格外的探针排除，
+            // 但仍要防止"随便一个物品就算到了"。
+            if (candidate instanceof ItemEntity item
+                    && item.getItem().is(Items.STONE)
+                    && candidate.distanceToSqr(x, y, z) < 4.0) {
                 return candidate;
             }
         }
