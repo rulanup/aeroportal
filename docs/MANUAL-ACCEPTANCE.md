@@ -332,3 +332,14 @@ pwsh scripts/sync-remote.ps1
    客户端射线取点、半格对齐、左键撤销的拦截行为都没有进过游戏。
 6. **`-Daeroportal.velocityDebug` 的接线方式**：`build.gradle` 里确实没有对应的 `-P` 开关，
    本文给的两种做法（临时加 `jvmArguments` / 直接带参数启动）都**没有在本仓库验证过**。
+
+---
+
+## 11. 本阶段新增人工验收项：同维配对开关与连接器动态 Tooltip（无实测依据）
+
+> **无实测依据**：以下两项行为仅在纯函数单测与静态代码审查中验证，尚未进游戏客户端实测 ActionBar 提示、潜行右键手感与背包物品 Tooltip 渲染观感。
+
+| 验收项 | 步骤 | 期望（【推断】，无实测依据） | 判据来源 |
+| --- | --- | --- | --- |
+| **I 同维度传送门配对与覆盖开关** | ① 创造模式手持连接器，在主世界用自由点（或门框方块）完成第 1 扇门；② **默认不切换**，在同一维度再完成第 2 扇门；③ 执行**潜行 + 右键**切换模式，观察 ActionBar，并在同一维度再完成一扇门；④ 再次**潜行 + 右键**确认建门；⑤ 在已锁定门 A+B（两门就绪未确认）时再建第 3 扇门 | ② 默认处于**同维重选覆盖模式**，第 2 扇门会覆盖门 A、`fresh` 仍为空；③ 潜行右键后 ActionBar 显示“同维配对模式”，再次潜行右键切回“同维重选覆盖模式”；开启同维配对模式后完成的第 2 扇门进入 `fresh` 并提示可配对；④ 潜行右键成功建立同维度传送门并清空连接器；⑤ 满两门再建第 3 扇门时作废旧的门 A+B，重置为只含第 3 扇门的等待状态 | `PortalConnectorState#withCompletedDoor`、`#withToggledSameDimension`、`PortalLinkBuilder#confirm`；单测 `PortalConnectorStateTest` |
+| **J 连接器动态 Tooltip** | 将鼠标悬停在背包/快捷栏中的传送门连接器上，依次检查：空置 → 已选 1 点 → 已选 2 点 → 已锁定门 A（覆盖模式 / 同维配对模式）→ 两扇门已就绪 | 首行（及同维模式行）随 `PortalConnectorState` 动态变化，且下方始终附带 5 条手势说明（右键放点、潜行右键配对或切换模式、左键撤销、潜行左键清空、对着门框右键走旧路径） | `PortalConnectorItem#appendHoverText` / `#appendTooltip`、`zh_cn.json` / `en_us.json`；单测 `PortalConnectorStateTest#tooltipShowsStatusAndFiveGesturesAcrossAllStates` |

@@ -43,11 +43,11 @@ public final class PortalLinkBuilder {
 
         ResourceKey<Level> dimension = door.dimension();
         if (next.fresh() == null) {
-            // 新门成为待配对的那一扇（没有更早的门，或与它同维度）——此时 fresh 一定是空的
+            // 新门成为待配对的那一扇（没有更早的门，或同维默认覆盖）——此时 fresh 一定是空的
             tell(player, ChatFormatting.YELLOW, "message.aeroportal.frame.recorded",
                     dimensionName(dimension), (int) door.width(), (int) door.height());
         } else {
-            // 新门在另一个维度 → 两扇门齐了，只差玩家潜行右键确认
+            // 两扇门齐了（异维度，或同维度且已开启 allowSameDimension）→ 只差玩家潜行右键确认
             tell(player, ChatFormatting.YELLOW, "message.aeroportal.frame.door_ready",
                     dimensionName(dimension), (int) door.width(), (int) door.height(),
                     dimensionName(next.awaiting().dimension()));
@@ -56,16 +56,14 @@ public final class PortalLinkBuilder {
     }
 
     /**
-     * 潜行右键：确认配对建门。
+     * 潜行右键：确认配对建门，或在「已锁定第一扇门」时切换同维配对模式。
      *
-     * <p>只有 {@code awaiting} 与 {@code fresh} 都在时才真的建门——建门会写入存档，是唯一的不可撤销副作用，
-     * 所以需要一次显式确认。缺一条腿时只提示缺什么并<b>保留</b>状态（规则：失败不清空）。
-     *
-     * <p>唯一会清空的情况是"只选了一个点、还没凑成一扇门"：此时潜行没有第二种含义，
-     * 当作放弃选择（{@code message.aeroportal.frame.cleared}）最不容易误伤已完成的门。
-     *
-     * <p>建门成功后清空的是<b>手里这把连接器</b>（{@code stack}），不是"这个玩家的"状态：
-     * 玩家另一只手里那把连接器上的选点不该被顺手清掉。
+     * <ul>
+     *   <li>{@code awaiting != null && fresh != null}：两扇门都已就绪，建门（会写入存档）并清空连接器；</li>
+     *   <li>{@code awaiting != null && fresh == null}：切换 {@code allowSameDimension}，并通过 ActionBar
+     *       提示当前处于「同维配对模式」还是「同维重选覆盖模式」；</li>
+     *   <li>{@code awaiting == null} 且有半成品选点：当作放弃当前选点（{@code message.aeroportal.frame.cleared}）。</li>
+     * </ul>
      */
     public static void confirm(MinecraftServer server, ServerPlayer player, ItemStack stack,
                                PortalConnectorState selection) {
@@ -78,9 +76,17 @@ public final class PortalLinkBuilder {
             return;
         }
         if (first != null) {
-            // 只记录了一扇：告诉玩家还缺哪一步，状态原样保留
-            tell(player, ChatFormatting.GRAY, "message.aeroportal.frame.pair_incomplete",
-                    dimensionName(first.dimension()));
+            PortalConnectorState next = selection.withToggledSameDimension();
+            PortalConnectorItem.setState(stack, next);
+            if (next.allowSameDimension()) {
+                tellActionBar(player, ChatFormatting.GREEN,
+                        "message.aeroportal.connector.mode_same_dim_pair",
+                        dimensionName(first.dimension()));
+            } else {
+                tellActionBar(player, ChatFormatting.YELLOW,
+                        "message.aeroportal.connector.mode_same_dim_overwrite",
+                        dimensionName(first.dimension()));
+            }
             return;
         }
         if (selection.cornerA() != null || selection.pending() != null) {
@@ -193,5 +199,9 @@ public final class PortalLinkBuilder {
 
     public static void tell(ServerPlayer player, ChatFormatting color, String key, Object... args) {
         player.displayClientMessage(Component.translatable(key, args).withStyle(color), false);
+    }
+
+    public static void tellActionBar(ServerPlayer player, ChatFormatting color, String key, Object... args) {
+        player.displayClientMessage(Component.translatable(key, args).withStyle(color), true);
     }
 }

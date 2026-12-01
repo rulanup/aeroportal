@@ -10,6 +10,8 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
@@ -18,6 +20,9 @@ import net.minecraft.world.level.Level;
 import net.neoforged.neoforge.network.connection.ConnectionType;
 import org.joml.Vector3d;
 import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -49,6 +54,7 @@ class PortalConnectorStateTest {
 
     private static final ResourceKey<Level> OVERWORLD = dimension("minecraft:overworld");
     private static final ResourceKey<Level> NETHER = dimension("minecraft:the_nether");
+    private static final ResourceKey<Level> END = dimension("minecraft:the_end");
 
     /**
      * 测试自己的组件类型，语义与生产一致（persistent + networkSynchronized 都给）。
@@ -396,6 +402,121 @@ class PortalConnectorStateTest {
     }
 
     @Test
+    void sameDimensionDefaultOverwritesAwaiting() {
+        PortalDoorGeometry first = door(OVERWORLD, new BlockPos(0, 64, 0));
+        PortalDoorGeometry second = door(OVERWORLD, new BlockPos(20, 64, 20));
+
+        PortalConnectorState state = PortalConnectorState.EMPTY
+                .withCompletedDoor(first)
+                .withCompletedDoor(second);
+
+        assertFalse(state.allowSameDimension());
+        assertEquals(second, state.awaiting());
+        assertNull(state.fresh());
+        assertFalse(state.readyToPair());
+    }
+
+    @Test
+    void sameDimensionPairsWhenSwitchIsEnabled() {
+        PortalDoorGeometry first = door(OVERWORLD, new BlockPos(0, 64, 0));
+        PortalDoorGeometry second = door(OVERWORLD, new BlockPos(20, 64, 20));
+
+        PortalConnectorState awaiting = PortalConnectorState.EMPTY.withCompletedDoor(first);
+        assertFalse(awaiting.allowSameDimension());
+
+        PortalConnectorState enabled = awaiting.withToggledSameDimension();
+        assertTrue(enabled.allowSameDimension());
+        assertEquals(first, enabled.awaiting());
+        assertNull(enabled.fresh());
+
+        // 开始为第二扇门选角点或自由点时，开关必须保留到门完成那一刻
+        PortalConnectorState withSecondCorner = enabled.withCorner(OVERWORLD, new BlockPos(20, 64, 20));
+        assertTrue(withSecondCorner.allowSameDimension());
+        PortalConnectorState withSecondPending = enabled.withPending(pendingPlane(OVERWORLD));
+        assertTrue(withSecondPending.allowSameDimension());
+
+        PortalConnectorState paired = withSecondPending.withCompletedDoor(second);
+        assertEquals(first, paired.awaiting());
+        assertEquals(second, paired.fresh());
+        assertTrue(paired.readyToPair());
+        assertFalse(paired.allowSameDimension(), "配对进入 fresh 后开关应复位为 false");
+        assertNull(paired.pending());
+        assertNull(paired.cornerA());
+    }
+
+    @Test
+    void sameDimensionToggleOnlyWorksWhileOnlyAwaitingIsPresent() {
+        // 空状态或已满两门时，切换开关应是空操作
+        assertFalse(PortalConnectorState.EMPTY.withToggledSameDimension().allowSameDimension());
+
+        PortalConnectorState awaiting = PortalConnectorState.EMPTY
+                .withCompletedDoor(door(OVERWORLD, new BlockPos(0, 64, 0)));
+        PortalConnectorState toggledOn = awaiting.withToggledSameDimension();
+        assertTrue(toggledOn.allowSameDimension());
+        PortalConnectorState toggledOff = toggledOn.withToggledSameDimension();
+        assertFalse(toggledOff.allowSameDimension());
+
+        PortalConnectorState paired = toggledOn.withCompletedDoor(door(OVERWORLD, new BlockPos(10, 64, 10)));
+        assertTrue(paired.readyToPair());
+        assertFalse(paired.withToggledSameDimension().allowSameDimension());
+    }
+
+    @Test
+    void completedDoorWhenAlreadyPairedResetsOldStateEvenAcrossDimensions() {
+        PortalConnectorState paired = PortalConnectorState.EMPTY
+                .withCompletedDoor(door(OVERWORLD, new BlockPos(0, 64, 0)))
+                .withCompletedDoor(door(NETHER, new BlockPos(0, 64, 0)));
+        assertTrue(paired.readyToPair());
+
+        // 第三扇门无论同维度还是异维度（例如末地），都必须作废旧的两扇门、重置为新 awaiting
+        PortalDoorGeometry third = door(END, new BlockPos(4, 64, 4));
+        PortalConnectorState reset = paired.withCompletedDoor(third);
+
+        assertEquals(third, reset.awaiting());
+        assertNull(reset.fresh());
+        assertFalse(reset.readyToPair());
+        assertFalse(reset.allowSameDimension());
+    }
+
+    @Test
+    void streamCodecAndNbtRoundTripAllowSameDimension() {
+        PortalConnectorState state = PortalConnectorState.EMPTY
+                .withCompletedDoor(door(OVERWORLD, new BlockPos(0, 64, 0)))
+                .withToggledSameDimension();
+        assertTrue(state.allowSameDimension());
+
+        PortalConnectorState fromNbt = PortalConnectorState.fromTag(state.toTag());
+        assertEquals(state, fromNbt);
+        assertTrue(fromNbt.allowSameDimension());
+
+        var encoded = PortalConnectorState.CODEC.encodeStart(NbtOps.INSTANCE, state);
+        assertTrue(encoded.result().isPresent());
+        var decoded = PortalConnectorState.CODEC.parse(NbtOps.INSTANCE, encoded.result().get());
+        assertEquals(state, decoded.result().orElseThrow());
+
+        RegistryFriendlyByteBuf buffer =
+                new RegistryFriendlyByteBuf(Unpooled.buffer(), RegistryAccess.EMPTY, ConnectionType.NEOFORGE);
+        try {
+            PortalConnectorState.STREAM_CODEC.encode(buffer, state);
+            PortalConnectorState wireDecoded = PortalConnectorState.STREAM_CODEC.decode(buffer);
+            assertEquals(state, wireDecoded);
+            assertTrue(wireDecoded.allowSameDimension());
+        } finally {
+            buffer.release();
+        }
+    }
+
+    @Test
+    void undoClearsAllowSameDimensionWhenDroppingAwaiting() {
+        PortalConnectorState awaiting = PortalConnectorState.EMPTY
+                .withCompletedDoor(door(OVERWORLD, new BlockPos(0, 64, 0)))
+                .withToggledSameDimension();
+        PortalConnectorState afterUndo = awaiting.undo();
+        assertTrue(afterUndo.isEmpty());
+        assertFalse(afterUndo.allowSameDimension());
+    }
+
+    @Test
     void streamCodecRoundTripsOverTheWire() {
         PortalConnectorState state = PortalConnectorState.EMPTY
                 .withCompletedDoor(door(OVERWORLD, new BlockPos(0, 64, 0)))
@@ -411,5 +532,76 @@ class PortalConnectorStateTest {
         } finally {
             buffer.release();
         }
+    }
+
+    // ------------------------------------------------ 动态 Tooltip
+
+    private static List<String> tooltipKeys(PortalConnectorState state) {
+        List<Component> lines = new ArrayList<>();
+        PortalConnectorItem.appendTooltip(state, lines);
+        List<String> keys = new ArrayList<>();
+        for (Component line : lines) {
+            if (line.getContents() instanceof TranslatableContents translatable) {
+                keys.add(translatable.getKey());
+            } else {
+                keys.add(line.getString());
+            }
+        }
+        return keys;
+    }
+
+    @Test
+    void tooltipShowsStatusAndFiveGesturesAcrossAllStates() {
+        List<String> expectedGestures = List.of(
+                "tooltip.aeroportal.connector.hint.right_click",
+                "tooltip.aeroportal.connector.hint.sneak_right_click",
+                "tooltip.aeroportal.connector.hint.left_click",
+                "tooltip.aeroportal.connector.hint.sneak_left_click",
+                "tooltip.aeroportal.connector.hint.frame_block"
+        );
+
+        // 空置
+        List<String> emptyKeys = tooltipKeys(PortalConnectorState.EMPTY);
+        assertEquals("tooltip.aeroportal.connector.status.empty", emptyKeys.get(0));
+        assertEquals(expectedGestures, emptyKeys.subList(1, emptyKeys.size()));
+
+        // 已选 1 点（自由点）
+        PortalConnectorState point1 = PortalConnectorState.EMPTY.withPending(
+                new PortalConnectorState.PendingSide(OVERWORLD, new Vector3d(1.0, 64.0, 2.0), null));
+        List<String> point1Keys = tooltipKeys(point1);
+        assertEquals("tooltip.aeroportal.connector.status.point_one", point1Keys.get(0));
+        assertEquals(expectedGestures, point1Keys.subList(1, point1Keys.size()));
+
+        // 已选 2 点（自由点）
+        PortalConnectorState point2 = PortalConnectorState.EMPTY.withPending(pendingPlane(OVERWORLD));
+        List<String> point2Keys = tooltipKeys(point2);
+        assertEquals("tooltip.aeroportal.connector.status.point_two", point2Keys.get(0));
+        assertEquals(expectedGestures, point2Keys.subList(1, point2Keys.size()));
+
+        // 已锁定门 A（默认同维重选覆盖模式）
+        PortalConnectorState awaitingOverwrite = PortalConnectorState.EMPTY
+                .withCompletedDoor(door(OVERWORLD, new BlockPos(0, 64, 0)));
+        List<String> overwriteKeys = tooltipKeys(awaitingOverwrite);
+        assertEquals(List.of(
+                "tooltip.aeroportal.connector.status.awaiting",
+                "tooltip.aeroportal.connector.mode.same_dim_overwrite"
+        ), overwriteKeys.subList(0, 2));
+        assertEquals(expectedGestures, overwriteKeys.subList(2, overwriteKeys.size()));
+
+        // 已锁定门 A（同维配对模式）
+        PortalConnectorState awaitingPair = awaitingOverwrite.withToggledSameDimension();
+        List<String> pairModeKeys = tooltipKeys(awaitingPair);
+        assertEquals(List.of(
+                "tooltip.aeroportal.connector.status.awaiting",
+                "tooltip.aeroportal.connector.mode.same_dim_pair"
+        ), pairModeKeys.subList(0, 2));
+        assertEquals(expectedGestures, pairModeKeys.subList(2, pairModeKeys.size()));
+
+        // 两扇门已就绪
+        PortalConnectorState ready = awaitingPair
+                .withCompletedDoor(door(OVERWORLD, new BlockPos(12, 64, 0)));
+        List<String> readyKeys = tooltipKeys(ready);
+        assertEquals("tooltip.aeroportal.connector.status.ready", readyKeys.get(0));
+        assertEquals(expectedGestures, readyKeys.subList(1, readyKeys.size()));
     }
 }

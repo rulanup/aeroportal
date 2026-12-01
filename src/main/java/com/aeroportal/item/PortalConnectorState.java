@@ -21,7 +21,8 @@ import org.joml.Vector3d;
  *   <li>{@code cornerA} + {@code cornerDimension}：门框方块路径里"已登记、还差一个对角点"的角点；</li>
  *   <li>{@code awaiting}：较早完成、等待配对的那扇门；</li>
  *   <li>{@code fresh}：较晚完成、等着玩家潜行右键确认的那扇门；</li>
- *   <li>{@code pending}：自由点路径正在选的那一侧（第 1 点，或"已定平面、等第三点定高"）。</li>
+ *   <li>{@code pending}：自由点路径正在选的那一侧（第 1 点，或"已定平面、等第三点定高"）；</li>
+ *   <li>{@code allowSameDimension}：在 {@code awaiting != null && fresh == null} 时，是否允许下一扇同维度门与 {@code awaiting} 配对（否则覆盖 {@code awaiting}）。</li>
  * </ul>
  *
  * <h2>为什么两条选点路径各留一份半成品状态</h2>
@@ -43,17 +44,18 @@ import org.joml.Vector3d;
  */
 public record PortalConnectorState(BlockPos cornerA, ResourceKey<Level> cornerDimension,
                                    PortalDoorGeometry awaiting, PortalDoorGeometry fresh,
-                                   PendingSide pending) {
+                                   PendingSide pending, boolean allowSameDimension) {
 
     /** 什么都没记住。所有「空」判断都以它为准，不再散落 null 检查。 */
     public static final PortalConnectorState EMPTY =
-            new PortalConnectorState(null, null, null, null, null);
+            new PortalConnectorState(null, null, null, null, null, false);
 
     private static final String CORNER_A = "corner_a";
     private static final String CORNER_DIMENSION = "corner_dim";
     private static final String AWAITING = "awaiting";
     private static final String FRESH = "fresh";
     private static final String PENDING = "pending";
+    private static final String ALLOW_SAME_DIMENSION = "allow_same_dim";
 
     public PortalConnectorState {
         // 角点与它的维度必须同生同灭：只留下半个（有坐标没维度）会让"选点属于哪个维度"变成猜谜。
@@ -65,6 +67,18 @@ public record PortalConnectorState(BlockPos cornerA, ResourceKey<Level> cornerDi
         if (pending != null && pending.dimension() == null) {
             pending = null;
         }
+        // 同维配对开关只在「已锁定第一扇门、尚未完成第二扇门」时有意义；
+        // 没有门 A 或两扇门都已就绪时强制归零，避免残留标志污染后续选门
+        if (awaiting == null || fresh != null) {
+            allowSameDimension = false;
+        }
+    }
+
+    /** 不显式指定 {@code allowSameDimension} 时默认为 {@code false}。 */
+    public PortalConnectorState(BlockPos cornerA, ResourceKey<Level> cornerDimension,
+                                PortalDoorGeometry awaiting, PortalDoorGeometry fresh,
+                                PendingSide pending) {
+        this(cornerA, cornerDimension, awaiting, fresh, pending, false);
     }
 
     /**
@@ -140,7 +154,7 @@ public record PortalConnectorState(BlockPos cornerA, ResourceKey<Level> cornerDi
 
     /** 没有任何选点：既没在选，也没有待配对的门。 */
     public boolean isEmpty() {
-        return cornerA == null && awaiting == null && fresh == null && pending == null;
+        return cornerA == null && awaiting == null && fresh == null && pending == null && !allowSameDimension;
     }
 
     /** 两扇门都齐了，可以潜行右键建门。 */
@@ -156,12 +170,12 @@ public record PortalConnectorState(BlockPos cornerA, ResourceKey<Level> cornerDi
      */
     public PortalConnectorState withCorner(ResourceKey<Level> dimension, BlockPos pos) {
         // immutable()：BlockPos 默认可能指向方块内部的某个可变坐标对象，进组件后会被长期持有
-        return new PortalConnectorState(pos.immutable(), dimension, awaiting, fresh, null);
+        return new PortalConnectorState(pos.immutable(), dimension, awaiting, fresh, null, allowSameDimension);
     }
 
     /** 丢掉正在选的门框角点，保留已完成的门与自由点半成品。 */
     public PortalConnectorState withoutCorner() {
-        return new PortalConnectorState(null, null, awaiting, fresh, pending);
+        return new PortalConnectorState(null, null, awaiting, fresh, pending, allowSameDimension);
     }
 
     /**
@@ -170,32 +184,48 @@ public record PortalConnectorState(BlockPos cornerA, ResourceKey<Level> cornerDi
      * <p>与 {@link #withCorner} 对称：进入自由点模式就作废门框角点。
      */
     public PortalConnectorState withPending(PendingSide side) {
-        return new PortalConnectorState(null, null, awaiting, fresh, side);
+        return new PortalConnectorState(null, null, awaiting, fresh, side, allowSameDimension);
     }
 
     /** 丢掉自由点半成品（门框角点与已完成的门不动）。 */
     public PortalConnectorState withoutPending() {
-        return new PortalConnectorState(cornerA, cornerDimension, awaiting, fresh, null);
+        return new PortalConnectorState(cornerA, cornerDimension, awaiting, fresh, null, allowSameDimension);
+    }
+
+    /**
+     * 在「已锁定门 A、尚未完成门 B」状态下切换同维配对开关。
+     *
+     * <p>其他状态下开关没有意义，原样返回 {@code this}。
+     */
+    public PortalConnectorState withToggledSameDimension() {
+        if (awaiting == null || fresh != null) {
+            return this;
+        }
+        return new PortalConnectorState(cornerA, cornerDimension, awaiting, null, pending, !allowSameDimension);
     }
 
     /**
      * 记下一扇刚完成的门，并把"选了一半"的内容清掉（角点与自由点都清）。
      *
-     * <p>两条规则与旧实现完全一致：
      * <ul>
-     *   <li>没有更早的门，或新门与它<b>同维度</b> → 新门成为 {@code awaiting}，同时作废 {@code fresh}。
-     *       同维度重选必须连 {@code fresh} 一起丢：留着它，下次潜行就会把刚建的新门和一张过期的旧门
-     *       配到一起，玩家完全无从察觉。</li>
-     *   <li>新门在另一个维度 → 成为 {@code fresh}，等玩家潜行确认。</li>
+     *   <li>{@code awaiting == null} 或 {@code fresh != null}（已满两门再建新门）：
+     *       重置为 {@code (null, null, door, null, null, false)}，作废旧状态。</li>
+     *   <li>{@code awaiting != null && fresh == null}：若新门与 {@code awaiting} 异维度，
+     *       或同维度且 {@code allowSameDimension == true}，进入 {@code (null, null, awaiting, door, null, false)}；
+     *       否则同维默认覆盖为 {@code (null, null, door, null, null, false)}。</li>
      * </ul>
      *
      * <p>半成品在这里清掉：门已经完成，留着半截选点只会让下一记右键接在同一扇门上。
      */
     public PortalConnectorState withCompletedDoor(PortalDoorGeometry door) {
-        if (awaiting == null || awaiting.dimension().equals(door.dimension())) {
-            return new PortalConnectorState(null, null, door, null, null);
+        if (awaiting == null || fresh != null) {
+            return new PortalConnectorState(null, null, door, null, null, false);
         }
-        return new PortalConnectorState(null, null, awaiting, door, null);
+        boolean differentDimension = !awaiting.dimension().equals(door.dimension());
+        if (differentDimension || allowSameDimension) {
+            return new PortalConnectorState(null, null, awaiting, door, null, false);
+        }
+        return new PortalConnectorState(null, null, door, null, null, false);
     }
 
     /**
@@ -209,18 +239,19 @@ public record PortalConnectorState(BlockPos cornerA, ResourceKey<Level> cornerDi
         if (pending != null) {
             if (pending.plane() != null) {
                 // 只退掉"平面已定"这一步，第一个点还在
-                return new PortalConnectorState(cornerA, cornerDimension, awaiting, fresh, pending.withoutPlane());
+                return new PortalConnectorState(cornerA, cornerDimension, awaiting, fresh,
+                        pending.withoutPlane(), allowSameDimension);
             }
-            return new PortalConnectorState(cornerA, cornerDimension, awaiting, fresh, null);
+            return new PortalConnectorState(cornerA, cornerDimension, awaiting, fresh, null, allowSameDimension);
         }
         if (cornerA != null) {
             return withoutCorner();
         }
         if (fresh != null) {
-            return new PortalConnectorState(cornerA, cornerDimension, awaiting, null, null);
+            return new PortalConnectorState(cornerA, cornerDimension, awaiting, null, null, false);
         }
         if (awaiting != null) {
-            return new PortalConnectorState(cornerA, cornerDimension, null, null, null);
+            return new PortalConnectorState(cornerA, cornerDimension, null, null, null, false);
         }
         return EMPTY;
     }
@@ -240,6 +271,9 @@ public record PortalConnectorState(BlockPos cornerA, ResourceKey<Level> cornerDi
         if (pending != null) {
             tag.put(PENDING, pending.toTag());
         }
+        if (allowSameDimension) {
+            tag.putBoolean(ALLOW_SAME_DIMENSION, true);
+        }
         return tag;
     }
 
@@ -254,7 +288,8 @@ public record PortalConnectorState(BlockPos cornerA, ResourceKey<Level> cornerDi
             dimension = ResourceKey.create(Registries.DIMENSION, dimensionId);
         }
         return new PortalConnectorState(corner, dimension,
-                door(tag, AWAITING), door(tag, FRESH), pending(tag));
+                door(tag, AWAITING), door(tag, FRESH), pending(tag),
+                tag.getBoolean(ALLOW_SAME_DIMENSION));
     }
 
     /**
