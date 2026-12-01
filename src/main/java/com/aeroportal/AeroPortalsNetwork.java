@@ -73,8 +73,11 @@ public final class AeroPortalsNetwork {
         var origin = endpoint.localOrigin();
         ChunkPos center = new ChunkPos((int) (origin.x / 16.0), (int) (origin.z / 16.0));
         int radius = Math.max(1, Math.min(16, payload.radiusChunks()));
+        // 跨维度时客户端没有对应的 ClientLevel，区块 NBT 收下来也用不上；
+        // 而且生成目标维度区块是同步的、很慢，只会拖长整条链路。跨维度只发地形。
+        boolean sameDimension = link.dimB().equals(player.level().dimension());
         int sent = 0;
-        for (int dx = -radius; dx <= radius; dx++) {
+        for (int dx = -radius; dx <= radius && sameDimension; dx++) {
             for (int dz = -radius; dz <= radius; dz++) {
                 ChunkAccess chunk = target.getChunk(center.x + dx, center.z + dz, ChunkStatus.FULL, true);
                 if (chunk == null) {

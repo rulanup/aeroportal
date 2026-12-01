@@ -99,7 +99,7 @@ public final class ClientSmokeHarness {
         ticks++;
         // 门同步的到达时间不确定，订阅要等它到了再发；固定 tick 会在缓存还空的时候白试一次
         if (!subscribed && ticks >= PILLAR_AT_TICK) {
-            subscribed = subscribeToNearestPortal(minecraft);
+            subscribed = subscribeToAllPortals(minecraft);
         }
         if (ticks == PILLAR_AT_TICK) {
             // 探针：能否在没有 ClientPacketListener 的情况下造出远端 ClientLevel
@@ -156,18 +156,20 @@ public final class ClientSmokeHarness {
 
     /** 订阅同维度那扇门的目标侧区块。 */
     /** @return 是否成功发出订阅 */
-    private static boolean subscribeToNearestPortal(Minecraft minecraft) {
-        PortalLink nearest = sameDimensionLink(minecraft);
-        if (nearest == null) {
+    private static boolean subscribeToAllPortals(Minecraft minecraft) {
+        var links = ClientPortalCache.links();
+        if (links.isEmpty()) {
             if (ticks % 100 == 0) {
-                LOGGER.info("waiting for a same-dimension portal to appear (synced={}, total={})",
-                        ClientPortalCache.syncedCount(), ClientPortalCache.links().size());
+                LOGGER.info("waiting for portals to sync (synced={})", ClientPortalCache.syncedCount());
             }
             return false;
         }
-        net.neoforged.neoforge.network.PacketDistributor.sendToServer(
-                new com.aeroportal.net.PortalViewSubscribePayload(nearest.id(), 2));
-        LOGGER.info("subscribed to portal {} at tick {}", nearest.id(), ticks);
+        // 同维度门要区块（能真渲染），跨维度门只要地形（区块没有 ClientLevel 也用不上）
+        for (PortalLink link : links) {
+            net.neoforged.neoforge.network.PacketDistributor.sendToServer(
+                    new com.aeroportal.net.PortalViewSubscribePayload(link.id(), 2));
+        }
+        LOGGER.info("subscribed to {} portals at tick {}", links.size(), ticks);
         return true;
     }
 
