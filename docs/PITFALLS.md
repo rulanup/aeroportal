@@ -1,12 +1,15 @@
 # 踩坑记录
 
 每个坑按 **现象 → 根因 → 修法** 记。绝大多数是已经修掉的代码缺陷，留着是为了别踩第二次 ——
-其中好几条的"现象"和"根因"几乎没有因果关系，光看报错永远猜不到。四条例外：
+其中好几条的"现象"和"根因"几乎没有因果关系，光看报错永远猜不到。五条例外：
 
 - 第 13 条是流程纪律，不是代码缺陷；
-- 第 14 条是测试环境问题（"本地世界已存在"≠"CI 的干净世界"），那条用例已按修法改好并重新启用；
+- 第 14 条是测试环境问题（"本地世界已存在"≠"CI 的干净世界"），当时按修法改好并重新启用，
+  但那份绿只在热世界成立，结论已被第 17 条修正；
 - 第 15 条是环境残留，不是代码问题；
-- 第 16 条是推理纪律：把"查不到"当成"不存在"，方向会被带偏。
+- 第 16 条是推理纪律：把"查不到"当成"不存在"，方向会被带偏；它的修法（`setChunkForced`）
+  在冷世界下不够，见第 17 条；
+- 第 17 条是测试方法论：热世界假绿，删掉 `run/world` 才能复现 CI 的条件。
 
 ## 1. 重入渲染后，门框里只剩天空
 
@@ -270,14 +273,17 @@ Matrix3d s = new Matrix3d()
    不等于"在干净世界上绿"。要证明后者，就得让测试靠近原点，或先在已预生成区域里做，
    不要直接拿 `absolutePos` 的远坐标去当"目标位置"。
 2. **给 GameTest 显式 `timeoutTicks`。** 不写超时的用例卡住时不会失败，只会永远挂着，
-   CI 表现为"一直跑不完"，而日志里没有任何线索。当前 5 个用例都设了 `timeoutTicks = 200`。
+   CI 表现为"一直跑不完"，而日志里没有任何线索。5 个测试方法都写了 `timeoutTicks = 200`
+   （其中 4 个生效，跨维度那条停用，见第 17 条）。
 
-**处置**：那条用例已按上面第 1 条改好并**恢复启用** —— 下界侧改用接近原点的小坐标（`netherX = 0`,
-`netherZ = 0`），主动挖出一块 5×5×5 的空气盒子，不再从结构坐标推导；恢复后的结论是 5/5 通过、
-连跑 3 次稳定。所以 GameTest 现在是 **5 个**，不是"停用留档"。
+**处置（结论已被第 17 条修正）**：那条用例当时按上面第 1 条改好并恢复启用 —— 下界侧改用接近
+原点的小坐标（`netherX = 0`, `netherZ = 0`），主动挖出一块 5×5×5 的空气盒子，不再从结构坐标
+推导；当时本地连跑 3 次都是 5/5。但那份绿是**热世界**的绿：删掉 `run/world` 之后同一条用例必红，
+因为第二个前提（`setChunkForced`）在冷世界下不成立。所以它现在**第三次停用**，GameTest 的生效数
+是 **4 个**，不是 5 个。
 
-修法能成立只有两个前提，都写进了测试注释：目标侧坐标必须近原点（否则会强制生成极远区块），
-落点区块必须显式 `setChunkForced`（否则实体留在待插入队列，见第 16 条）。
+第 1 条（近原点坐标）依然成立且必须保留：拿结构坐标去强制生成目标维度区块，CI 会卡死十几分钟。
+第 2 条（`timeoutTicks`）也依然成立：4 个生效用例都还写着 `timeoutTicks = 200`。
 
 相关代码：`gametest/PortalTeleportGameTest#testCrossDimensionTeleport`。
 
@@ -313,6 +319,11 @@ ticking"**：`changeDimension` 末尾通过 `addDuringTeleport` 把新实体放�
 `byId` / 扫描 / `itemEntities` 三个计数，下次失败能直接看出是哪一层没到位。
 产品侧不用改：`PortalTeleportService#teleport` 的跨维度分支本来就已经先加 PORTAL 票据。
 
+**修法的边界（后续实测，见第 17 条）**：`setChunkForced` 在**热世界**够用，在**冷世界**（删掉
+`run/world`，与 CI 同条件）不够 —— 同一段 `getChunk` + `setChunkForced` 在 200 tick 内仍然看不到
+实体落位。所以那条 GameTest 第三次停用。本条结论（"查不到 ≠ 不存在"）依然成立，但不能再把
+"有这条修法"当成"跨维度已经被测试兜住"。
+
 **教训（主）**：**"查不到"只是"我没看见"，不是"它不存在"。** 遇到"对象不存在"类断言失败，
 先确认它到底有没有被加入世界 —— 读那条被调用源码看它怎么加入（这里是 `addDuringTeleport`），
 再打日志看返回值（`changeDimension` 返回 null 才是真的没迁成），最后才怀疑产品逻辑。
@@ -325,6 +336,43 @@ ticking"**：`changeDimension` 末尾通过 `addDuringTeleport` 把新实体放�
 
 相关代码：`gametest/PortalTeleportGameTest#testCrossDimensionTeleport`、
 `teleport/PortalTeleportService#teleport`。
+
+## 17. 热世界的绿不是绿：删 `run/world` 才能复现 CI 的冷世界条件
+
+**现象**：同一份代码，本地 `runGameTestServer` 几秒跑完全绿，CI 上却红；跨维度那条用例反复
+"本地过、CI 挂"。更糟的是它绿的时候看起来毫无破绽 —— 断言、超时、坐标全都对。
+
+**根因**：`run/world` 是**持久世界**。跑过一次之后，目标维度那些区块已经生成、已经在 tick，
+实体落位、实体查询、高度场采样全部走在热缓存上。CI 每次都是全新世界，同一个动作要现生成区块，
+于是"世界状态"变成了隐藏输入：本地绿只证明"在这个世界上绿"。
+
+**修法（本轮最重要的方法论）**：要复现 CI 的冷世界条件，**先删掉
+`~/MCDev/aeroportal/run/world` 再跑 `runGameTestServer`**。删完之后此前一直"绿"的用例立刻红，
+迭代速度也从 5 分钟一轮 CI 变成几十秒一轮本地。
+
+**纪律**：**任何依赖目标维度区块状态的测试，必须用冷世界验证过才算数。** 热世界通过不构成证据；
+凡是断言里出现"另一个维度的实体 / 区块 / 高度"，默认它需要冷世界复跑一遍。
+
+**被它钉死的实例：跨维度 GameTest 第三次停用。** 证据链（冷世界，与 CI 同条件）：
+
+- 传送服务侧：`changeDimension` 返回非 null 实体，UUID 与坐标都正确 → 跨维度移动确实发生了；
+- 目标世界侧：`getEntities().get(uuid)`（byId）0 个，全量扫描 `itemEntities` 也是 0 个；
+- 原因：`addDuringTeleport` 把实体放进 `PersistentEntitySectionManager` 的**待插入队列**，
+  目标区块进入 entity-ticking 才落位（与第 16 条同一件事）；
+- 已经做了但不够：`nether.getChunk(...)` + `nether.setChunkForced(..., true)`，冷世界 200 tick
+  内实体仍未落位。
+
+要真验证只剩两条路（都不该临时拍脑袋决定）：a) 驱动目标维度 tick 直到该区块 entity-ticking
+（要研究 `ChunkHolder` 的 ticket 等级）；b) 在服务层留一个可断言接缝（如记录最近一次跨维度
+移动的结果），不再依赖观察世界实体。在此之前，跨维度"发生没发生"只由服务端逻辑与日志保证，
+没有自动化断言。
+
+**顺带一个小坑（同一轮踩到）**：把 lambda 放进三元表达式的分支会有目标类型推断歧义 ——
+`cond ? a -> ... : b -> ...` 这种写法编译器推不出唯一的目标类型。写成 `if` 分支返回，
+语义一样但推断路径唯一（`client/PortalRenderHook#frameProvider` 的注释里留了这句）。
+
+相关代码：`gametest/PortalTeleportGameTest#testCrossDimensionTeleport`、
+`client/PortalRenderHook#frameProvider`。
 
 ## 附：冒烟红灯时的排查顺序
 
@@ -342,4 +390,5 @@ ticking"**：`changeDimension` 末尾通过 `addDuringTeleport` 把新实体放�
    （ARCHITECTURE 第 6.3 节），不是渲染失败；
 10. GameTest 一条都没跑、只有 `Failed to start the minecraft server` → 第 15 条（先删 `run/world/session.lock`）；
 11. 跨维度断言"目标维度里查不到实体"、`byId` 与 `getAll` 都是 0 → **先查第 16 条**（目标区块是否
-    entity-ticking），不要先去动传送代码。
+    entity-ticking），不要先去动传送代码；
+12. 本地绿、CI 红，或用例只在"跑过很多次的机器"上绿 → 第 17 条（先删 `run/world`，用冷世界复跑）。

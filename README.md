@@ -7,7 +7,8 @@
 
 > 开发中，未发布。传送、同维度透视、门同步、区块订阅、跨维度地形都已在真实客户端/真实服务端
 > 里跑通；跨维度地形现在按门框矩形裁剪，上沿与门框上沿重合，画面上看得见。
-> 船载绑定（Sable 子层级姿态）仍然只有探测桩 —— 具体到哪一步、差什么，见下面的状态表。
+> 船载绑定仍缺真实姿态数据：渲染路径已经改成每帧向 frame provider 取姿态（拿不到才退回恒等），
+> 但 `poseOfSubLevel` 还是占位实现 —— 具体到哪一步、差什么，见下面的状态表。
 
 ## 项目信息
 
@@ -27,8 +28,8 @@
 | 能力 | 状态 | 证据 |
 |---|---|---|
 | 传送核心 | ✅ | 移动参考系速度继承、双向一致性、冷却，含旋转/垂直门的刚性与边界用例 |
-| GameTest | ✅ 5 个 | 静态穿门、矩形外不传送、静止门速度模量守恒、冷却挡住立刻回穿、跨维度 `changeDimension`。5 个都设了 `timeoutTicks = 200`，最近一次运行 **5/5 通过、连跑 3 次稳定**。跨维度用例的下界侧固定用近原点坐标，并对落点区块显式 `setChunkForced` —— 落点区块只是"已加载"还不够，必须真的进入 entity-ticking 才查得到新实体（见 PITFALLS 第 16 条） |
-| 同维度透视 | ✅ | 真实客户端 xvfb 验证，像素断言 inside=555 / outside=0（判据塔 150 块由服务端摆放） |
+| GameTest | ✅ 4 个生效（第 5 个停用） | 静态穿门、矩形外不传送、静止门速度模量守恒、冷却挡住立刻回穿 —— 4 个都设了 `timeoutTicks = 200`。**跨维度 `changeDimension` 那条第三次停用**：冷世界下 `changeDimension` 返回了非 null 实体、UUID 与坐标都正确，但目标世界 `byId` 查询与全量扫描都是 0 —— 实体被 `PersistentEntitySectionManager` 留在待插入队列；`getChunk` + `setChunkForced(..., true)` 在 200 tick 内都不足以让它落位（见 PITFALLS 第 17 条） |
+| 同维度透视 | ✅ | 真实客户端 xvfb 验证，像素断言 inside=577 / outside=0（判据塔 150 块由服务端摆放；像素数随场景变化，以工作流上传的标记文件为准） |
 | 门同步 | ✅ | 服务端创建 → `PortalLinkSyncPayload` → 客户端渲染（synced=3） |
 | 区块订阅 | ✅ | 同维度门 25/25 区块往返；跨维度门只发地形、不发区块 |
 | 跨维度映射几何 | ✅ | 往返可逆、门面中心互映、深度镜像、列几何的竖直延伸 |
@@ -38,23 +39,20 @@
 | 创造栏与配方 | ✅ | `aeroportal:main` 创造页含门框与连接器；两者各有 shaped 配方 |
 | 传送反馈 | ✅ | 服务端下发 `SoundEvents.PORTAL_TRAVEL` 与 `ParticleTypes.PORTAL`，不新增客户端类、不新增 S2C 包 |
 | F3 调试叠加层 | ✅ | 5 行运行时计数：synced 门数、本帧门数、重入帧、scissor 矩形、跨维度帧与 `terrainBox` |
-| 船载绑定（Sable 子层级） | ⚠️ 仅探测桩 | `compat/SableCompat` 反射探测 Sable/Veil 类是否在场；`poseOfSubLevel` 恒返回 empty，子层级仍按恒等姿态降级 |
+| 船载绑定（Sable 子层级） | ⚠️ 只差姿态数据 | 渲染路径已接 frame provider：`PortalRenderHook` 每帧取 `AeroPortals.links().frameProvider()` 解析端点几何，取不到才退回恒等（与世界门行为一致，无回归）。所以「门跟着船动」的链路已通，缺的是 `SableCompat.poseOfSubLevel` 的真实姿态数据（含局部坐标与单位约定） |
 | 性能优化 | ⬜ 未做 | 每帧仍完整重入一次 `renderLevel`；`maxVisiblePortals` / `nestedRenderDepth` 已接进渲染路径，但没有距离分级、没有可见性缓存 |
 
-测试源集当前共 **21 个测试类 / 152 个 `@Test`**，其中 **4 个是 `@Disabled`**，全部集中在
-`RenderMathPropertyTest`，每条都注明了"实测不成立"的具体原因，不是漏跑。分布：命令解析 23
-（`CommandParseExtendedTest` 的 19 条含坐标/维度解析、短码与前缀歧义、参数拒绝）、变换与旋转 17、
-几何边界 14、跨越检测 15、跨维度地形映射 7、屏幕包围盒 4、虚拟相机 4、斜裁剪 3、冷却 3、
-序列化 2、payload 编解码 11、跨维度门闸 4、Sable 兼容 4、门对持久化 8、客户端订阅 6、
-渲染器 12、渲染数学 15（含那 4 个 `@Disabled`）。
+测试源集当前共 **25 个测试类 / 193 个 `@Test`**，其中 **3 个是 `@Disabled`**，全部集中在
+`RenderMathPropertyTest`，每条都注明了"实测不成立"的具体原因，不是漏跑。分布：命令解析 36
+（`CommandParseExtendedTest` 的 19 条含坐标/维度解析、短码与前缀歧义、参数拒绝；`SetTargetParseTest`
+13 条对应"指定门 B 目标"的解析）、变换与旋转 17、几何边界 14、跨越检测 15、跨维度地形映射 7、
+屏幕包围盒 4、虚拟相机 4、斜裁剪 3、冷却 3、序列化 2、payload 编解码 11、跨维度门闸 4、
+Sable 兼容 4、门对持久化 20（含 12 条边界与损坏存档用例）、客户端订阅 6、渲染器 12、
+渲染数学 15（含那 3 个 `@Disabled`）、门框选点 8、姿态差分测速 8。
 
-清点之后工作区里又出现了一个**尚未提交**的测试类（`SetTargetParseTest`，13 个 `@Test`，
-对应"指定门 B 目标"的新命令解析）；等它落盘，数字会变成 22 / 165。这也是为什么下面这段话强调
-"静态清点只是快照"。
-
-这些数字是对 `src/test` 源码的静态清点（清点时仓库里还有其他改动在新增测试，所以它只是一个
-时刻快照，不是长期不变的指标）；构建与 CI 结果以远程构建机为准，本机不跑 Gradle 任务
-（并发构建会互相踩），所以本文档不声称「已编译 / 已全部通过」。
+这些数字是对 `src/test` 源码的静态清点，清点时刻是 2026-12-01；同一分支上还有并行改动在新增
+测试类，所以它只是一个时刻快照，不是长期不变的指标。构建与 CI 结果以远程构建机为准，本机不跑
+Gradle 任务（并发构建会互相踩），所以本文档不声称「已编译 / 已全部通过」。
 
 ## 架构
 
@@ -108,7 +106,7 @@ pwsh scripts/sync-remote.ps1
 # 1. 纯数学 + 服务端逻辑，不需要显示环境
 ./gradlew test
 
-# 2. 服务端端到端（真实服务端 + 结构模板，5 个用例）
+# 2. 服务端端到端（真实服务端 + 结构模板，4 个生效用例）
 ./gradlew runGameTestServer
 
 # 3. 真实客户端渲染（需要 Xvfb + Mesa 软光栅）
@@ -118,8 +116,8 @@ xvfb-run -a -s "-screen 0 1280x720x24" \
 ```
 
 跑第 2、3 步之前先删 `run/world/session.lock`（GameTest 目录残留会让服务器直接起不来，
-见 PITFALLS 第 15 条）；本地已经存在世界时测试跑得又快又绿，**不代表在 CI 的全新世界里也一样**
-（见 PITFALLS 第 14 条）。
+见 PITFALLS 第 15 条）。**要验证「在 CI 的干净世界上也绿」，必须先删掉整个 `run/world`** ——
+本地世界是热的，很多依赖区块状态的用例会假绿（见 PITFALLS 第 17 条）。
 
 第 3 步在 CI 里由 **Client (Xvfb)** 工作流（`.github/workflows/client-xvfb.yml`）自动执行：
 它先跑 `runGameTestServer` 造世界、复制成 `run/saves/smoke` 并写一份 `options.txt`
@@ -200,13 +198,19 @@ F3 打开调试屏后左上角会多出 5 行绿色计数（`PortalDebugOverlay`
 - **透视只对一扇门做。** 门框描边可以多扇（受 `maxVisiblePortals` 限制），但二次渲染只取本维度
   第一扇门；`nestedRenderDepth` 控制「门里看门」能画几层，默认 1。
 - **无光影兼容保证。** Iris / Oculus 下斜裁剪面与二次渲染未验证，v1 不承诺。
-- **船载门只有探测桩。** `FrameSpace.SubLevel`、`PortalFrameProvider`、`SableCompat` 的接口都在，
-  但 `SableCompat.poseOfSubLevel` 恒返回 empty，子层级端点一律按恒等姿态降级成世界门。
+- **船载门只差姿态数据。** `FrameSpace.SubLevel`、`PortalFrameProvider`、`SableCompat` 的接口都在，
+  渲染侧（`PortalRenderHook` 每帧取 `frameProvider()`）与传送侧（`links.frameProvider()`）也都改成
+  走 provider 了，但 `SableCompat.poseOfSubLevel` 恒返回 empty，子层级端点仍按恒等姿态降级成世界门。
+  接上姿态之前还要先定「局部坐标 + 单位 + 是否按 `partialTick` 插值」，猜错的表现是整扇门错位或
+  绕错轴（见 ARCHITECTURE 3.2）。
 - **没有实体镜像。** 跨维度看不到对侧实体，只有地形。
 - **性能未调优。** 每帧完整重入一次 `renderLevel`，没有距离分级、没有可见性缓存、没有帧预算。
-- **服务端端到端覆盖仍窄。** 5 个 GameTest 覆盖物品穿门、矩形边界、速度模量、冷却与跨维度
-  `changeDimension`；**玩家（`LivingEntity`）**过门仍没有端到端覆盖，只有 JUnit 层的冷却与
-  跨维度门闸用例。另外跨维度用例依赖显式 `setChunkForced` 让落点区块 ticking（真机由 PORTAL
-  票据 + 玩家距离保证），这一点是测试前提，删掉就会重现"查不到实体"的假红。
+- **服务端端到端覆盖仍窄。** 4 个生效的 GameTest 覆盖物品穿门、矩形边界、速度模量守恒与冷却
+  拦截；**玩家（`LivingEntity`）**过门仍没有端到端覆盖，只有 JUnit 层的冷却与跨维度门闸用例。
+- **跨维度传送没有自动化断言。** 那条 GameTest 第三次停用（PITFALLS 第 17 条）：冷世界下实体被
+  `PersistentEntitySectionManager` 留在待插入队列，`getChunk` + `setChunkForced` 在 200 tick 内都
+  不足以让它落位。要真验证只有两条路 —— 驱动目标维度 tick 到该区块 entity-ticking，或在服务层
+  留一个可断言的接缝（记录最近一次跨维度移动的结果）。在此之前，跨维度"发生没发生"只由服务端
+  逻辑与日志保证，没有自动化断言。
 - **渲染验证依赖软光栅。** CI 用 `LIBGL_ALWAYS_SOFTWARE=1` + Mesa，真实 GPU 驱动下的行为未验证；
   此外软光栅对退化矩阵极敏感（见 PITFALLS 第 10 条），部分保护逻辑是为它写的。

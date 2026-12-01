@@ -24,9 +24,11 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3d;
 
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 传送门门框方块。
@@ -64,6 +66,18 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p>失败一律保留已选状态：玩家重试的最小代价是"再点一次对角位置"或"再潜行一次"，
  * 而不是重选两个维度的四个角点。真正清空只发生在建门成功之后。
+ *
+ * <h2>状态的生命周期：谁负责清理（需要本类之外接一根线）</h2>
+ *
+ * <p>选择状态只存内存、按玩家 UUID 常驻，所以"玩家走了以后谁来回收"必须有人回答。
+ * 清理入口是 {@link #onPlayerLoggedOut(UUID)}，但<b>事件注册刻意不放在本类</b>：
+ * 注册要拿 mod 事件总线、还要挑注册时机，那是 {@code AeroPortals} 的职责。
+ * 需要在 {@code AeroPortals} 里订阅 {@code PlayerEvent.PlayerLoggedOutEvent}，然后调用
+ * {@code PortalFrameBlock.onPlayerLoggedOut(event.getEntity().getUUID())}。
+ *
+ * <p>即使那根线漏了，{@link #MAX_SELECTIONS} 的容量兜底也能保证这张表有界：
+ * 超限时按插入顺序丢最旧的（见 {@link #trimToCapacity}），代价只是"最久没动手的玩家要重选一次"，
+ * 而不会把服务端内存拖成随登出玩家数线性增长。
  */
 public class PortalFrameBlock extends Block {
 
@@ -76,6 +90,20 @@ public class PortalFrameBlock extends Block {
     public static final int MAX_HEIGHT = 21;
 
     /**
+     * 选择状态的容量上限：超过它就按插入顺序丢掉最旧的。
+     *
+     * <p>为什么需要这层兜底，而不是只靠登出清理：登出事件是<b>本类之外</b>注册的
+     * （见 {@link #onPlayerLoggedOut}）。一旦那根线没接上、或者将来有人改了注册路径，
+     * 这张表就会退化成"只增不减"。上限把"忘接线"的后果从"内存随登出玩家数无限增长"
+     * 降级为"最久没操作的那位玩家偶尔要重选一次"。
+     *
+     * <p>为什么是 256：这是<b>服务端全局</b>的一张表（不分维度、不分世界），
+     * 同时有 256 个玩家处于"正在选点"状态已远超现实负载，正常运营永远碰不到；
+     * 真被碰到时说明确实出了问题，而此刻被丢掉的恰好也是最可能是僵尸条目的那些。
+     */
+    public static final int MAX_SELECTIONS = 256;
+
+    /**
      * 选择状态按<b>玩家 UUID</b> 存，而不是按维度存。
      *
      * <p>旧实现用 {@code Map<ResourceKey<Level>, BlockPos[]>}，导致"两个角点必须在同一维度"被写死进数据结构，
@@ -84,8 +112,16 @@ public class PortalFrameBlock extends Block {
      *
      * <p>仍然只存内存、不持久化：选择是一次性交互过程态，重启就消失是合理降级（玩家重选即可）；
      * 而持久化格式应当跟着 {@code PortalLink} 一起定，现在写死一份 NBT 布局，接线时几乎一定要返工。
+     *
+     * <p>容器用<b>插入有序</b>的 {@link LinkedHashMap} 而不是 {@code ConcurrentHashMap}：
+     * 容量兜底要求"按插入顺序丢弃最旧的"（见 {@link #trimToCapacity}），而并发哈希表不保证任何顺序。
+     * 另开一张顺序表记"谁先来"也能做到，但两张表迟早会不同步，代价远大于收益。
+     * 并发安全改由 {@link Collections#synchronizedMap} 提供；凡是复合操作（取或建 + 裁剪、遍历裁剪）
+     * 都显式 {@code synchronized (SELECTIONS)}——{@code computeIfAbsent} 的默认实现是 get-then-put，
+     * 并不是原子的。
      */
-    private static final Map<UUID, CornerSelection> SELECTIONS = new ConcurrentHashMap<>();
+    private static final Map<UUID, CornerSelection> SELECTIONS =
+            Collections.synchronizedMap(new LinkedHashMap<>());
 
     /**
      * 一扇<b>已经完成</b>的门框：两个角点、所在维度、以及由此推导出的门面几何。
@@ -121,8 +157,9 @@ public class PortalFrameBlock extends Block {
      * 一旦第二个角点通过校验，两点与几何一起搬进 {@link Door}——{@code Door} 就是"两点都齐的那一版"，
      * 所以这里不再重复存 {@code b}，避免出现三份互相矛盾的坐标。
      *
-     * <p>所有字段只在服务端主线程读写（{@code useItemOn} 一定跑在服务端线程），
-     * 外层 {@link ConcurrentHashMap} 只保证 UUID 映射本身的可见性。
+     * <p>字段本身不加锁：它们只在服务端主线程读写（{@code useItemOn} 一定跑在服务端线程）。
+     * 外层 {@link #SELECTIONS} 只保证"UUID → 条目"这层映射的可见性与顺序，
+     * 拿到的 {@code CornerSelection} 之后再被别的线程读，本类不作承诺。
      */
     private static final class CornerSelection {
         /** 当前正在选点的维度；换维度后角点作废，但已完成的 {@link Door} 跨维度保留。 */
@@ -155,8 +192,7 @@ public class PortalFrameBlock extends Block {
             return ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
         }
 
-        CornerSelection selection = SELECTIONS.computeIfAbsent(serverPlayer.getUUID(),
-                id -> new CornerSelection());
+        CornerSelection selection = selectionFor(serverPlayer.getUUID());
 
         // 潜行右键 = 「确认配对建门」（或在只选了一半时放弃）。两种分支都在 confirmPair 里说明原因。
         // 注意：这里刻意不按维度区分——配对用的两扇门本来就分属两个维度，
@@ -324,7 +360,7 @@ public class PortalFrameBlock extends Block {
 
         // 成功才清空该玩家的全部状态：否则下一次点击会接在这一对上，
         // 玩家会以为"新门没生效"，其实是旧的一对还在等他确认。
-        SELECTIONS.remove(player.getUUID());
+        clear(player.getUUID());
 
         // 客户端只认服务端下发的门列表（ClientPortalCache）；不推一次的话，
         // 这扇门要等玩家重登才会被渲染，看起来就像"点了没反应"。
@@ -447,19 +483,111 @@ public class PortalFrameBlock extends Block {
     }
 
     /**
-     * 该玩家是否已经凑齐一对可以建门的门框（两侧维度都在）。
+     * 该玩家是否已经凑齐一对可以建门的门框：两个槽位（{@code awaiting} 与 {@code fresh}）都非空。
      *
-     * <p>留着给 HUD / 调试命令用：玩家跨维度来回跑时，能否建门只取决于这个布尔值，
-     * 外面不需要知道内部槽位布局。
+     * <p>这是纯<b>读</b>操作，不会为未知玩家建条目：从没选过点、或已登出被清理过的玩家一律返回 {@code false}。
+     *
+     * <p>不必再比较两个槽位的维度：按 {@link #selectCorner} 的不变式，它们非空时必属<b>不同维度</b>——
+     * 同维度的新门会覆盖 {@code awaiting} 并同时清掉 {@code fresh}，所以"两个都非空"已经蕴含"跨维度"。
+     *
+     * <p>当前仓库里没有调用方。保留它是因为"现在能不能建门"对任何只读观察点（HUD、调试命令、
+     * 将来的提示条）都只需要这一个布尔值，不必让外部知道内部槽位布局；一旦外部开始读槽位字段，
+     * 这套状态机就再也没法独立演进了。
      */
     public static boolean readyToPair(UUID playerId) {
         CornerSelection selection = SELECTIONS.get(playerId);
         return selection != null && selection.awaiting != null && selection.fresh != null;
     }
 
-    /** 清空某玩家的全部选择。玩家登出时调用可避免内存里长期残留 UUID 条目。 */
+    /**
+     * 清空某玩家的<b>全部</b>选择：正在选的角点 {@code a} 和两扇已完成的门一起丢，整条 UUID 条目从表里移除。
+     *
+     * <p>只动内存状态：已经<b>建成</b>的门不受影响（{@code PortalLink} 存在 {@code PortalSavedData} 里，
+     * 与本表毫无关系），也不向玩家发任何提示——是否提示由调用方决定。
+     * 幂等：玩家本来就没有条目时什么都不发生（{@code null} 键也安全）。
+     *
+     * <p>登出场景请优先用 {@link #onPlayerLoggedOut(UUID)}：那个方法把"为什么可以整条丢"的理由写在了一起，
+     * 也是给事件接线用的稳定入口；本方法保留给命令、调试和测试直接调用。
+     */
     public static void clear(UUID playerId) {
         SELECTIONS.remove(playerId);
+    }
+
+    /**
+     * 玩家登出时丢弃他的全部选择状态；<b>需要由 {@code AeroPortals} 在
+     * {@code PlayerEvent.PlayerLoggedOutEvent} 里调用</b>。
+     *
+     * <p>为什么可以整条丢：跨维度配对状态是<b>会话级</b>的——它描述的是"这个玩家此刻正在拼的两扇门框"，
+     * 玩家一离开，这个会话就结束了。它本来就只存内存、不持久化（见 {@link #SELECTIONS} 的说明），
+     * 留着不会产生任何后续价值：既不会再被读到，也没有任何代码路径会回收它，
+     * 于是每个登出过的玩家都在服务端永久留下一条 UUID 记录——这是真泄漏，不是"以后也许有用"的缓存。
+     *
+     * <p>代价只是"断线重连后要从头选点"。这与"失败一律保留已选状态"不冲突：那条规则保证的是
+     * <b>同一次会话内</b>的误操作不用重选，跨会话本来就不承诺保留（重启同样会清空）。
+     *
+     * <p><b>本类不注册事件</b>：注册需要 mod 事件总线、还要挑注册时机，那是 {@code AeroPortals} 的职责。
+     * 把清理入口做成 public static 方法，本文件就不依赖事件总线的生命周期，
+     * 命令、GameTest、单测也都能直接调。
+     */
+    public static void onPlayerLoggedOut(UUID playerId) {
+        // 事件实体理论上不会为 null；但清理是"越早越好"的兜底动作，
+        // 为一行 NPE 打断整条登出流程不值得（其它订阅者还在后面排队）
+        if (playerId == null) {
+            return;
+        }
+        clear(playerId);
+    }
+
+    /**
+     * 取该玩家的选择状态，没有就新建，并顺手把表裁剪到 {@link #MAX_SELECTIONS} 以内。
+     *
+     * <p>裁剪只挂在"新建"这条路径上：只有新建才会让表变大，已有条目不会被再次创建，
+     * 因此不需要在每次右键都跑一遍遍历。
+     *
+     * <p>裁剪保留的一定是<b>最新</b>的那条（插入顺序末尾），所以刚建好的这一条不可能被自己裁掉，
+     * 调用方拿到的引用始终仍然挂在表上——这一点如果反过来（可能裁掉自己），
+     * 后续对 {@code selection} 的写入就会写进一个游离对象，表现为"选了但服务端不认"。
+     */
+    private static CornerSelection selectionFor(UUID playerId) {
+        synchronized (SELECTIONS) {
+            CornerSelection selection = SELECTIONS.computeIfAbsent(playerId, id -> new CornerSelection());
+            trimToCapacity(SELECTIONS, MAX_SELECTIONS);
+            return selection;
+        }
+    }
+
+    /**
+     * 把选择状态表裁剪到 {@code capacity} 条以内，按<b>插入顺序</b>丢弃最旧的，返回实际删除的条数。
+     *
+     * <p>做成不依赖 {@link CornerSelection}、不依赖方块/世界状态的静态方法，是为了能在纯 JUnit 里直接测
+     * （见 {@code PortalFrameSelectionTest}）：裁剪策略本身是纯数据结构操作，
+     * 一旦把它写进 {@code useItemOn} 那种"要真玩家、真世界、真维度"的路径，就再也测不了了。
+     *
+     * <p>要求传入的表<b>迭代顺序等于插入顺序</b>（{@link LinkedHashMap} 默认即如此）。
+     * 传 {@code HashMap} 进来不会报错，但"最旧"会退化成"任意"——顺序语义由调用方保证，这里不做检查
+     * （检查要靠类型，而 {@code LinkedHashMap} 与 {@code HashMap} 的静态类型都是 {@code Map}）。
+     *
+     * <p>本方法<b>不加锁</b>：它按调用方给定的线程/锁运行，生产路径由 {@link #selectionFor}
+     * 在 {@code synchronized (SELECTIONS)} 里调用（遍历时删除必须与其它写入互斥）。
+     *
+     * @param capacity 上限；{@code <= 0} 时整表清空（"一条都不留"就是它的自然含义，不做特殊拒绝）
+     * @return 被删除的条目数；未超限时为 0
+     */
+    public static int trimToCapacity(Map<UUID, ?> selections, int capacity) {
+        int excess = selections.size() - capacity;
+        if (excess <= 0) {
+            // 未超限：一条都不动（也包括"正好等于上限"）
+            return 0;
+        }
+        int removed = 0;
+        // keySet 的迭代顺序就是插入顺序，所以从头删就是"丢最旧"
+        Iterator<UUID> oldestFirst = selections.keySet().iterator();
+        while (removed < excess && oldestFirst.hasNext()) {
+            oldestFirst.next();
+            oldestFirst.remove();
+            removed++;
+        }
+        return removed;
     }
 
     /** 维度键 → 聊天里给人看的短名（"minecraft:the_nether" 比 ResourceKey.toString() 干净）。 */

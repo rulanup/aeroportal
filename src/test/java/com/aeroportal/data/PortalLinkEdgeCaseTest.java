@@ -568,7 +568,7 @@ class PortalLinkEdgeCaseTest {
      * "必需字段齐全"的校验，而 {@code getCompound}/{@code getDouble} 的默认值语义把"缺"和"是 0"混为一谈。
      */
     @Test
-    void corruptEntryWithoutEndpointsIsSilentlyAcceptedAsDegenerateDoor() {
+    void corruptEntryWithoutEndpointsIsRejectedNotAccepted() {
         UUID goodId = doorId(511);
         UUID badId = doorId(512);
         PortalSavedData store = storeOf(PortalLink.of(goodId, worldDoor(0, 64, 0, 2, 3),
@@ -584,35 +584,21 @@ class PortalLinkEdgeCaseTest {
         mixed.add(bad);
         CompoundTag tag = tagWithLinks(mixed);
 
-        // 这里的断言就是"不抛异常"：直接调用，若抛了本用例立刻红（不用 assertDoesNotThrow，
-        // 因为 "-> PortalSavedData.load(...)" 这种有返回值的 lambda 会同时匹配 Executable 和
-        // ThrowingSupplier 两个重载，编译期会歧义）。
+        // 修复后：缺 a/b 的记录在 PortalLink.fromTag 里就被必需字段校验拒掉，
+        // PortalSavedData.load 捕获异常并跳过，于是合法记录保住、垃圾门不再进表。
+        // （修复前这里会得到 2 条，其中一条是"原点 0、尺寸 0"的世界门。）
         PortalSavedData loaded = PortalSavedData.load(tag, NO_REGISTRIES);
-        assertEquals(2, loaded.links().size(), "坏记录既没被拒绝也没被跳过，而是照样进表 —— 这就是问题");
-
+        assertEquals(1, loaded.links().size(), "缺端点字段的记录应被跳过，只留合法那条");
         assertLinkBitExact("good", store.links().get(goodId), loaded.links().get(goodId));
-
-        PortalLink degenerate = loaded.links().get(badId);
-        assertNotNull(degenerate, "坏记录被接受成一条占位门");
-        assertEquals(FrameSpace.World.INSTANCE, degenerate.a().space(),
-                "空 tag 的 space 是 \"\" -> 落到 World 分支（不是 SubLevel，也不是 null）");
-        assertEquals(0.0, degenerate.a().localOrigin().x, 0.0, "缺失的 ox 读成 0.0");
-        assertEquals(0.0, degenerate.a().localOrigin().y, 0.0);
-        assertEquals(0.0, degenerate.a().localOrigin().z, 0.0);
-        assertEquals(0.0, degenerate.a().width(), 0.0, "缺失的 width 读成 0.0（和\"真的是 0\"无法区分）");
-        assertEquals(0.0, degenerate.a().height(), 0.0);
-        assertEquals(degenerate.a(), degenerate.b(), "两侧端点同样缺失时，两侧退化结果一致");
-        // 维度是好的（这条坏记录只缺端点），所以维度不该被牵连。
-        assertEquals(OVERWORLD, degenerate.dimA());
-        assertEquals(NETHER, degenerate.dimB());
+        assertNull(loaded.links().get(badId), "垃圾门不再占住 UUID");
     }
 
     /**
      * 期望行为：坏记录被跳过，合法记录留下，整个存档不丢。
      *
-     * <p><b>为什么 @Disabled：</b>当前 {@code PortalSavedData.load} 对每条记录直接调
-     * {@code PortalLink.fromTag}，没有逐条 try/catch（缺 id 抛 NPE，见
-     * {@link #corruptEntryWithoutIdIsSkippedNotFatal}）。要让本用例通过必须改产品代码
+     * <p><b>已启用：</b>{@code PortalSavedData.load} 现在对每条记录单独 try/catch，
+     * 坏的跳过并记日志，所以本用例（期望"跳过坏条目、保留合法条目"）成立。
+     * 原先它标 @Disabled 是因为当时的 load 没有逐条防御
      * （把单条解析包进 try/catch 并在失败时记日志跳过），而本次任务只允许新增测试文件。
      * 这也是本次测试真正发现的数据层缺陷：一条坏记录 = 整张链接表读不出来。
      */

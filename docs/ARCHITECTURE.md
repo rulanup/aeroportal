@@ -95,8 +95,10 @@ v' = R_dst→src⁻¹ ( v - v_src_frame(p) ) + v_dst_frame(p')
 `addDuringTeleport`，把实体放进 `PersistentEntitySectionManager` 的**待插入队列**，等目标区块进入
 **entity-ticking** 才真正落位。所以"传送成功"和"查得到实体"是两个时刻：落点区块只是被 `getChunk`
 拿到"已加载"时，`getEntities().get(id)` 与全表扫描都返回 0 个，看起来像传送失效，实际是实体还没进世界。
-真机上上面那张 PORTAL 票据加上玩家距离就会把区块推进 ticking，产品侧不需要额外动作；测试里没有玩家，
-必须显式 `setChunkForced(..., true)`（见 PITFALLS 第 16 条）。
+真机上上面那张 PORTAL 票据加上玩家距离就会把区块推进 ticking，产品侧不需要额外动作。测试里没有玩家，
+只能自己造 ticking：显式 `setChunkForced(..., true)` 在**热世界**够用，在**冷世界**（删掉 `run/world`，
+与 CI 同条件）200 tick 内仍不足以让实体落位 —— 所以跨维度那条 GameTest 已第三次停用
+（见 PITFALLS 第 16、17 条）。跨维度"发生没发生"目前只由服务端逻辑与日志保证，没有自动化断言。
 
 搜索范围是门四角的 AABB **外扩 2.5 格**（先 `inflate(0.5)` 补厚度、再 `inflate(2.0)` 搜索边距）；
 门本身零厚度，那 0.5 格是为了避免 AABB 退化成一个平面。
@@ -143,11 +145,15 @@ Sable 的环境就直接装不上；而 NeoForge 没有能保证签名稳定的�
 对象的映射、姿态的单位与朝向约定（位置是中心还是原点、四元数是否已归一化）、以及渲染帧里是否
 要按 `partialTick` 插值。在这三个问题有答案之前，任何实现都是猜的，猜错的表现是门整体错位或绕错轴。
 
+调用侧已经就位：渲染路径每帧从 provider 取姿态（4.1），传送服务也用 `links.frameProvider()` 解析
+端点（本节开头那两条传送路径），两者都只依赖 `PortalFrameProvider` 这个接口。所以 `poseOfSubLevel` 一有真实实现，船载门立刻跟着
+船动，其余代码不用改 —— 缺的只有姿态数据本身。
+
 ## 4. 客户端层
 
 | 类 | 职责 |
 |---|---|
-| `PortalRenderHook` | `RenderLevelStageEvent`（`AFTER_TRANSLUCENT_BLOCKS`）：画门框、画跨维度高度场网格、摆虚拟相机重入 `renderLevel` |
+| `PortalRenderHook` | `RenderLevelStageEvent`（`AFTER_TRANSLUCENT_BLOCKS`）：取 frame provider 把端点折成世界几何、画门框、画跨维度高度场网格、摆虚拟相机重入 `renderLevel` |
 | `ClientPortalCache` | 两份门列表：`SYNCED`（服务端下发的权威数据）与 `LOCAL`（冒烟注入的测试门），`CopyOnWriteArrayList` 因为渲染线程与网络线程都读 |
 | `RemoteChunkStorage` | 外来维度的原始区块 NBT，key = `dimension@chunkX,chunkZ` |
 | `RemoteTerrainCache` | 外来维度的高度场（`16×16` 的 byte 数组 + 基准坐标） |
@@ -157,8 +163,9 @@ Sable 的环境就直接装不上；而 NeoForge 没有能保证签名稳定的�
 
 渲染入口只有一个事件，内部按顺序做这几件事：
 
-1. 按 `link.dimA` 过滤出本维度的门，跳过距离 > 128 格和贴面（`signedDistance < 0.75`）的，
-   最多处理 `maxVisiblePortals` 扇；
+1. 先取 frame provider，把每扇门的端点折成世界几何（`link.a().resolve(frames)` /
+   `link.b().resolve(frames)`，见 4.1）；再按 `link.dimA` 过滤出本维度的门，跳过距离 > 128 格和
+   贴面（`signedDistance < 0.75`）的，最多处理 `maxVisiblePortals` 扇；
 2. `poseStack` 平移到相机坐标系，用 `RenderType.lines()` 画门框描边；
 3. 若 `dimB` 不是当前维度，**另开一个 scissor 批次**：先按门框算出屏幕矩形并 `enableScissor`，
    再画 `RemoteTerrainCache` 的高度场线框网格（顶点经 `RemoteTerrainMath` 映回本维度），
@@ -174,6 +181,28 @@ Sable 的环境就直接装不上；而 NeoForge 没有能保证签名稳定的�
 
 整段包在 `try/catch (Throwable)` 里，失败一次就把 `reentrancySupported` 置 false，
 后续帧不再尝试 —— 渲染挂掉不该把客户端拖崩。
+
+### 4.1 端点几何必须走 frame provider
+
+`PortalRenderHook` 每帧向 `AeroPortals.links().frameProvider()` 取 provider，再用
+`PortalEndpoint#resolve` 把端点从它所属的 `FrameSpace` 折成世界几何。取不到 provider 时退回恒等
+姿态 `space -> Optional.of(Pose.IDENTITY)` —— 链接管理器在 `ServerStartedEvent` 之后才存在，而客户端
+可能在更早的帧就开始渲染；恒等降级与世界坐标门的行为完全一致，所以没有回归。
+
+这里原本写死恒等姿态。那不是"暂时简化"，而是把「门跟着船动」这条路从渲染侧彻底断掉：端点里的
+`FrameSpace.SubLevel` 会被当成世界坐标，门永远钉在船出发时的位置，船开走了门还留在原地。改成走
+provider 之后，**「船载门跟着船动」的前提已经具备**，剩下的只有姿态数据本身（3.2 的三个问题）。
+
+两点需要留意：
+
+- `resolve` 输出的是**世界几何**，所以这里所有世界坐标判断（128 格距离、0.75 格贴面、屏幕包围盒、
+  斜裁剪）在姿态接上之后都不需要再写一套；变的只是几何从哪来；
+- 姿态数据要先回答单位与坐标系约定（局部原点还是中心、四元数是否已归一化、渲染帧是否按
+  `partialTick` 插值）。猜错的表现是整扇门错位或绕错轴，而不是"完全不显示" —— 那种错误很容易被
+  误判成渲染管线的问题。
+
+`frameProvider()` 里还有一个纯语言层面的坑：lambda 放进三元表达式的分支推不出唯一目标类型，
+所以那里写成 `if` 分支返回（PITFALLS 第 17 条）。
 
 ## 5. 关键设计决策
 
@@ -351,8 +380,9 @@ terrainBox = y[-63.9,-56.9]        门框 = y[-59.9,-56.9]
 ## 8. 为未完成部分预留的结构
 
 - `FrameSpace.SubLevel(uuid)` + `PortalFrameProvider` + `compat/SableCompat`：探测层已经在跑
-  （能回答「Sable 在不在场」），船载门只差 `poseOfSubLevel` 的真实实现；核心包不需要改动，
-  也不需要 import Sable 的类。
+  （能回答「Sable 在不在场」），渲染侧（4.1）与传送侧（第 3 节）也都已经只依赖
+  `PortalFrameProvider`，所以船载门只差 `poseOfSubLevel` 的真实姿态数据（外加 3.2 里的坐标与单位
+  约定）；核心包不需要改动，也不需要 import Sable 的类。
 - `RemoteChunkStorage`：跨维度渲染接 `ClientLevel` 时，区块数据已经在这儿了。
 - `PortalFrameBlock#TEMP_TARGET_OFFSET` 与内存内角点表：目标是「玩家指定另一扇门 / 坐标 / 维度」
   的输入通道，一旦有了，门 B 的偏移与角点持久化都要跟着重做。

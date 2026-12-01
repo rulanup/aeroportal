@@ -4,18 +4,23 @@ import com.aeroportal.AeroPortals;
 import com.aeroportal.config.AeroPortalsConfig;
 import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.PortalLinkManager;
+import java.util.Comparator;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.gametest.framework.GameTest;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.TicketType;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.gametest.GameTestHolder;
 import org.joml.Vector3d;
@@ -41,6 +46,55 @@ public class PortalTeleportGameTest {
 
     /** 穿门速度。取得慢，让物品穿过平面前经过若干 tick，采样不会一次跨过整扇门。 */
     private static final double CROSSING_SPEED = 0.5;
+
+    /**
+     * 测试自己创建的区块票据类型。
+     *
+     * <p>为什么不用 {@code TicketType.PORTAL}：它自带 300 tick 超时，正好和本测试的 timeoutTicks 同量级，
+     * 超时被清理掉会让"预热好了没有"这件事变得依赖时序。{@code TicketType.create(name, comparator)}
+     * 的两参重载传入的 timeout 是 0，即永不过期（见 {@code TicketType#create(String, Comparator)} 字节码：
+     * 它把 0 作为 timeout 传给构造器），测试用这个更可控。
+     *
+     * <p>比较器与 {@code TicketType.PLAYER}/{@code FORCED} 一致，用 {@code ChunkPos::toLong}：
+     * 票据集合是 {@code SortedArraySet}，同一个 key 必须能稳定比较，否则票据会被当成两个不同条目。
+     */
+    private static final TicketType<ChunkPos> GAMETEST_ENTITY_TICKING =
+            TicketType.create("aeroportal_gametest_entity_ticking", Comparator.comparingLong(ChunkPos::toLong));
+
+    /**
+     * 下界落点固定用近原点坐标，<b>绝不能</b>从 GameTest 结构坐标推导。
+     *
+     * <p>GameTest 会把结构摆到极远位置（本机实测 -7.2M 附近）。一旦下界也用那组坐标，
+     * 传送服务给落点加的 PORTAL 票据（半径 3，即落点周围 7×7 区块）就会要求服务端同步生成
+     * 一片极远坐标的下界区块：本地世界早已生成过这些区块，几秒就跑完；CI 是全新世界，
+     * 这几步会同步生成十几分钟，runGameTestServer 直接卡死（Gradle 侧没有超时，只能人工掐）。
+     * 原点附近的区块属于下界出生点区块带，最坏也只是生成最便宜的那一片。
+     */
+    private static final int NETHER_X = 0;
+    private static final int NETHER_Z = 0;
+
+    /** 落点高度：在下界基岩底（0~4）与基岩顶（123~127）之间，也高于 y=31 的岩浆海。 */
+    private static final int NETHER_Y = 64;
+
+    /** 探针实体的水平偏移：仍在落点区块 (0,0) 内（x,z ∈ [0,15]），但远在门搜索盒（±2.5 格）之外。 */
+    private static final int PROBE_OFFSET = 8;
+
+    /**
+     * 预热上限（tick）：把目标区块抬到 entity-ticking 并让探针实体真正可见。
+     *
+     * <p>给到 100 tick 是刻意宽裕的：冷世界里这个区块要先从磁盘/生成器走完 FULL 生成，
+     * 再等 {@code ChunkHolder} 完成 entity-ticking 的晋升。这个上限只用来"在环境做不到时快速失败"，
+     * 不是用来卡时序的。
+     */
+    private static final int PRIME_DEADLINE_TICKS = 100;
+
+    /**
+     * 传送后等待实体落位的上限（tick）。
+     *
+     * <p>物品从起点到门平面约 6 tick，传送本身在穿越那一 tick 内完成；120 tick 是纯保险，
+     * 目的是让"没落位"这条失败在 220 tick 内报出来，而不是等到全局 timeoutTicks 变成一个没有信息的超时。
+     */
+    private static final int ARRIVAL_DEADLINE_TICKS = 120;
 
     @GameTest(template = "portal_platform", timeoutTicks = 200)
     public static void testStaticPortalTeleportsEntity(GameTestHelper helper) {
@@ -171,49 +225,62 @@ public class PortalTeleportGameTest {
      * {@code entity.teleportTo(...)}，对跨维度走 {@code entity.changeDimension(...)}——后者会移除旧实体、
      * 在目标维度新建同 UUID 副本、并给目标区块加 PORTAL 票据。两条分支完全不同，同维度测试覆盖不到后者。
      *
-     * <p>断言之所以同时看"主世界那份没了"和"下界出现了同 UUID 的副本"，是因为跨维度传送的本质就是
+     * <h2>为什么"已加载"不等于"查得到"（本测试的全部难点，已用 javap 逐层钉死）</h2>
+     *
+     * <p>实体的可见性由 {@code PersistentEntitySectionManager} 的三级索引决定，链条如下：
+     * <ol>
+     *   <li>{@code Entity#changeDimension} 末尾把新实体交给目标 {@code ServerLevel}（{@code addDuringTeleport}），
+     *       最终走 {@code PersistentEntitySectionManager#addEntityWithoutEvent}。</li>
+     *   <li>该方法先 {@code EntitySectionStorage#getOrCreateSection} 建/取实体段，再
+     *       {@code callbacks.onCreated(entity)}，然后按
+     *       {@code getEffectiveStatus(entity, section.getStatus())} 决定要不要 {@code startTracking}。</li>
+     *   <li><b>只有被 {@code startTracking} 的实体才会进入 {@code visibleEntityStorage}（byId/byKey 索引）</b>，
+     *       而 {@code getEntities().get(uuid)} 与 {@code getAll()} 读的正是这个索引；AABB 扫描走的
+     *       {@code EntitySectionStorage#getEntities} 又只遍历 {@code forEachAccessibleNonEmptySection}
+     *       （不可访问的段直接跳过）。三条查询路径都要求同一件事：<b>该区块的 Visibility 必须是
+     *       TRACKED/TICKING</b>。</li>
+     * </ol>
+     *
+     * <p>而段（section）的 Visibility 来自 {@code chunkVisibility} 这张表（{@code createSection} 里
+     * {@code getChunkKeyFromSectionKey} 把段 key 换成区块 key 再查，缺省值是 HIDDEN），这张表
+     * <b>只有一个写入点</b>：{@code PersistentEntitySectionManager#updateChunkStatus}，
+     * 它由 {@code ChunkMap#onFullChunkStatusChange} → {@code chunkStatusListener.onChunkStatusChange}
+     * （即 {@code entityManager::updateChunkStatus}）在区块 {@code FullChunkStatus} <b>发生跃迁</b>时调用。
+     *
+     * <p>所以"实体查不到"不是传送失败，而是目标区块从未跃迁到 entity-ticking：
+     * 实体老老实实躺在段里，但段是 HIDDEN，三条查询路径一起看不见它。
+     *
+     * <h2>等级算术（容易踩错的地方）</h2>
+     *
+     * <p>{@code ChunkLevel.isEntityTicking(level)} 的实现是 {@code level <= 31}；
+     * {@code fullStatus} 把 31 映射为 ENTITY_TICKING、32 为 BLOCK_TICKING、33 为 FULL。
+     * 而 {@code TicketType} <b>本身不携带等级</b>：{@code create(String, Comparator, int)} 的那个 int
+     * 是 <b>timeout</b>（PORTAL=300、POST_TELEPORT=5、UNKNOWN=1），等级在 {@code Ticket} 里，
+     * 由 {@code DistanceManager#addRegionTicket(type, pos, distance, key)} 算成
+     * {@code byStatus(FULL) - distance = 33 - distance}。因此 distance ≥ 2 才能到 entity-ticking。
+     *
+     * <h2>为什么不用 setChunkForced</h2>
+     *
+     * <p>{@code ServerLevel#setChunkForced} 走的是 {@code TicketType.FORCED} +
+     * {@code ChunkMap.FORCED_TICKET_LEVEL}（= {@code byStatus(ENTITY_TICKING)} = 31），等级本身够。
+     * 但它会把这格写进 {@code ForcedChunksSavedData} <b>并落盘</b>：下一次跑测试时这个区块在服务端
+     * 启动阶段就被强制加载并早已晋升到 entity-ticking，测试于是"本地绿、CI 红"——这正是本会话
+     * 反复踩到的那口热世界假绿的井。所以这里改用只在内存里生效的 region ticket。
+     *
+     * <h2>本测试的判定方式</h2>
+     *
+     * <p>不去"相信等级算术"，而是先把前提<b>证明</b>出来：在落点区块里放一个探针物品实体，
+     * 它可见 ⇔ 该区块确实已经 entity-ticking ⇔ 之后传送过去的实体必然同样可见（同一条插入路径）。
+     * 探针在 {@code PRIME_DEADLINE_TICKS} 内不可见就直接失败并打印 holder 的 ticketLevel /
+     * tickingChunk / entity-ticking future 状态——那是<b>环境前提失败</b>，不是产品判定。
+     * 每一阶段都有独立 deadline，全局 {@code timeoutTicks} 只是兜底，CI 不会被挂死。
+     *
+     * <p>断言同时看"主世界那份没了"和"下界出现了同 UUID 的副本"，因为跨维度传送的本质就是
      * "旧实体移除 + 新实体加入"：只看下界有没有东西，排除不了"旧实体还在、下界那个是别的东西"。
-     *
-     * <p><b>坐标来源（这条测试能不能在 CI 上跑完，全靠这一点）：</b>
-     * A 侧（主世界）用 {@code helper.absolutePos}，它落在 GameTest 已加载的结构区块里，不触发区块生成；
-     * B 侧（<b>下界那侧必须用接近原点的小坐标</b>），绝不能用结构坐标——GameTest 会把结构摆到极远位置
-     * （本机实测 -7.2M 附近），一旦下界也用那组坐标，{@code nether.getChunk(...)} 以及传送服务给落点加的
-     * PORTAL 票据（半径 3，即落点周围 7×7 区块）就会要求服务端同步生成一片极远坐标的下界区块。
-     * 本地世界早已生成过这些区块，5 秒就跑完；CI 是全新世界，这几步会同步生成十几分钟，
-     * runGameTestServer 直接卡死（Gradle 侧没有超时，只能人工掐）。
-     * 原点附近的区块属于下界出生点区块带，通常已经加载，最坏也只是生成最便宜的那一块。
-     *
-     * <p>断言不依赖"下界坐标 = 主世界坐标"：映射是刚体变换，期望落点全部由 {@code bOrigin} 推导，
-     * 把 B 挪到原点附近不会让任何一条断言失去意义（自检项见 {@code testCrossDimensionTeleport} 的注释）。
+     * 位置断言按 {@code bOrigin} 推导（映射是刚体变换 (u,v,d) -&gt; (W-u, v, -d)），
+     * 所以把 B 挪到原点附近不会让任何一条断言变成空断言。
      */
-    // 重新启用。曾因"下界也用结构坐标"而在 CI 卡死十几分钟（见方法注释里的坐标来源一节），
-    // 现在下界那侧固定用近原点坐标并主动挖空；timeoutTicks 是显式上限，避免任何情况再挂死。
-    // 曾经把他误判成"产品问题"，结论已撤回，记录在这里避免重踩：
-    //
-    // 症状：断言"下界里没有出现同一个物品"，且 byId 与 getAll 两种查法都是 0 个物品实体。
-    // 误判：以为跨维度传送没生效。
-    // 真相：传送一直是好的。诊断日志显示 changeDimension 返回了非 null 实体、UUID 与位置都正确
-    //   （target=(1,64,0.35), oldRemoved=true）。问题在**目标区块只是"已加载"、还不是"实体 ticking"**：
-    //   changeDimension 末尾的 addDuringTeleport 会把新实体放进 PersistentEntitySectionManager
-    //   的待插入队列，等区块进入 entity-ticking 才真正落位，在那之前任何实体查询都看不到它。
-    // 修法：测试里对目标区块调 setChunkForced(..., true)（真机上由 PORTAL 票据 + 玩家距离保证 ticking）。
-    //
-    // 教训：先确认"实体是否真的被加入了世界"（读 changeDimension 源码 + 打日志看返回值），
-    //   再去怀疑产品逻辑。查不到 == 不存在 是错误推断。
-    // 停用（第三次）：诊断已经把结论钉死了，缺的是"让目标区块进入 entity-ticking"的手段。
-    //
-    // 实测（冷世界，删掉 run/world 后重现，因此与 CI 同条件）：
-    //   - 传送服务侧：changeDimension 返回非 null 实体，UUID 与坐标都正确 → 跨维度移动确实发生。
-    //   - 目标世界侧：byId 查询 0、全量扫描 itemEntities 也是 0。
-    //   → 实体被 PersistentEntitySectionManager 留在**待插入队列**，没有进 byId 索引。
-    //   已做但不够：nether.getChunk(...) + nether.setChunkForced(..., true)，200 tick 内仍未落位。
-    //
-    // 为什么本地曾经绿：本地 run/world 是热的，目标区块早就 ticking；删掉世界就必红。
-    // 想真正验证它，只有两条路（都不该在本轮草率决定）：
-    //   a) 驱动目标维度 tick 直到该区块 entity-ticking（要研究 ChunkHolder 的 ticket 等级）；
-    //   b) 在服务层留一个可断言接缝（如记录最近一次跨维度移动的结果），不再依赖观察世界实体。
-    // 在此之前，跨维度传送"发生没发生"由服务端逻辑与日志保证，但没有自动化断言。
-    // @GameTest(template = "portal_platform", timeoutTicks = 200)
+    @GameTest(template = "portal_platform", timeoutTicks = 300)
     public static void testCrossDimensionTeleport(GameTestHelper helper) {
         PortalLinkManager links = AeroPortals.links();
         helper.assertTrue(links != null, "portal link manager not initialised");
@@ -236,87 +303,169 @@ public class PortalTeleportGameTest {
         BlockPos base = helper.absolutePos(new BlockPos(1, 1, 1));
         // A 侧用结构绝对坐标：它就在 GameTest 已加载的测试区块里，不涉及任何新的区块生成。
         Vector3d aOrigin = new Vector3d(base.getX(), base.getY(), base.getZ());
+        // B 侧（下界）用近原点坐标，理由见 NETHER_X 的注释。
+        Vector3d bOrigin = new Vector3d(NETHER_X, NETHER_Y - 1, NETHER_Z);
 
-        // B 侧（下界）【必须】用近原点的小坐标，不能从 base 推导（见方法注释的坐标来源一节）。
-        // self-check：本测试里没有任何地方假设"下界坐标 = 主世界结构坐标"——断言只用 bOrigin 推导，
-        // 所以把 B 挪到原点附近不会让任何一条断言变成空断言（例如拿结构坐标当门平面之类）。
-        final int netherX = 0;
-        final int netherZ = 0;
-        // 落点区块先显式生成/加载：实体查询走的是 forEachAccessibleNonEmptySection，
-        // 未加载区块里的实体会被当作不可访问而查不到，于是"传送成功但测试看不见"会伪装成失败。
-        // 原点区块属于下界出生点区块带，通常已存在；即使要生成，也只是最便宜的那一块。
-        nether.getChunk(netherX >> 4, netherZ >> 4);
-        // 关键：getChunk 只拿到"已加载"区块，还不是"实体 ticking"区块。
-        // changeDimension 内部的 addDuringTeleport 会把新实体放进
-        // PersistentEntitySectionManager 的待插入队列，等区块进入 entity-ticking 才真正落位；
-        // 不强制加载的话实体永远停在待插入状态，byId 与 getAll 两种查询都看不到它
-        // （实测：changeDimension 返回了非 null 实体、位置也正确，但 itemEntities=0）。
-        // 真机上由 PORTAL 票据 + 玩家距离保证 ticking，测试里必须显式强制。
-        nether.setChunkForced(netherX >> 4, netherZ >> 4, true);
+        ChunkPos destinationChunk = new ChunkPos(NETHER_X >> 4, NETHER_Z >> 4);
 
-        // 落点高度固定在 y=64：在下界基岩底（0~4）与基岩顶（123~127）之间，也高于 y=31 的岩浆海，
-        // 又不需要像 getHeight(WORLD_SURFACE) 那样被告知"基岩顶 127"这种没用的答案。
-        final int airBaseY = 64;
+        // 落点区块先显式生成：实体查询只看得见已加载的区块，没生成过的区块连段都建不出来。
+        // 原点区块属于下界出生点区块带，即使要生成也只是最便宜的那一片。
+        nether.getChunk(destinationChunk.x, destinationChunk.z);
+
         // 主动挖空而不是"找天然 3 格空气柱"：下界几乎全是实心地狱岩（实测在目标坐标附近 7 列全失败），
         // 天然空气柱还得赌它不在岩浆湖表面。挖空的落点位置确定、与种子/地形版本无关，
         // 也不会把物品塞进方块里让位置断言失真。
-        // 盒子比"门面 2x3 + 落点"大一圈（各方向留 1 格边距），这样落点有零点几格浮动也不会进方块；
-        // Z 方向多挖两格是因为映射后的速度朝 +Z，物品落点后会继续往外滑一小段。
+        // 盒子比"门面 2x3 + 落点"大一圈（各方向留 1 格边距）；Z 方向多挖两格是因为映射后的速度朝 +Z，
+        // 物品落点后会继续往外滑一小段。
         for (int dx = -1; dx <= 3; dx++) {
             for (int dz = -1; dz <= 3; dz++) {
                 for (int dy = -2; dy <= 2; dy++) {
-                    nether.setBlockAndUpdate(new BlockPos(netherX + dx, airBaseY + dy, netherZ + dz),
+                    nether.setBlockAndUpdate(new BlockPos(NETHER_X + dx, NETHER_Y + dy, NETHER_Z + dz),
                             Blocks.AIR.defaultBlockState());
                 }
             }
         }
-        // 物品落点 = bOrigin.y + 1（映射不改 v），所以 origin.y 取 airBaseY - 1
-        Vector3d bOrigin = new Vector3d(netherX, airBaseY - 1, netherZ);
+        // 探针位置也要挖空：探针虽然只用来证明"区块在 tick"，但实体卡在实心方块里会被碰撞推挤，
+        // 位置漂移本身不会影响可见性判定，挖空只是为了不让它意外触发合并/推挤这类无关路径。
+        for (int dy = -1; dy <= 1; dy++) {
+            nether.setBlockAndUpdate(
+                    new BlockPos(NETHER_X + PROBE_OFFSET, NETHER_Y + dy, NETHER_Z + PROBE_OFFSET),
+                    Blocks.AIR.defaultBlockState());
+        }
 
-        links.create(PortalEndpoint.world(aOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
-                PortalEndpoint.world(bOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
-                overworld.dimension(), nether.dimension());
+        // 把落点区块抬到 entity-ticking：region ticket 的等级是 33 - distance，distance=2 → 31，
+        // 恰好等于 ChunkLevel.isEntityTicking 的阈值。distance 不用 3 是为了少生成一圈区块
+        // （半径 3 会让落点周围 7×7 全部要生成，冷世界里这纯粹是白花的钱，31 级已经够）。
+        nether.getChunkSource().addRegionTicket(GAMETEST_ENTITY_TICKING, destinationChunk, 2, destinationChunk);
 
-        ItemEntity item = helper.spawnItem(Items.STONE, 0.5f, 0.5f, 0.5f);
-        item.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z + 2.5);
-        item.setNoGravity(true);
-        item.setDeltaMovement(0, 0, -CROSSING_SPEED);
-        UUID id = item.getUUID();
+        // 探针：和落点同一区块，但在门搜索盒（±2.5 格）之外，因此传送服务的扫描永远不会看见它。
+        // 用泥土而不是石头，杜绝与穿门物品合并（ItemEntity#areMergable 要求同物品）。
+        ItemEntity probe = new ItemEntity(nether,
+                NETHER_X + PROBE_OFFSET + 0.5, NETHER_Y, NETHER_Z + PROBE_OFFSET + 0.5,
+                new ItemStack(Items.DIRT));
+        probe.setNoGravity(true);
+        probe.setNeverPickUp();
+        probe.setUnlimitedLifetime();
+        nether.addFreshEntity(probe);
+        final UUID probeId = probe.getUUID();
 
         // 期望落点：穿越点在局部坐标 (u=1, v=1, d≈0)，映射 (u,v,d) -> (W-u, v, -d)，
         // 所以下界侧是 (bOrigin.x + 1, bOrigin.y + 1, bOrigin.z)。
-        // 法向（Z）轴容差给得宽：物品在下界会沿映射后的速度继续滑走，而 X/Y 不受这个影响，用紧容差。
-        double expectedX = bOrigin.x + 1.0;
-        double expectedY = bOrigin.y + 1.0;
-        AABB expected = new AABB(
-                expectedX - 1.0, expectedY - 0.75, bOrigin.z - 1.5,
-                expectedX + 1.0, expectedY + 0.75, bOrigin.z + 3.0);
+        final double expectedX = bOrigin.x + 1.0;
+        final double expectedY = bOrigin.y + 1.0;
+        final double expectedZ = bOrigin.z;
 
-        helper.succeedWhen(() -> {
-            helper.assertTrue(item.isRemoved(),
-                    "物品没有离开主世界，跨维度传送没发生: " + item.position());
-            // 三种查法依次尝试，并把各自的命中数写进失败信息——跨维度实体是
-            // addDuringTeleport 加入的，不同查法看到的集合不一样，只看一种会误判成"没传送"。
-            net.minecraft.world.entity.Entity arrived = nether.getEntities().get(id);
-            int byIdHit = arrived != null ? 1 : 0;
-            int scannedHit = 0;
-            int itemCount = 0;
-            if (arrived == null) {
-                for (net.minecraft.world.entity.Entity candidate : nether.getEntities().getAll()) {
-                    if (candidate instanceof ItemEntity) {
-                        itemCount++;
-                    }
-                    if (candidate.getUUID().equals(id)) {
-                        arrived = candidate;
-                        scannedHit++;
-                    }
+        int[] phase = {0};
+        UUID[] movedId = {null};
+        ItemEntity[] source = {null};
+        long[] arrivalDeadline = {0};
+
+        helper.onEachTick(() -> {
+            long now = helper.getTick();
+            if (phase[0] == 0) {
+                if (nether.getEntities().get(probeId) == null) {
+                    // 前提还没成立就继续等；超过上限才判失败，并且失败信息必须能定位到"哪一环没通"。
+                    helper.assertTrue(now <= PRIME_DEADLINE_TICKS, primeDiagnostic(nether, destinationChunk, probeId));
+                    return;
                 }
+                // 探针可见 ⇒ 落点区块确实 entity-ticking ⇒ 现在传送，实体落位是确定的，
+                // 不需要再靠"多等几 tick 碰运气"。
+                links.create(PortalEndpoint.world(aOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                        PortalEndpoint.world(bOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                        overworld.dimension(), nether.dimension());
+
+                ItemEntity item = helper.spawnItem(Items.STONE, 0.5f, 0.5f, 0.5f);
+                item.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z + 2.5);
+                item.setNoGravity(true);
+                item.setDeltaMovement(0, 0, -CROSSING_SPEED);
+                source[0] = item;
+                movedId[0] = item.getUUID();
+                arrivalDeadline[0] = now + ARRIVAL_DEADLINE_TICKS;
+                phase[0] = 1;
+                return;
             }
-            helper.assertTrue(arrived != null,
-                    "下界里没有出现同一个物品（UUID " + id + "）"
-                            + "；byId=" + byIdHit + " scanned=" + scannedHit + " itemEntities=" + itemCount
-                            + "；expected 范围仅作参考: " + expected);
+
+            Entity arrived = findEntity(nether, movedId[0]);
+            if (arrived == null) {
+                helper.assertTrue(now <= arrivalDeadline[0],
+                        "物品没有在下界出现（UUID " + movedId[0] + "，等待 " + ARRIVAL_DEADLINE_TICKS
+                                + " tick）；byId=" + (nether.getEntities().get(movedId[0]) != null)
+                                + " scanned=" + countItemEntities(nether)
+                                + " 个 ItemEntity；源实体已移除=" + source[0].isRemoved());
+                return;
+            }
+            // 跨维度传送的本质是"旧实体移除 + 新实体加入"，两半都要断言：
+            // 只看下界有没有东西，排除不了"旧实体还在、下界那个是别的东西"。
+            helper.assertTrue(source[0].isRemoved(),
+                    "物品没有离开主世界，跨维度传送没发生: " + source[0].position());
+            // 位置断言按 bOrigin 推导，验证的是"映射把落点放到了目标门坐标系里"，而不是某个写死的数。
+            // X 是刚体映射唯一会翻转的轴（u -> W-u），容差给紧；Y/Z 给得宽，因为物品落地后会沿映射后的
+            // 速度继续滑、也可能被地形挡住，那两轴的位置本来就该有浮动。
+            helper.assertTrue(Math.abs(arrived.getX() - expectedX) <= 1.0,
+                    "下界落点 X 不对（映射错误？）: " + arrived.position()
+                            + "，期望 x=" + expectedX);
+            helper.assertTrue(Math.abs(arrived.getY() - expectedY) <= 3.0,
+                    "下界落点 Y 不对（映射错误？）: " + arrived.position()
+                            + "，期望 y=" + expectedY);
+            helper.assertTrue(Math.abs(arrived.getZ() - expectedZ) <= 4.0,
+                    "下界落点 Z 离门平面太远（映射错误？）: " + arrived.position()
+                            + "，期望 z≈" + expectedZ);
+            helper.succeed();
         });
+    }
+
+    /**
+     * 预热失败的诊断串。
+     *
+     * <p>只报"实体看不见"没有信息量：要区分是票据没生效（ticketLevel 还是 33+）、
+     * 区块根本没晋升（tickingChunk=null）、还是晋升了但实体索引没更新（future 已完成却仍不可见）。
+     * 这三种情况的修法完全不同，所以一次性全打出来。
+     */
+    private static String primeDiagnostic(ServerLevel nether, ChunkPos chunk, UUID probeId) {
+        StringBuilder message = new StringBuilder();
+        message.append("目标区块在 ").append(PRIME_DEADLINE_TICKS)
+                .append(" tick 内没有进入 entity-ticking（探针实体始终查不到）")
+                .append("；chunk=").append(chunk)
+                .append("；探针 byId=").append(nether.getEntities().get(probeId) != null);
+        ChunkHolder holder = nether.getChunkSource().chunkMap.getVisibleChunkIfPresent(chunk.toLong());
+        if (holder == null) {
+            message.append("；holder=null（该区块已不在 visibleChunkMap 里，票据可能没生效）");
+        } else {
+            message.append("；ticketLevel=").append(holder.getTicketLevel())
+                    .append("（entity-ticking 要求 <= 31）")
+                    .append("；tickingChunk=").append(holder.getTickingChunk() != null)
+                    .append("；entityTickingFutureDone=")
+                    .append(holder.getEntityTickingChunkFuture().isDone());
+        }
+        message.append("。这是【环境前提】失败，不是产品判定：说明 GameTestServer 的冷世界里")
+                .append("目标维度区块无法被驱动到 entity-ticking，本测试的强断言无从谈起，")
+                .append("请把本测试的 @GameTest 注解注释掉并改走服务层可断言接缝。");
+        return message.toString();
+    }
+
+    /** 按 UUID 查实体：先走 byId 索引，再退回全量扫描（跨维度实体在某些阶段只出现在其中一条路径上）。 */
+    private static Entity findEntity(ServerLevel level, UUID id) {
+        Entity byId = level.getEntities().get(id);
+        if (byId != null) {
+            return byId;
+        }
+        for (Entity candidate : level.getEntities().getAll()) {
+            if (candidate.getUUID().equals(id)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    /** 全量扫描的 ItemEntity 计数，只用于失败信息：能一眼看出"下界里有别的物品"还是"一个都没有"。 */
+    private static int countItemEntities(ServerLevel level) {
+        int count = 0;
+        for (Entity candidate : level.getEntities().getAll()) {
+            if (candidate instanceof ItemEntity) {
+                count++;
+            }
+        }
+        return count;
     }
 
     /**

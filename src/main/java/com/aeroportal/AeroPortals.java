@@ -143,6 +143,13 @@ public class AeroPortals {
     }
 
     @SubscribeEvent
+    public void onPlayerLogout(PlayerEvent.PlayerLoggedOutEvent event) {
+        // 门框选择状态是会话级内存状态，玩家走了没人会再读它；不清理就永久留一条 UUID。
+        // 配对成功后也会清，但半途退出的玩家只能靠这里。
+        com.aeroportal.block.PortalFrameBlock.onPlayerLoggedOut(event.getEntity().getUUID());
+    }
+
+    @SubscribeEvent
     public void onRegisterCommands(RegisterCommandsEvent event) {
         AeroPortalsCommand.register(event.getDispatcher());
     }
