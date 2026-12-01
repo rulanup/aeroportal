@@ -137,6 +137,46 @@ public final class SableCompat {
     }
 
     /**
+     * 查某个世界坐标属于哪个子层级（不在任何子层级里则返回 empty）。
+     *
+     * <p>建门时用它决定这扇门是"世界门"还是"船载门"。Sable 的子层级方块位于 plot 网格里
+     * 的极远坐标，所以玩家在船上点出来的 {@code BlockPos} 其实是 plot 坐标——
+     * 这正是为什么不能一律按世界坐标记录。
+     */
+    public static java.util.Optional<UUID> subLevelAt(Level level, Vector3d worldPos) {
+        if (level == null || worldPos == null || !isAvailable()) {
+            return java.util.Optional.empty();
+        }
+        try {
+            SubLevelAccess access = SableCompanion.INSTANCE.getContaining(level, worldPos);
+            return access == null ? java.util.Optional.empty() : java.util.Optional.of(access.getUniqueId());
+        } catch (Throwable t) {
+            return java.util.Optional.empty();
+        }
+    }
+
+    /**
+     * 把世界坐标换算成子层级局部坐标。
+     *
+     * <p>为什么必须换算：{@code PortalEndpoint} 对 SubLevel 存的是**局部**原点，
+     * 由 {@code resolve()} 用姿态变换回世界。直接把 plot 坐标存进 localOrigin，
+     * 就会变成"局部坐标是几百万"的荒谬值，传送和渲染都会当场崩。
+     */
+    public static java.util.Optional<Vector3d> toSubLevelLocal(UUID subLevelId, Vector3d worldPos) {
+        SubLevelAccess access = subLevelId == null ? null : CACHE.get(subLevelId);
+        if (access == null || worldPos == null) {
+            return java.util.Optional.empty();
+        }
+        try {
+            net.minecraft.world.phys.Vec3 local = access.logicalPose().transformPositionInverse(
+                    new net.minecraft.world.phys.Vec3(worldPos.x, worldPos.y, worldPos.z));
+            return java.util.Optional.of(new Vector3d(local.x, local.y, local.z));
+        } catch (Throwable t) {
+            return java.util.Optional.empty();
+        }
+    }
+
+    /**
      * 取某个子层级当前的速度场。
      *
      * <p><b>取不到的语义是"零速度"，不是失败</b>：调用方不需要分支，直接

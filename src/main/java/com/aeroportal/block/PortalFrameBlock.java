@@ -145,7 +145,26 @@ public class PortalFrameBlock extends Block {
             normal = new Vector3d(normal);
         }
 
-        PortalEndpoint endpoint() {
+        /**
+         * 把这扇门框翻译成端点。
+         *
+         * <p>关键分支：门框可能建在**船（Sable 子层级）**上。Sable 把子层级的方块放在 plot 网格的
+         * 极远坐标里，玩家点出来的 {@code origin} 其实是 plot 坐标。若照世界门记录，
+         * 存下来的就是一个"几百万格之外的世界门"——传送和渲染都会当场崩。
+         * 所以先问 Sable 这个位置属于哪个子层级；属于的话要换算成**局部坐标**再存。
+         */
+        PortalEndpoint endpoint(net.minecraft.server.level.ServerLevel level) {
+            java.util.Optional<java.util.UUID> subLevel =
+                    com.aeroportal.compat.SableCompat.subLevelAt(level, origin);
+            if (subLevel.isPresent()) {
+                java.util.Optional<Vector3d> local =
+                        com.aeroportal.compat.SableCompat.toSubLevelLocal(subLevel.get(), origin);
+                if (local.isPresent()) {
+                    return PortalEndpoint.onSubLevel(subLevel.get(), local.get(), axisW, axisH, width, height);
+                }
+            }
+            // 拿不到姿态就退回世界坐标：宁可按世界门建（位置是 plot 坐标，至少不会崩），
+            // 也不要在建门这一步失败——玩家的两个角点已经选完了。
             return PortalEndpoint.world(origin, axisW, axisH, width, height);
         }
     }
@@ -332,7 +351,8 @@ public class PortalFrameBlock extends Block {
 
         PortalLink link;
         try {
-            link = manager.create(nearSide.endpoint(), farSide.endpoint(),
+            link = manager.create(nearSide.endpoint(server.getLevel(nearSide.dimension())),
+                    farSide.endpoint(server.getLevel(farSide.dimension())),
                     nearSide.dimension(), farSide.dimension());
         } catch (RuntimeException failure) {
             // 只 catch RuntimeException：Error（OOM 等）不该被吞掉，让它照常冒到崩溃报告里。
