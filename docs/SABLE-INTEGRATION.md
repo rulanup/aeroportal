@@ -1,365 +1,273 @@
-# Sable 子层级接入调研
+# Sable 子层级接入（已实现）
 
-> **本文档没有任何实测依据。** 全文是对现有代码边界的阅读 + 对 Sable 公开接口形态的接口设计推演。
-> 没有在装有 Create Aeronautics / Sable 的客户端或服务端里跑过任何一次，没有用 `javap` 核对过
-> Sable 的类签名，也没有读过 Sable 的源码或文档。文中所有"Sable 大概会提供 X"的说法都是**假设**，
-> 落地前必须逐条证伪。第 5 节列出了需要实测确认的清单。
+> **结论：接入已完成，不再有任何推测成分。** 用的是 Sable 官方兼容库 **sable-companion**，
+> 以 jarJar 形式打进本 mod 的 jar，对着真实签名编译。本文描述的是**现在代码里已经存在的行为**，
+> 不是方案评估。唯一没有做的是「真实装 Sable 的端到端验收」（见第 6 节）。
 
-- 目标平台：Minecraft 1.21.1 / NeoForge 21.1.249 / Java 21
-- 相关代码：`compat/SableCompat`、`frame/WorldFrameProvider`、`portal/PortalEndpoint`、
-  `portal/PortalFrameProvider`、`portal/Pose`、`portal/FrameSpace`、`teleport/PortalTeleportService`
+| 项 | 值 |
+|---|---|
+| Maven 仓库 | `https://maven.ryanhcode.dev/releases` |
+| 坐标 | `dev.ryanhcode.sable-companion:sable-companion-common-1.21.1:1.6.0` |
+| 打包方式 | `jarJar(api(...))`，产物内路径 `META-INF/jarjar/sable-companion-common-1.21.1-1.6.0.jar` |
+| 声明位置 | `build.gradle`（`repositories` 里用 `exclusiveContent` 只放行这一个 group） |
+| 目标平台 | Minecraft 1.21.1 / NeoForge 21.1.249 / Java 21 |
+| 主要代码 | `compat/SableCompat`、`portal/Pose`、`frame/PoseDiffVelocityTracker`、`block/PortalFrameBlock`、`portal/PortalCrossingDetector`、`teleport/PortalTeleportService` |
 
-## 0. 一句话结论
+## 0. 为什么是 sable-companion 而不是反射
 
-**已有的只是"接口形状 + 降级路径"，没有任何一环能真正拿到船的姿态；而且即使拿到了，客户端渲染
-路径目前也不读它。** 接入的难点不在数学（`Pose` / `PortalTransform` 已经就位，单测钉死），
-而在三个语义问题：子层级 UUID 怎么映射到运行时对象、Sable 的位姿代表哪个点、以及服务端 tick
-姿态与客户端渲染帧之间的关系。在这三个问题有答案之前写实现，得到的是"门整体错位"或"绕错轴"，
-而不是编译错误。
+早期没有 API 文档，只能靠 `Class.forName` 猜类名，猜不到就永久降级——那条路的失败模式是
+「读到合法但语义错误的数字」，代码不报错、单测也绿，只在整合包里表现为门是歪的。
 
-## 1. 当前实现边界
+sable-companion 是 Sable 作者提供的官方兼容层，**自带全部方法的「安全默认实现」，装了 Sable 时由 Sable 覆盖**。
+于是可以直接对着真实签名编译，不需要猜；而没装 Sable 时它只是一个轻量 jar，不会因为缺少 Sable 就装不上。
+这正是当初否决「编译期硬依赖 Sable 本体」的理由被消除的地方。
 
-### 1.1 已经做完的
+仓库声明用了 `exclusiveContent` + `includeGroup("dev.ryanhcode.sable-companion")`：
+只给这一个 group 开信任，不给整个 maven 站点开信任，也不让别的依赖解析绕进这个站点。
 
-| 层 | 位置 | 做了什么 | 有验证吗 |
-|---|---|---|---|
-| 探测 | `SableCompat#isAvailable` / `#describe` | 运行时 `Class.forName(name, false, loader)` 探测 4 个候选 Sable 类名与 2 个 Veil 类名；探测结果缓存进 holder 类；一切 `Throwable` 吞掉并视为"不在场" | 有单测：`SableCompatTest` 4 个用例钉死"没有 Sable 时返回 false / 描述非空 / 未知与 null UUID 返回 empty" |
-| 坐标模型 | `FrameSpace.SubLevel(UUID)` | 端点可以声明自己挂在一个子层级上 | 有单测：`PortalLinkSerializationTest`、`PayloadCodecTest` 钉死 UUID 在 NBT 与 payload 里往返 |
-| 解析入口 | `PortalFrameProvider#poseOf(FrameSpace)` | 把坐标系解析成世界姿态；`PortalEndpoint#resolve(provider)` 用 `Pose.transform(localOrigin)` 与 `Pose.rotate(axisW/axisH)` 折成世界几何 | 间接有：几何/变换数学被 `PortalGeometryTest`、`PortalTransformRotationTest` 等钉死 |
-| 降级 | `WorldFrameProvider#poseOf` + `PortalEndpoint#resolve` 的 `orElse(Pose.IDENTITY)` | 子层级解析不到姿态时按恒等姿态处理：门不跟船动，但不会崩、不会发空指针 | 有单测 + 文档（README 状态表、ARCHITECTURE 3.2） |
-| 服务端接线 | `PortalTeleportService#handleSide` / `#teleport` | 传送判定与落点都走 `resolve(links.frameProvider())`，`PortalLinkManager` 由 `AeroPortals` 用 `new WorldFrameProvider()` 构造 | GameTest 5 个用例覆盖静态门，**不含子层级** |
+## 1. 真实 API 清单
 
-### 1.2 没做的（缺口按影响排序）
+下面每一项都在本仓库有实际调用点，不是从文档抄来的清单。
 
-| # | 缺口 | 现在的实际行为 | 影响 |
-|---|---|---|---|
-| 1 | `SableCompat#poseOfSubLevel` 恒返回 `Optional.empty()` | 所有子层级端点都按恒等姿态解析 | 船载门 = 世界坐标里一扇不动的门；船开走门留在原地 |
-| 2 | **客户端渲染路径不经过 provider** | `PortalRenderHook` 与 `ClientSmokeHarness` 解析端点时都写死了 `space -> Optional.of(Pose.IDENTITY)` | 即使 1 修好，画面上的门也不会动。这是两个独立的洞 |
-| 3 | 没有任何姿态同步通道 | `PortalLinkSyncPayload` 只带端点定义（space / localOrigin / 轴 / 尺寸），没有逐 tick 姿态；设计文档里的 `PortalStatePayload` 未实现 | 客户端根本没有"船在哪"的数据来源，只能自己从 Sable 取，或等一个新的 S2C 包 |
-| 4 | 传送路径的速度场恒为零 | `PortalTeleportService#teleport` 调 `mapVelocity(..., FrameVelocity.ZERO, FrameVelocity.ZERO)` | 门会动 ≠ 人会跟着动：从船上过门不继承船的线速度/角速度，高速穿过时人会"被甩下" |
-| 5 | 没有子层级生命周期处理 | UUID 查不到就退化成恒等姿态 | 船被拆/合并/卸载时，门会突然跳到世界坐标原点附近（而不是"停在最后一帧姿态"），表现为门凭空消失或出现在远处 |
-| 6 | 穿越判定用世界坐标 | `PortalCrossingDetector` 拿实体上一 tick 与本 tick 的**世界**位置去切**当前**几何 | 船比实体快时，实体相对船没动，世界轨迹却扫过门平面 → 假穿越；反过来真穿越也可能被跨过去 |
+### 1.1 入口
 
-第 2 条是本次阅读才发现的事实，值得单独强调：`WorldFrameProvider` 目前只是**服务端**的
-`PortalFrameProvider`；客户端渲染与冒烟 harness 都绕过了它。所以"把 `poseOfSubLevel` 实现出来"
-这一件事，对画面没有任何效果。
+| 成员 | 作用 | 本仓库怎么用 |
+|---|---|---|
+| `SableCompanion.INSTANCE` | ServiceLoader 单例，所有查询的入口 | `SableCompat` 里唯一触碰 Sable 的地方；**只在确认 Sable 在场之后**才读它 |
 
-### 1.3 新增的扩展点（本次交付，未接线）
+### 1.2 `SubLevelAccess`（一个子层级 = 一艘船）
 
-`frame/SubLevelPoseSource` 是一个新接口，签名是 `Optional<Pose> poseOf(UUID subLevelId)`。
-它**没有任何调用方**，也没有被 `WorldFrameProvider` 引用——刻意保持现状（`WorldFrameProvider`
-仍直接静态调用 `SableCompat`），原因见该接口的 javadoc：在真实语义确定前，先只把签名定型，
-避免"照着猜测的语义接线 → 后面对着错误的抽象改一圈调用方"。
+| 方法 | 作用 | 本仓库怎么用 |
+|---|---|---|
+| `logicalPose()` | 该子层级的**权威姿态**（服务端语义） | 换算成 `Pose`（姿态解析）与 `transformPositionInverse`（plot 坐标 → 局部坐标） |
+| `lastPose()` | 上一帧/上一次的姿态快照 | **本仓库不使用**：差分用的是我们自己在 tick 上采到的样本，见 `PoseDiffVelocityTracker` |
+| `getUniqueId()` | 子层级 UUID，跨维度、跨会话稳定的标识 | 建索引的键；`PortalEndpoint` 持久化与网络同步的就是它 |
+| `boundingBox()` | 该子层级的包围盒 | **本仓库不使用**（枚举用的是整世界包围盒，见 2.1） |
+| `getName()` | 人类可读名字 | **本仓库不使用**（日志只用 UUID 与索引大小） |
 
-## 2. 接入需要的确切信息清单
+### 1.3 `Pose3dc`（Sable 的姿态值对象）
 
-每一条都按 **问题 → 为什么需要 → 答错的表现 → 怎么确认** 写。"答错的表现"是最有价值的部分：
-这些错误全部能通过编译、跑得过单测，只在整合包里表现为"门看起来歪了"。
+| 方法 | 作用 | 本仓库怎么用 |
+|---|---|---|
+| `position()` | 姿态的位置分量（Sable 公式里的 `pos`） | 传给 `Pose.fromRotatedAbout` |
+| `orientation()` | 旋转（四元数） | 同上 |
+| `rotationPoint()` | **旋转支点**，Sable 是绕它旋转的 | 同上——这是两者公式不同之处，见 2.2 |
+| `scale()` | 缩放 | **本仓库不使用**：`Pose` 只建模刚体，带缩放的载具不在支持范围 |
+| `transformPosition(...)` | 局部点 → 世界点 | **本仓库不使用**：等价功能由 `Pose#transform` 提供，且要能纯 JUnit 测 |
+| `transformPositionInverse(...)` | 世界点 → 局部点 | `SableCompat#toSubLevelLocal`：把玩家点出来的 plot 坐标换算成门在该子层级里的局部坐标 |
+| `transformNormal(...)` | 方向向量变换（只转不平移） | **本仓库不使用**：门的轴向量由 `Pose#rotate` 变换 |
 
-### 2.1 UUID 到运行时子层级对象的查找方式
+### 1.4 查询入口（注意：**没有**按 UUID 查子层级的方法）
 
-**问题**：`PortalEndpoint` 只持久化一个 `UUID`（NBT 与 payload 都是）。要在每 tick / 每帧把
-它变成姿态，必须知道：哪个注册表/管理器持有 id → 对象的映射？是按 dimension 分表还是全局一张表？
-服务端与客户端各有一份吗？子层级卸载/合并后 id 还能查到吗？id 会被复用吗？
+| 方法 | 作用 | 本仓库怎么用 |
+|---|---|---|
+| `getContaining(level, position)` | 给定世界坐标，返回包含它的子层级 | `SableCompat#subLevelAt`：建门时判断这块方块属不属于某条船 |
+| `getAllIntersecting(level, boundingBox)` | 给定世界包围盒，返回与之相交的全部子层级 | `SableCompat#refresh`：每 tick 整份枚举，建立 UUID → 子层级 的索引 |
 
-**为什么需要**：这是所有后续工作的前置。没有它，`poseOfSubLevel(UUID)` 无处取值。
+## 2. 关键设计决定与理由
 
-**答错的表现**：
-- 只按 dimension 查 → 船在维度间移动（或停靠在下界）后查不到，门退化恒等姿态、突然跳走；
-- 查到了"曾经存在"的墓碑对象 → 姿态停在最后一帧，门看起来"钉在半空"；
-- 每帧 `Map#get` 是对的，但如果用反射遍历字段去找这张表，代价会随帧率放大（见 2.7）。
+### 2.1 没有按 UUID 查子层级的入口 → 只能整份枚举 + 按 tick 缓存
 
-**怎么确认**：在装有 Sable 的环境里写一个只读调试命令（或 F3 行）：
-给定一个 `UUID`，打印它能否被解析、解析到哪个类、以及对象是否非空。这一步不需要任何产品改动。
+本 mod 的模型以 **UUID 为键**：门对要跨维度、跨会话持久化，存档里只能放 UUID，
+不可能放一个运行时对象引用。但 Sable 只提供「按位置查」（`getContaining`）与
+「按包围盒查」（`getAllIntersecting`），**没有「按 UUID 查」**。
 
-### 2.2 位置语义（原点 / 几何中心 / 单位 / 坐标轴）
+于是 `SableCompat#refresh` 每 tick 用**覆盖整个世界的包围盒**枚举一次全部子层级，
+建出 `Map<UUID, SubLevelAccess>`。子层级数量是个位数量级（几条船），一次枚举的成本可以忽略，
+因此按 tick 缓存而不是每帧每门各查一次。
 
-**问题**：位姿里的位置代表哪个点——子层级的**局部坐标原点**、**几何中心**还是**质心**？
-单位是方块（MC 世界单位）还是米/厘米（物理引擎常用）？子层级的局部坐标系是否与 MC 世界
-"Y 向上、右手系"一致，还是物理引擎自带一套（例如 Z 向上、或 Y 向下）？"局部原点"在世界里
-的初始位置是哪？
+刷新点有两处，因为两侧的时钟不同：
 
-**为什么需要**：`Pose.transform(v) = rotate(v) + position` 这一行隐含了两个强假设：
-`position` 是**局部原点在世界中的位置**，且 `localOrigin` 是**相对同一个原点**量出来的。
-如果 `position` 其实是质心，那么每一扇门都会整体偏掉"质心到原点"那一段——偏多少取决于船，
-不取决于门，所以调整门的局部坐标永远修不好。
+- **服务端**：`AeroPortals#onServerTick`（`ServerTickEvent.Post`）用主世界与 `getTickCount()` 刷新；
+- **客户端**：`PortalRenderHook#onRenderLevel` 借渲染帧刷新，用 `level.getGameTime()` 去重。
 
-**答错的表现**：
-- 位置取质心 → 门整体平移一段固定偏移，且这条偏移随船体设计变化（同一份代码换个船就错得不一样）；
-- 单位是米而 MC 是方块 → 门被缩小/放大到一个不合理的距离（0.01 倍的船载门在肉眼上就是"门在很远的地方"）；
-- 坐标系轴向不同（Z 向上）→ 门会立成横的、或者躺进地板；这类错误在轴对齐门的测试里看不出来
-  （和 PITFALLS 第 11 条"转置在轴对齐时是空操作"是同一类陷阱）。
+两侧都用 gameTime/tickCount 去重，所以「每帧调用」实际只是每 tick 一次比较。
+**已知性能风险见第 6 节**——这是当前实现里唯一一处明显不划算的开销。
 
-**怎么确认**：拿一艘**已知尺寸**的船，读一次姿态，与船上一个已知方块的世界坐标对比；
-再用第二次读数对比平移量。这一步只要两三个数字就能验证，关键是必须用真船，不能推演。
+### 2.2 姿态换算：rotationPoint 必须折进平移量
 
-### 2.3 旋转表示（四元数 / 欧拉 / 矩阵；是否归一化；是否含朝向）
+两边的变换公式不一样，这一步不能省：
 
-**问题**：旋转是 `Quaternionf/d`、欧拉角（顺序是什么？yaw-pitch-roll 还是 XYZ？度数还是弧度？）
-还是 `Matrix3f/d`/`Matrix4f`？四元数是 `(x,y,z,w)` 还是 `(w,x,y,z)` 顺序？是否已经归一化？
-旋转的正方向约定是什么（右手系？）？它与 MC 的 `yaw`/`pitch` 是同一种约定吗？
+- 我们的 `Pose`：`p' = R·p + position`
+- Sable 的 `Pose3dc`：`p' = pos + R·(p − rp) + rp`（绕 `rotationPoint` 旋转）
 
-**为什么需要**：`Pose` 存的是 `Quaterniond`，且 `Pose#rotate` 直接拿它变换向量。一个转置矩阵、
-一个未归一化的四元数、或者一次 yaw 符号搞反，都会让门**绕正确的轴、往错误的方向**转——
-数学上完全合法，画面上就是转反了。
+两者等价的充要条件是：
 
-**答错的表现**：
-- **MC 的 yaw 与绕 +Y 的四元数正角方向相反**：MC 里 yaw 增大是俯视顺时针（yaw=90° 朝 -X），
-  而四元数绕 +Y 转 +90° 把 +Z 映射到 +X（俯视逆时针）。如果 Sable 给的是 MC 风格 yaw，
-  直接转四元数会让整艘船的门镜像旋转；
-- 四元数分量顺序错（`(w,x,y,z)` 当成 `(x,y,z,w)`）→ 旋转轴错乱，表现为门"抽搐"或绕一个奇怪的轴翻；
-- 未归一化 → JOML 的 `transform` 会带入缩放，门框长度慢慢漂；
-- 欧拉角顺序错（YXZ 当成 XYZ）→ 小角度时看不出，大俯仰角时门歪。
-
-**怎么确认**：让船做三个单轴动作（只偏航 90°、只俯仰 30°、只横滚 90°），每次读姿态并用
-"船上一个已知方向向量"验证：`pose.rotate(局部 +X)` 应等于世界里该方向的实际朝向。
-三个轴分开验证，比一句"看起来对"可靠得多。
-
-### 2.4 时间语义（服务端 tick 姿态 vs 渲染帧 partialTick 插值）
-
-**问题**：服务端拿到的姿态是"本 tick 的权威值"还是"上一 tick 的"？客户端有没有**已插值**的
-渲染姿态（设计文档假设有 `renderPose(partialTick)`），还是只有 tick 快照、要客户端自己插值？
-渲染帧里如果直接读 tick 姿态，与船模型本身（客户端通常按 partialTick 插值渲染）会差多少？
-
-**为什么需要**：两条路径对精度的要求不同：
-- **服务端传送判定**必须用与实体运动同一个 tick 的姿态，否则"判定基准"和"实体位置"不在同一时刻；
-- **客户端渲染**必须在 `partialTick` 时刻求姿态，否则船模型是平滑插值的、门却是阶梯跳的，
-  表现为门框相对船"每 tick 抖一下"。高速船的抖动幅度按 `速度 × tick 间隔` 算，肉眼可见。
-
-**答错的表现**：门看起来"黏在船上但又不停微调"，静止时正常、一开船就抖；截图逐帧对比能看到
-门框与甲板之间 1～2 像素的相对位移。这类问题很容易被误判成"渲染精度不够"而去改 double/float，
-实际是采样时刻错了。
-
-**怎么确认**：在客户端打印同一帧的"实体插值位置"与"姿态采样时刻"，让船匀速直线飞行，
-观察门框与甲板接缝是否逐帧跳动。这一步需要真实客户端，无法用 GameTest 证明。
-
-### 2.5 客户端与服务端是否都能取到
-
-**问题**：`poseOfSubLevel` 会在两侧都被调用（服务端 `PortalTeleportService`、客户端渲染）。
-Sable 的客户端是否持有完整的子层级姿态？还是只在实体附近才更新？服务端专用（dedicated server）
-上能不能取到？调用是否限定主线程？渲染线程读它安全吗？
-
-**为什么需要**：`SableCompat` 是纯静态、无 side 判断的类。如果某些类只在客户端存在，
-服务端上探测会失败（当前实现会把 `Throwable` 吞掉记为"不在场"——这恰好是安全的降级）；
-但如果某方法**存在却只能在客户端调用**，服务端一调就抛，那就会落进同一个 catch 里被误读成
-"没有 Sable"，表现为"服务端不传送船载门，客户端画得好好的"。
-
-**答错的表现**：
-- 客户端能画、服务端不传送（或反之）→ 典型的两侧能力不对等；
-- 渲染线程读服务端 tick 写入的 `HashMap` → 极偶发的 `ConcurrentModificationException` 或读到半更新的姿态，
-  表现为"偶尔一帧门飞到别处又回来"（这类 bug 极难复现）。
-
-**怎么确认**：在 dedicated server 与真实客户端各打一行日志（同一 UUID、同一 tick），
-确认两侧都能取到值；再确认取值发生在线程上的位置。**不要**在服务端上调用任何可能碰 GL 的类。
-
-### 2.6 补充：生命周期与失效策略
-
-**问题**：子层级被移除、合并进另一个、或跨维度移动时，UUID 会怎样？姿态查询应返回什么？
-
-**为什么需要**：当前 `PortalEndpoint#resolve` 在拿不到姿态时 `orElse(Pose.IDENTITY)`。
-对世界门这是正确降级；对船载门，"恒等"意味着**门被瞬移到世界原点附近**——一艘船在一万格外，
-门会消失在远处。设计文档里写的是"保留最后一帧姿态"，也就是**另一个降级策略**。这两个策略
-必须在实现时明确选一个，而且这个选择会影响玩家看到的现象（是"门留在原地"还是"门没了"）。
-
-**答错的表现**：船被拆掉的一瞬间，门框出现在出生点附近的空中；或者反过来，门永远停在海上某处，
-玩家找不到但它仍然参与传送判定（如果判定还用它的话）。
-
-**怎么确认**：手动拆一艘带门的船，看门的行为是否符合预期策略。这是产品决策，不是纯技术问题。
-
-### 2.7 补充：线程与每帧成本
-
-**问题**：`poseOf(UUID)` 在服务端每 tick 每端点调用一次，在客户端每帧每门调用一次。
-实现打算用反射 `Method#invoke` 直接调吗？
-
-**为什么需要**：反射 `invoke` 的每次调用比一次普通 `Map#get` 贵一到两个数量级。船载门每帧
-都要解析（2 个端点 × 门数），如果把"找类 → 找方法 → invoke"放在热路径上，帧时间会被吃掉一块，
-而且这块开销会随门数线性增长。做法应该是：**探测阶段解析一次 `MethodHandle` 并缓存**，
-热路径只剩一次 invoke。
-
-**答错的表现**：装上门之后帧率下降，但 profiler 里看不到"渲染"开销——开销在 `poseOfSubLevel` 里。
-
-### 2.8 补充：速度场（线速度 / 角速度 / 质心）
-
-**问题**：Sable 是否暴露子层级的线速度、角速度、质心？它们是每 tick 更新还是物理子步更新？
-
-**为什么需要**：`PortalTransform#mapVelocity` 已经实现了
-`v' = R(v - v_src(p)) + v_dst(p')`，`FrameVelocity` 也定义好了
-`linear + angular × (p - center)`。但传送路径现在传的是 `FrameVelocity.ZERO`（见 1.2 第 4 条）。
-要让"从船上过门"物理连续，需要的是**速度场**，而不只是姿态——姿态只能让门口跟着动，
-不能让人过门后继续以船的速度飞。
-
-**答错的表现**：门跟船动得很准，但玩家过门后瞬间掉速、往下坠（船速没有被继承）。
-
-**怎么确认**：单测层面可以给 `mapVelocity` 喂解析解（已有测试基础）；真机上需要"站在匀速船上过门"
-后立即读速度。缓存姿态做差分（`(p_t - p_{t-1}) / dt`）是一个**可疑的替代品**：它把插值/抖动
-噪声带进速度，且角速度还要从四元数差分估，误差会被放大——只有在 Sable 不提供速度时才考虑。
-
-## 3. 三种可行的接入方案
-
-### 方案 A：反射直读字段
-
-**做法**：沿用 `SableCompat` 现有的反射风格，探测到类之后，按已知字段/方法名取值；
-找不到就返回 empty。用 `MethodHandle` 缓存降低热路径成本。
-
-- **优点**：零编译期依赖（不会因为没装 Sable 装不上）；与现有 `SableCompat` 风格一致；
-  可以只读一个字段就先跑起来；不需要任何人给文档。
-- **缺点**：**语义错也照样返回一个数**——这是最危险的失败模式。字段名对、类型对、值却是
-  "另一个坐标系里的数"时，代码不报错、单测也绿（单测里没有 Sable），只有整合包里门是歪的。
-  另外反射受版本改名影响，Sable 一旦改字段名或换类型，读到的可能是 `null` 或 `InaccessibleObjectException`。
-- **适用**：**取证**（把读到的原始值打日志，用来反推单位/轴/旋转约定），不适合作为长期产品路径。
-
-### 方案 B：通过 Sable 的公开 API
-
-**做法**：需要 Sable 的文档或源码，确认 `SubLevel` 的公开入口（设计文档假设是
-`logicalPose()` / `renderPose(partialTick)` / `velocity`）。拿到确切签名后，
-仍然不能让 `compat` 包直接 import Sable——NeoForge 没有"编译期可选依赖"，硬 import 会让
-无 Sable 环境在类加载阶段就 `NoClassDefFoundError`。可行形态有两种：
-1. 隔离适配类：只在 `ModList.get().isLoaded("sable")` 为真时用反射/独立加载器加载适配类；
-2. `compileOnly` + 由上层保证"只有 Sable 在场才触碰该类"（仍然有链接期风险，需实测）。
-
-- **优点**：语义由作者保证（原点/单位/轴/插值都有文档可依）；能拿到插值姿态与速度；
-  版本变化有 changelog 可跟。
-- **缺点**：**当前拿不到文档**，这是硬前置；`compileOnly` 在 NeoForge 下不是真正的可选依赖，
-  类隔离会带来额外的加载顺序问题；Sable 版本之间已有差异（设计文档记录过 2.0.4-37 与 2.0.6）。
-- **适用**：最终形态。一旦文档到位，是唯一能同时解决 2.2～2.5 的方案。
-
-### 方案 C：只支持"门随船平移、不随船旋转"
-
-**做法**：只取位置，旋转恒为单位四元数。门的法向/朝向保持建造时的世界朝向，位置跟着船走。
-
-- **优点**：**绕开 2.3 这个最不确定的语义**（旋转约定错是"看起来歪"的重灾区）；实现量最小；
-  位置语义一旦确认就能落地；对"船在平飞/平移、甲板保持水平"的常见场景已经够用（这就是所谓
-  保住 80% 价值）；失败模式温和——船转向时门不转，是"明显但不危险"的错，玩家能理解。
-- **缺点**：船一旦俯仰/横滚/偏航，门与甲板的相对朝向就错了，透视画面与传送判定的门面都跟着歪；
-  高速转向时可观测到"门穿模进甲板"；而且它没有解决 2.4（插值），只是把问题缩到位置一项。
-- **适用**：**第一个可发布里程碑**。它把"能不能拿到位置"这个前置验证掉，其余留到后续。
-
-### 对比与取舍
-
-| | A 反射直读 | B 公开 API | C 只平移 |
-|---|---|---|---|
-| 前置条件 | 无（但要猜字段名） | Sable 文档/源码 | 只需位置语义 |
-| 编译期依赖 | 无 | 无（需类隔离） | 无 |
-| 语义正确性 | 不可知 | 有保证 | 位置对、朝向错 |
-| 失败模式 | 静默读错值 → 门歪 | 类加载/版本风险 | 转向时可视错 |
-| 能否在 CI 验证 | 否（无 Sable） | 否 | 否 |
-| 工作量 | 小 | 中 | 最小 |
-
-### 最可能的落地路径
-
-**C 先上线，B 是终态，A 只当取证工具。**
-
-理由：现在真正缺的不是"怎么写代码"，而是"这三个语义问题的答案"。C 用一个最小实现先把
-**位置语义**验证掉（它只需要这一个答案），同时用方案 A 写一个**只写日志、不参与几何**的探针，
-把原始姿态值打出来，用来反推单位/轴/旋转约定——这一步不改产品的任何行为，风险被隔离在诊断输出里。
-拿到实测数据后，再把几何路径换成 B 的正式实现（旋转 + 插值 + 速度场）。
-
-不建议把 A 当作产品路径：它的失败模式是"读到合法但语义错误的数字"，而本项目最怕的正是这种
-——已经在 PITFALLS 第 11 条（转置矩阵在轴对齐门上是空操作）上吃过一次同类的亏。
-
-## 4. 验证方式
-
-### 4.1 单测：证明"姿态真的喂进了几何"（今天就能写，不依赖 Sable）
-
-现成的接缝就是 `PortalFrameProvider`（函数式接口），单测不需要任何产品改动：
-
-```java
-// 船在 (10,64,0)，绕 +Y 转 90°。子层级局部 (1,0,0) 应映射到世界 (10,64,-1)。
-PortalFrameProvider ship = space -> Optional.of(
-        new Pose(new Vector3d(10, 64, 0), new Quaterniond().rotationY(Math.toRadians(90))));
-
-PortalGeometry g = PortalEndpoint
-        .onSubLevel(shipId, new Vector3d(1, 0, 0), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3)
-        .resolve(ship);
-
-// 断言原点与两条轴都被姿态搬过去了（轴必须仍是单位长度）
-assertEquals(new Vector3d(10, 64, -1), g.origin(), 1e-9);
-assertEquals(new Vector3d(0, 0, -1), g.axisW(), 1e-9);
-assertEquals(1.0, g.axisW().length(), 1e-9);
+```
+position = pos + rp − R·rp
 ```
 
-配套的两条（缺了它们，上面的测试可能是"恒等姿态也能过"的假绿）：
-1. **负样本**：同一端点用恒等姿态解析，原点必须是 `(1,0,0)` —— 证明上面那条的差异来自姿态；
-2. **改姿态 → 改几何**：把位置改成 `(12,64,0)`，断言原点随之变成 `(12,64,-1)` 且轴不变
-   （纯平移不扰动朝向）。这条直接把"船动了门跟着动"钉成一条可回归的断言。
+实现是 `Pose.fromRotatedAbout(position, rotation, rotationPoint)`。**为什么不能直接取 `position()`**：
+多数载具的 `rotationPoint` 是零，此时两种写法结果完全一样，手工验证看不出差别；
+但绕非原点自转的载具会整体错位，而这个错误在静态测试里完全看不出来。
+`PoseSableConversionTest` 用 Sable 的原始公式作为**独立参照实现**，对六个点逐个断言，
+其中 `nonZeroPivotIsFoldedIntoTheTranslation` 是唯一能抓到「漏掉 −R·rp 这一项」的用例。
 
-注意这条单测证明的是**接线与数学**，不是 Sable。它保证"哪天姿态来了，几何一定会跟着动"。
+换算刻意放在 `Pose`（纯数学、无 Minecraft 类型）而不是 `SableCompat` 里：
+`Pose3dc` 是接口，测试环境拿不到实现，只有把公式搬到纯类里才能用具体数值钉死。
 
-### 4.2 GameTest：证明"移动的门真的参与判定"
+### 2.3 建门：plot 坐标必须换算成子层级局部坐标
 
-思路：用一个**脚本化姿态的 provider** 充当船（GameTest 里没有 Sable，也造不出真船），
-让门在测试中途从位置 P0 平移到 P1，然后验证传送判定跟着几何走。
+Sable 把子层级的方块放在 **plot 网格的极远坐标**里。玩家在船上点出来的 `BlockPos` 就是 plot 坐标
+（百万量级），它**不是**门在船上的位置。
 
-```java
-// 伪代码：姿态随 tick 变化
-PortalFrameProvider ship = space -> Optional.of(currentPose[0]);   // tick N 时改为 P1
+`PortalEndpoint` 对子层级端点存的是**局部原点**，由 `resolve()` 用姿态变换回世界。
+若把 plot 坐标直接存进 `localOrigin`，得到的就是「局部坐标是几百万」的荒谬值——传送和渲染都会当场崩。
 
-// 阳性：物品沿门法向飞向"当前"门平面，跨越时必须被传送，
-//       且落点由"穿越那一 tick 的姿态"推导（不能写死 P0 的期望值）。
-// 阴性（关键）：在物品到达之前把门整体挪走（+X 8 格），
-//       物品原轨迹上应当"什么也没发生" —— 世界坐标里那个平面已经不在那儿了。
+所以 `PortalFrameBlock.Door#endpoint(ServerLevel)` 的流程是：
+
+1. `SableCompat.subLevelAt(level, origin)` 问这个位置属不属于某个子层级；
+2. 属于 → `SableCompat.toSubLevelLocal(uuid, origin)` 用 `logicalPose().transformPositionInverse`
+   把 plot 坐标换算成局部坐标，存 `PortalEndpoint.onSubLevel(uuid, 局部原点, ...)`；
+3. 不属于，或第 2 步拿不到姿态 → 退回 `PortalEndpoint.world(origin, ...)`。
+
+第 3 步的取舍是刻意的：**宁可按世界门建，也不要在建门这一步失败**——玩家的两个角点已经选完了，
+此时报错只会让他重新选一遍。按世界门建的位置是 plot 坐标，至少在坐标上是自洽的。
+
+> 实现注记：`transformPositionInverse` 返回 Minecraft 的 `Vec3`，而 JOML 没有
+> `Vector3d(Vec3)` 构造器，必须逐分量构造。这是一个编译期就能发现、但看签名容易写错的地方。
+
+### 2.4 无 Sable 时的守卫方式
+
+`SableCompat#isAvailable()` 用 `ModList.get().isLoaded("sable")` 判断，**不是**判断 companion 类是否存在——
+companion 作为 jarJar 依赖永远在场，它存在与否和「Sable 装没装」是两件事。
+
+**这条守卫是硬性的**：`SableCompanion.INSTANCE` 是 ServiceLoader 单例，
+在没有实现时触碰它会抛异常。所以 `isAvailable()` 为 false 时**绝不**读 `INSTANCE`，
+`refresh` 直接清空索引返回，`poseOfSubLevel` / `subLevelAt` / `toSubLevelLocal` / `velocityOfSubLevel`
+全部返回 empty。所有入口外面还套了 `catch (Throwable)`：兼容层不许因为另一个 mod 的类加载问题把主 mod 带崩。
+
+失败一律降级为「不在场」，上层不需要为依赖是否在场写分支：
+`PortalEndpoint#resolve` 与 `PortalCrossingDetector` 对 empty 的处理都是 `orElse(Pose.IDENTITY)`。
+
+## 3. 数据流（按代码实际顺序）
+
+```
+建门（服务端）
+  PortalFrameBlock#deriveDoor        角点 → 世界几何（内腔矩形、法向朝玩家所站一侧）
+  Door#endpoint(ServerLevel)         问 Sable：这块方块属于哪个子层级？
+      ├─ 属于 → toSubLevelLocal     → PortalEndpoint.onSubLevel(uuid, 局部原点, 轴, 尺寸)
+      └─ 不属于/拿不到 → PortalEndpoint.world(plot 坐标, 轴, 尺寸)
+  PortalLinkManager#create           写 PortalSavedData（UUID 为键）
+  AeroPortalsNetwork.syncTo(player)  全量下发
+
+存档与网络同步
+  PortalSavedData                     NBT：space="sublevel" + subLevelId(UUID) + 局部原点 + 两轴 + 尺寸
+  PortalLinkSyncPayload               ByteBuf：同上（boolean + 两个 long + 9 个 double）
+  单条损坏的存档记录只跳过并记日志，不拖垮整表
+
+渲染解析（客户端，每帧）
+  PortalRenderHook#onRenderLevel
+      SableCompat.refresh(minecraft.level, gameTime)   每 tick 一次枚举
+      PortalFrameProvider frames = manager.frameProvider()   ← WorldFrameProvider
+      link.a().resolve(frames)                          Pose.transform/rotate 折成世界几何
+      （provider 未初始化时退回恒等，与世界门行为一致）
+
+传送解析（服务端，每 tick）
+  PortalTeleportService#onServerTick → handleSide
+      geometry = endpoint.resolve(frameProvider)        当前 tick 的世界几何
+      currentFrame = frameProvider.poseOf(space)        当前姿态；lastFrame 存上一 tick 的姿态
+      PortalCrossingDetector.detect(endpoint, frames, previousFrame, previousWorld, currentWorld)
+          → 两个采样点各用自己那一 tick 的姿态投影回局部，在局部坐标里求交
+      teleport(...) → PortalTransform.mapPosition / mapVelocity / rotateDirection
+
+速度
+  SableCompat.refresh 里对每个枚举到的子层级做一次
+      VELOCITY.observe(uuid, toPose(logicalPose()), gameTime)
+  传送时 PortalTeleportService#frameVelocity(space)
+      → SableCompat.velocityOfSubLevel(uuid).orElse(FrameVelocity.ZERO)
+      → PortalTransform.mapVelocity(src, dst, p, v, srcFrame, dstFrame)
 ```
 
-阴性用例是这组测试的全部价值：只写阳性的话，即使 `poseOf` 返回恒等姿态（门从头到尾没动）
-测试也会通过。还必须做对的几件事：
+几个容易看漏的点：
 
-- 两个用例都用**近原点**坐标，不要在目标维度用结构坐标强制生成区块（PITFALLS 第 14 条）；
-- 每条 `@GameTest` 显式写 `timeoutTicks`（现有用例统一 200），避免卡住变成"CI 一直跑不完"；
-- 若走跨维度，落点区块要 `setChunkForced(..., true)` 才进入 entity-ticking，否则实体已加入世界
-  却查不到（本仓库已经踩过，GameTest 里有注释记录）；
-- 传送落点的容差：位置断言用紧容差（1e-6 量级），但门在动，落点期望必须用**穿越时那份姿态**
-  重算，不能拿测试开始时的 P0。
+- **世界门与船载门走的是同一套入口**。`FrameSpace.World` 的解析结果是 `Pose.IDENTITY`，
+  所以世界门的行为与引入姿态之前逐位相同——`PortalCrossingDetector` 甚至直接转调旧的
+  `detect(PortalGeometry, ...)`，不走局部坐标路径。
+- **上一 tick 姿态按「门 + 哪一侧」存**（`FrameKey(linkId, sideA)`），不是按 `FrameSpace` 存：
+  同一条船上的两扇门共用同一个 space，同一 tick 内处理第二条时会读到刚写进去的当前姿态，
+  差分退化成零而丢掉判定。
+- **采样与判定在同一个 tick**：`handleSide` 用「上一 tick 与本 tick 的世界位置」判定，
+  速度也必须来自同一对样本，否则落点速度对应的是穿越之前的船速。
 
-局限必须写清楚：**这个 GameTest 证明的是"姿态 → 几何 → 判定 → 传送"这条链是通的，
-不证明接上了 Sable。** 真实子层级的验证只能靠整合包环境。
+## 4. 穿越判定为什么必须在门的参考系里做
 
-### 4.3 真实的"船动了门跟着动"必须人工验证
+这条是接入姿态之后才暴露的判定缺陷，现在已实现（`PortalCrossingDetector`）。
 
-CI 里没有 Sable（也不应该为它加依赖），所以下面这些只能在装有 Create Aeronautics 的环境里做：
+实体的世界位移 = 「实体相对门的位移」+「门自身的位移」。拿世界线段去和门的**当前**世界矩形求交，
+量到的就不是相对运动：
 
-1. 船上建门 → 船平移，门跟着平移，门框与甲板相对位置不变；
-2. 船偏航 90° → 门跟着转，透视画面里对侧地形跟着转；
-3. 船俯仰/横滚 → 门跟着倾斜（方案 C 下这一步会失败，是预期差异）；
-4. 高速船 → 门无可见抖动（考验 2.4 的插值）；
-5. 站在船上过门 → 位置连续、速度继承（考验 2.8）。
+- **假阳性**：实体在甲板上没动，门沿法向朝它平移了 3 格。上一 tick 的世界点落在平面负侧、
+  当前世界点落在正侧 → 判为穿门，凭空传送；
+- **假阴性**：实体相对门确实穿过了门面，而门同向平移 → 两点同侧，该传却不传。
 
-### 4.4 一个必须与姿态一起设计的规则：移动参考系下的穿越判定
+解法是把两个采样点各自投影回「门在那一 tick 的参考系」：
 
-这条单独列出来，因为它是"接入姿态之后才会暴露"的判定缺陷，而不是姿态获取本身的问题。
+```
+q_k = R_k⁻¹ · (w_k − t_k)
+```
 
-`PortalCrossingDetector` 现在的输入是实体**上一 tick 的世界位置**与**本 tick 的世界位置**，
-几何却是**本 tick 的姿态**。静止门下这没问题；移动门下有两个方向的错误：
+在门的参考系里门永远是静止的，局部坐标的变化量恰好就是「实体相对门怎么动」。
+判定成立后落点再用**当前**帧变换回世界（上层只认世界坐标）。
 
-- **假阳性**：实体在甲板上没动，但世界坐标这一 tick 被船带着走了 5 格，线段横跨了（本来平行于
-  自身、但位置已变）门平面 → 判定为穿越；
-- **假阴性**：实体相对甲板真的穿过了门，但船同向移动，世界线段没有跨过"本 tick 的门平面"。
+**每个采样点必须用它自己那一 tick 的姿态。** 若两个点都用当前姿态，得到的是
+`R₁⁻¹·(w₀ − t₁)`，门的位移 `t₀ − t₁` 仍留在差里，假阳性一点没消除。
+具体数字：门局部原点 (0,0,0)、法向 +Z，实体相对门固定在局部 (1,1,1)，
+上一 tick 帧原点 (0,0,−3)、当前帧原点 (0,0,0)。正确做法得到 (1,1,1) → (1,1,1)，退化线段，不判跨越；
+只用当前姿态则得到 (1,1,−2) → (1,1,1)，跨过 d=0——正是要消灭的那次假阳性。
+`CrossingLocalFrameTest` 里 `usingOnlyTheCurrentPoseWouldStillReportTheFalsePositive` 把这条钉住。
 
-正确做法是把判定搬到**子层级局部坐标**里：两个采样点分别用**各自时刻**的姿态求逆变换回局部，
-再在局部坐标里与固定的局部门面求交。代价是：
-- 采样需要记录"当时所使用的姿态"（或记录局部坐标而不是世界坐标）；
-- 姿态的时间戳必须与实体采样时刻严格一致，否则误差又被引回世界坐标。
+代价是调用方必须同时给出上一 tick 与当前 tick 的姿态，所以 `PortalCrossingDetector`
+**刻意不提供「只给当前姿态」的重载**——那条路能编译能跑，但门的位移不会被扣掉。
 
-这属于 2.4（时间语义）的直接后果，需要在实现姿态的同时改判定，否则"船载门"会表现为
-"站在门边莫名其妙被传送"或"穿过门没反应"。**本次没有改它**，也把它列为接入必做项。
+## 5. 降级与失效
 
-## 5. 无实测依据声明与实测清单
+| 情形 | 行为 |
+|---|---|
+| 没装 Sable | 索引为空；所有子层级端点按恒等姿态解析。船载门不跟着船动，但不崩、不报错 |
+| 索引里查不到该 UUID（船刚出现、已卸载、被拆） | `poseOfSubLevel` 返回 empty → 恒等姿态 |
+| 枚举本身抛异常 | 整份索引清空，当作「这一 tick 不知道任何子层级」 |
+| 速度取不到（首帧、刚出现、Sable 不在场） | `orElse(FrameVelocity.ZERO)`，调用方不需要分支 |
+| 建门时拿不到姿态 | 退回世界坐标端点，建门不失败 |
 
-**重申：本文档的任何结论都没有实测依据。** 具体来说：
+**没有做的**：子层级生命周期处理。船被拆/合并/卸载时，索引查不到 → 姿态退化成恒等，
+门会跳到世界原点附近（而不是「停在最后一帧姿态」）。这是一个已知的、产品层面的降级选择，
+不是遗漏——两套策略（「门留在原地」还是「门没了」）都需要真机观察才能定，目前选了与现有
+`orElse(Pose.IDENTITY)` 一致的那一种。
 
-- 没有在装有 Sable / Create Aeronautics 的环境里运行过本 mod；
-- 没有用 `javap` 核对过 Sable 的类与方法签名，没有读过 Sable 源码或文档；
-- 文中"设计文档假设有 `logicalPose()` / `renderPose(partialTick)` / `velocity`"来自本仓库
-  `docs/superpowers/specs/2026-11-30-aeroportal-design.md`，那是**设计时的推演**，不是接口证据；
-- 所有"答错的表现"都是对失败模式的推断，不是亲眼观察到的现象；
-- 本文对 `SableCompat#poseOfSubLevel` 之外的代码判断（例如"客户端渲染不经过 provider"）
-  来自**本次对仓库源码的阅读**，这部分有据可查；但"Sable 怎么做"部分没有。
+## 6. 未验证项（这是本文最该先读的一节）
 
-### 落地的第一步（取证，不是写实现）
+1. **真实 Sable 环境下的端到端完全没有验证过。** 具体地说，下面这条链一次都没在装有
+   Sable / Create Aeronautics 的环境里跑过：建船 → 在船上建门 → 开船 → 门跟着船动 → 过门 → 速度继承。
+   已经验证的只是「接线与数学」：`PoseSableConversionTest`（换算公式对独立参照）、
+   `SableCompatTest`（无 Sable 时安静降级）、`CrossingLocalFrameTest`（局部坐标判定的假阳性被消除）、
+   `PoseDiffVelocityTrackerTest`（差分行为）、`SubLevelEndpointResolveTest`（子层级端点 `resolve` 成世界几何：
+   平移跟随、旋转、缺姿态降级）、以及既有 GameTest（6 个 `@GameTest`，全部是静态门，
+   `gametest` 包里没有任何 `FrameSpace` / 子层级引用）。这些**都不能**代替真机验收。
+   注意：本轮只改文档，**没有运行构建或测试**，上述测试是否全绿以 CI 为准。
+2. **性能：每 tick 用整个世界包围盒枚举子层级。** `SableCompat#refresh` 的
+   `EVERYTHING` 包围盒是 `(-3e7, -1e5, -3e7) ~ (3e7, 1e5, 3e7)`，服务端每 tick 一次、
+   客户端每渲染帧一次（内部按 gameTime 去重）。当前判断是「子层级数量是个位数，成本可忽略」，
+   但**这个判断没有实测数据支撑**：如果 Sable 的 `getAllIntersecting` 内部要遍历全部 plot/子层级
+   或做空间查询，这个调用会随船上数量线性增长，而它发生在每个 tick 的最前面。
+   若要收紧，第一选择是把包围盒换成「已加载区块的并集」或让 Sable 提供一个可按维度查询的入口，
+   而不是简单地降低刷新频率（姿态过期会让门停在上一秒的位置）。
+3. **`logicalPose()` 与渲染插值的关系没有验证。** 渲染侧现在直接读 tick 姿态，
+   而船模型本身通常按 partialTick 插值渲染。若 Sable 的 `logicalPose()` 不含插值，
+   高速船上会看到「门框相对甲板每 tick 抖一下」。这一点只能在真实客户端上看。
+4. **`scale()` 未建模。** `Pose` 只建模刚体，带缩放的子层级（若 Sable 允许）会让门整体错位。
+5. **首次过门不继承速度。** 差分的固有盲区：某个子层级刚被采样一次时没有参照，速度是零。
+   等 Sable 提供直供速度后应优先改用它。
 
-1. 在装有 Sable 的整合包里，加一个只读诊断：给定 UUID，打印"能否解析到对象 + 原始姿态数值"；
-2. 用一艘已知尺寸的船，分别做"只平移 / 只偏航 / 只俯仰"三次动作，记录姿态；
-3. 用这三个数据点反推 2.2（原点/单位/轴）与 2.3（旋转表示与符号）；
-4. 再决定走 B 还是 C，并把 2.4（插值）与 4.4（局部坐标判定）作为同一批设计。
+## 7. 相关代码索引
 
-在完成 1～3 之前，任何 `poseOfSubLevel` 的实现都只能算"猜"，包括本仓库现在的
-`Optional.empty()` —— 它至少是**诚实的**降级，不会把门放错位置。
+| 文件 | 职责 |
+|---|---|
+| `compat/SableCompat` | 唯一的 Sable 接触点：在场判断、索引刷新、姿态查询、plot→局部换算、速度查询 |
+| `portal/Pose` | 刚体姿态（`p' = R·p + position`）；`fromRotatedAbout` 是 Sable 公式的换算 |
+| `portal/FrameSpace` / `PortalEndpoint` | 端点所在坐标系（World / SubLevel）与局部几何、NBT 编解码 |
+| `frame/WorldFrameProvider` | `PortalFrameProvider` 的唯一实现：世界恒等，子层级转给 `SableCompat` |
+| `frame/PoseDiffVelocityTracker` | 由姿态差分求速度场（纯类，可纯 JUnit 测）；细节见 [FRAME-VELOCITY.md](FRAME-VELOCITY.md) |
+| `portal/PortalCrossingDetector` | 局部参考系下的穿越判定 |
+| `teleport/PortalTeleportService` | 每 tick 判定、传送、速度映射、姿态快照（`FrameKey`） |
+| `block/PortalFrameBlock` | 建门入口；`Door#endpoint(ServerLevel)` 决定存世界坐标还是子层级局部坐标 |

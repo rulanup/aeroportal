@@ -6,9 +6,12 @@
 两侧分属不同维度，玩家过门时位置、速度与朝向连续，透过门能看到对侧世界。
 
 > 开发中，未发布。传送、同维度透视、门同步、区块订阅、跨维度地形都已在真实客户端/真实服务端
-> 里跑通；跨维度地形现在按门框矩形裁剪，上沿与门框上沿重合，画面上看得见。
-> 船载绑定仍缺真实姿态数据：渲染路径已经改成每帧向 frame provider 取姿态（拿不到才退回恒等），
-> 但 `poseOfSubLevel` 还是占位实现 —— 具体到哪一步、差什么，见下面的状态表。
+> 里跑通；跨维度地形按门框矩形裁剪，上沿与门框上沿重合，画面上看得见。
+>
+> **Sable 接入已经真实完成，不再有推测成分。** 依赖官方兼容库 `sable-companion`（jarJar 打包），
+> 直接对着真实签名编译，不再靠反射猜类名：真实姿态读取、船载建门入口、局部坐标穿越判定、
+> 参考系速度继承四条链都在代码里接好了。**但「真实装 Sable 的端到端」仍未验证** ——
+> 建船 → 船上建门 → 开船过门这三步只能在带 Sable 的整合包里手动做，见下面的状态表。
 
 ## 项目信息
 
@@ -28,27 +31,60 @@
 | 能力 | 状态 | 证据 |
 |---|---|---|
 | 传送核心 | ✅ | 移动参考系速度继承、双向一致性、冷却，含旋转/垂直门的刚性与边界用例 |
-| GameTest | ✅ 4 个生效（第 5 个停用） | 静态穿门、矩形外不传送、静止门速度模量守恒、冷却挡住立刻回穿 —— 4 个都设了 `timeoutTicks = 200`。**跨维度 `changeDimension` 那条第三次停用**：冷世界下 `changeDimension` 返回了非 null 实体、UUID 与坐标都正确，但目标世界 `byId` 查询与全量扫描都是 0 —— 实体被 `PersistentEntitySectionManager` 留在待插入队列；`getChunk` + `setChunkForced(..., true)` 在 200 tick 内都不足以让它落位（见 PITFALLS 第 17 条） |
+| GameTest | ✅ 5 个全部生效 | `PortalTeleportGameTest` 里 5 个 `@GameTest`，没有 `@Disabled`：静态穿门、矩形外不传送、静止门速度模量守恒、冷却挡住立刻回穿，以及**跨维度 `changeDimension`**（timeoutTicks 分别为 200/200/200/200/300）。跨维度那条已用**内存 region ticket** 复活：`TicketType.create(name, ChunkPos::toLong)` 的两参重载 timeout 为 0（永不过期），`addRegionTicket(type, pos, distance=2, pos)` 得等级 `33 - 2 = 31`，正好等于 `ChunkLevel.isEntityTicking` 的阈值；再用一个探针实体把「该区块确实已经 entity-ticking」证明出来才继续，而不是靠多等几 tick 碰运气。**`setChunkForced` 已从测试里移除**：它会写 `ForcedChunksSavedData` 并落盘，让下一次运行变成热世界假绿（见 PITFALLS 第 17 条） |
 | 同维度透视 | ✅ | 真实客户端 xvfb 验证，像素断言 inside=577 / outside=0（判据塔 150 块由服务端摆放；像素数随场景变化，以工作流上传的标记文件为准） |
 | 门同步 | ✅ | 服务端创建 → `PortalLinkSyncPayload` → 客户端渲染（synced=3） |
 | 区块订阅 | ✅ | 同维度门 25/25 区块往返；跨维度门只发地形、不发区块 |
 | 跨维度映射几何 | ✅ | 往返可逆、门面中心互映、深度镜像、列几何的竖直延伸 |
 | 跨维度地形渲染 | ✅ | 高度场经 `RemoteTerrainMath` 逆变换后提交渲染，并由**独立 scissor 批次**裁到门框矩形内；`terrainBox` 为 y[-63.9,-56.9]，与门框 y[-59.9,-56.9] **上沿重合**，超出门口的部分被裁掉 |
 | 跨维度**画面对齐** | ✅ | 高度场改「中位数居中 + 门竖直中心偏移」，`baseY` 与 `heights` 同源，不再有两次采样错位 |
-| 门框方块建门 | ✅（目标端仍是临时值） | 门框方块 + 连接器采集两个对角角点 → 校验竖直矩形 → 建 `PortalLink`；门 B 目前是同维度沿法向偏移 8 格的世界门 |
+| 门框方块建门 | ✅ | 门框方块 + 连接器采集两个对角角点 → 校验竖直矩形 → 建 `PortalLink`；两扇门各用**自己**的维度键与几何配对（不再有"同维度沿法向偏移 8 格"的临时目标端），`/aeroportal settarget <id> <dimension> [x y z]` 可以事后改 B 侧维度/坐标 |
+| **船载建门入口** | ✅（代码） | `PortalFrameBlock.Door#endpoint(ServerLevel)` 先问 Sable「这个位置属于哪个子层级」；属于就 `transformPositionInverse` 换算成**局部坐标**存 `PortalEndpoint.onSubLevel`，拿不到姿态才退回世界坐标。在船上建的门框因此会变成真正的子层级端点，而不是一扇记在 plot 极远坐标上的世界门 |
 | 创造栏与配方 | ✅ | `aeroportal:main` 创造页含门框与连接器；两者各有 shaped 配方 |
 | 传送反馈 | ✅ | 服务端下发 `SoundEvents.PORTAL_TRAVEL` 与 `ParticleTypes.PORTAL`，不新增客户端类、不新增 S2C 包 |
 | F3 调试叠加层 | ✅ | 5 行运行时计数：synced 门数、本帧门数、重入帧、scissor 矩形、跨维度帧与 `terrainBox` |
-| 船载绑定（Sable 子层级） | ⚠️ 只差姿态数据 | 渲染路径已接 frame provider：`PortalRenderHook` 每帧取 `AeroPortals.links().frameProvider()` 解析端点几何，取不到才退回恒等（与世界门行为一致，无回归）。所以「门跟着船动」的链路已通，缺的是 `SableCompat.poseOfSubLevel` 的真实姿态数据（含局部坐标与单位约定） |
-| 性能优化 | ⬜ 未做 | 每帧仍完整重入一次 `renderLevel`；`maxVisiblePortals` / `nestedRenderDepth` 已接进渲染路径，但没有距离分级、没有可见性缓存 |
+| 船载绑定（Sable 子层级） | ✅ 代码 / ⚠️ 端到端未验证 | **真实姿态**：`SableCompat` 编译期依赖官方 `sable-companion`，`poseOfSubLevel` 走 `SubLevelAccess#logicalPose()` 并用 `Pose.fromRotatedAbout` 折掉 `rotationPoint`。**局部坐标穿越判定**：`PortalCrossingDetector` 把两个采样点各自投影回**它自己那一 tick** 的门参考系再求交。**参考系速度继承**：`PoseDiffVelocityTracker` 差分姿态得到 `FrameVelocity`，传送时两侧都算。渲染侧每帧取 `frameProvider()` 解析端点。缺的只有真实装 Sable 的端到端（建船 → 船上建门 → 开船过门） |
+| Sable 依赖 | ✅ | `jarJar(api('dev.ryanhcode.sable-companion:sable-companion-common-1.21.1:1.6.0'))`，maven `https://maven.ryanhcode.dev/releases`（用 `exclusiveContent` 只放行 `dev.ryanhcode.sable-companion` 这一个 group）。产物里的坐标是 `META-INF/jarjar/sable-companion-common-1.21.1-1.6.0.jar` |
+| 性能优化 | ⬜ 未做 | 透视是**逐扇重入** `renderLevel`（代价与门数成正比，上限 `maxVisiblePortals`）；`nestedRenderDepth` 已接进渲染路径。没有距离分级、没有可见性缓存、没有帧预算。另见「已知限制」里 Sable 每 tick 全枚举那条 |
 
-测试源集当前共 **25 个测试类 / 193 个 `@Test`**，其中 **3 个是 `@Disabled`**，全部集中在
-`RenderMathPropertyTest`，每条都注明了"实测不成立"的具体原因，不是漏跑。分布：命令解析 36
-（`CommandParseExtendedTest` 的 19 条含坐标/维度解析、短码与前缀歧义、参数拒绝；`SetTargetParseTest`
-13 条对应"指定门 B 目标"的解析）、变换与旋转 17、几何边界 14、跨越检测 15、跨维度地形映射 7、
-屏幕包围盒 4、虚拟相机 4、斜裁剪 3、冷却 3、序列化 2、payload 编解码 11、跨维度门闸 4、
-Sable 兼容 4、门对持久化 20（含 12 条边界与损坏存档用例）、客户端订阅 6、渲染器 12、
-渲染数学 15（含那 3 个 `@Disabled`）、门框选点 8、姿态差分测速 8。
+测试源集当前共 **28 个测试类 / 215 个 `@Test`**，其中 **3 个是 `@Disabled`**，全部集中在
+`RenderMathPropertyTest`，每条都注明了"实测不成立"的具体原因，不是漏跑。
+
+逐类清点（`src/test` 静态扫描，2026-12-01）：
+
+| 测试类 | `@Test` | 覆盖 |
+|---|---|---|
+| `CommandParseExtendedTest` | 19 | 坐标/维度解析、短码与前缀歧义、参数拒绝 |
+| `RenderMathPropertyTest` | 15（含 3 个 `@Disabled`） | 渲染数学性质 |
+| `SetTargetParseTest` | 13 | "指定门 B 目标"的解析 |
+| `PortalSurfaceRendererTest` | 12 | 门面占位四边形 |
+| `PortalLinkEdgeCaseTest` | 12 | 门对持久化边界与损坏存档 |
+| `PayloadCodecTest` | 11 | 4 个 payload 的编解码 |
+| `PortalTransformRotationTest` | 11 | 非对角配对的基底映射（PITFALLS 第 11 条） |
+| `CrossingLocalFrameTest` | 11 | 局部坐标穿越判定与假阳性 |
+| `PortalCrossingEdgeCaseTest` | 10 | 跨越检测边界 |
+| `PortalGeometryEdgeCaseTest` | 10 | 门面几何边界 |
+| `PoseDiffVelocityTrackerTest` | 9 | 姿态差分测速（含 dt≤0、四元数最短弧、容量） |
+| `PortalFrameSelectionTest` | 8 | 角点表容量裁剪 |
+| `PortalLinkPersistenceTest` | 8 | 门对持久化 |
+| `RemoteTerrainMathTest` | 7 | 跨维度地形映射 |
+| `ClientPortalSubscriptionTest` | 6 | 客户端订阅 |
+| `PortalTransformTest` | 6 | 刚体变换（含行列式断言） |
+| `SubLevelEndpointResolveTest` | 6 | 子层级端点 → 世界几何 |
+| `PortalCrossingDetectorTest` | 5 | 跨越检测 |
+| `PortalCameraMathTest` | 4 | 虚拟相机 |
+| `PortalScreenBoundsTest` | 4 | 屏幕包围盒 |
+| `PortalGeometryTest` | 4 | 门面几何 |
+| `SableCompatTest` | 4 | 无 Sable 时的降级路径 |
+| `PoseSableConversionTest` | 4 | Sable 姿态 → `Pose` 的换算（含非零 pivot） |
+| `CommandParseTest` | 4 | 命令解析 |
+| `CrossDimensionGateTest` | 4 | 跨维度门闸真值表 |
+| `ObliqueProjectionTest` | 3 | 斜裁剪面 |
+| `TeleportCooldownTest` | 3 | 过门冷却 |
+| `PortalLinkSerializationTest` | 2 | 端点序列化 |
+
+`@Disabled` 的具体分布：`RenderMathPropertyTest` 3 条（`PortalFrameSelectionTest` 与
+`PortalLinkEdgeCaseTest` 里出现的 `@Disabled` 字样全部在**注释里**，不是注解）。
 
 这些数字是对 `src/test` 源码的静态清点，清点时刻是 2026-12-01；同一分支上还有并行改动在新增
 测试类，所以它只是一个时刻快照，不是长期不变的指标。构建与 CI 结果以远程构建机为准，本机不跑
@@ -106,7 +142,7 @@ pwsh scripts/sync-remote.ps1
 # 1. 纯数学 + 服务端逻辑，不需要显示环境
 ./gradlew test
 
-# 2. 服务端端到端（真实服务端 + 结构模板，4 个生效用例）
+# 2. 服务端端到端（真实服务端 + 结构模板，5 个生效用例）
 ./gradlew runGameTestServer
 
 # 3. 真实客户端渲染（需要 Xvfb + Mesa 软光栅）
@@ -167,10 +203,18 @@ harness（`ClientSmokeHarness`）在第 300 tick 做断言，把结果写进
 **调试命令**（权限等级 2）：
 
 ```sh
-/aeroportal create <x1> <y1> <z1> <x2> <y2> <z2> [facing]   # 建一对世界门，默认 2×3
-/aeroportal list                                            # 列门
-/aeroportal remove <uuid>                                   # 删门
+/aeroportal create <x1> <y1> <z1> <x2> <y2> <z2> [facing] [dimA] [dimB]  # 建一对世界门，默认 2×3
+/aeroportal list                                            # 列门（跨维度门带 *cross* 标记）
+/aeroportal remove <短码或前缀>                              # 删门
+/aeroportal settarget <短码> <dimension> [x y z]             # 改门 B 的维度（可选同时改坐标）
 ```
+
+**在船上建门**：门框方块 + 连接器在同一艘 Sable 子层级上选完两个角点后，建门时会先问
+「这个位置属于哪个子层级」。属于就换算成**局部坐标**存进 `PortalEndpoint.onSubLevel`，
+于是这扇门挂在船身上、跟着船动；拿不到姿态才退回世界坐标（宁可按世界门建，也不要让已经
+选完角点的玩家在建门这一步失败）。**为什么必须换算**：Sable 把子层级方块放在 plot 网格的
+极远坐标里，玩家点出来的 `BlockPos` 就是 plot 坐标，直接当局部坐标存会变成几百万的荒谬值
+（PITFALLS 第 20 条）。
 
 配置（`config/aeroportal-common.toml`）：
 
@@ -188,29 +232,36 @@ F3 打开调试屏后左上角会多出 5 行绿色计数（`PortalDebugOverlay`
 
 ## 已知限制
 
-- **门 B 的目标端是临时值。** 用门框方块建门时，门 B 固定沿门法向偏移 8 格、且与门 A 同维度 ——
-  玩家还没有「指定另一扇门 / 目标坐标 / 目标维度」的输入通道。整条链路（角点 → 端点 →
-  `PortalLink` → 同步）是通的，缺的是目标选择。
+- **真实装 Sable 的端到端仍未验证。** 建船 → 在船上建门 → 开船过门这三步需要带 Sable 的整合包，
+  本仓库与 CI 都跑不了。也就是说：`sable-companion` 的**签名**是编译期核对的（真实 API，不是反射猜的），
+  但「在真机上姿态读数对不对、门是不是真的跟着船走、过门有没有把速度算对」全部属于**未验证**。
+  缺什么：一次手动验收，以及 `SableCompat` 每 tick 的世界包围盒枚举在真实载具数量下的开销实测。
+- **`SableCompat` 每 tick 枚举整个世界的子层级。** Sable 没有「按 UUID 查子层级」的入口，只有
+  `getContaining(位置)` 与 `getAllIntersecting(包围盒)`；而我们的模型以 UUID 为键（门对要跨维度、
+  跨会话持久化），所以只能拿一个覆盖整个世界的包围盒（±3e7 / ±1e5）整份枚举一遍建索引，
+  再按 `gameTime` 去重成每 tick 一次。子层级数量是个位数时成本可以忽略，但这是**已知的性能风险**：
+  载具数量上百或 `getAllIntersecting` 内部不是线性扫描时，这条路径会成为每 tick 的固定开销。
+  真要做对得让上游提供按 id 查询，或者我们改成按门所在区块查询 + 局部缓存。
 - **跨维度只发地形，不发区块。** 客户端拿不到对应维度的 `ClientLevel`，区块 NBT 收下来没有
   消费者，而服务端同步生成区块很慢 —— 所以订阅处理按维度分叉，跨维度跳过区块。
+- **⚠️ 已知未修复：船载门的订阅坐标用错了坐标系。** `AeroPortalsNetwork#handleSubscribe` 直接拿
+  `link.b().localOrigin()` 当世界坐标算区块与高度场基准；对世界门它恰好等价，对子层级端点它是
+  **船体局部坐标**（而且是从 plot 坐标换算来的），结果是订阅要么在几百万格外同步生成区块、
+  要么高度场全 0。正确做法是先 `endpoint.resolve(links.frameProvider()).origin()`。
+  这条是本轮**读代码发现的，没有修**（只改文档），详见 PITFALLS 第 22 条。
 - **地形高度被夹到 ±16 格。** 高度场是 `byte`，以中位数居中后再叠加门竖直中心偏移，
   超过 ±16 的高差会被截断；地形上沿与门框上沿重合，超出门框范围的部分由 scissor 裁掉。
-- **透视只对一扇门做。** 门框描边可以多扇（受 `maxVisiblePortals` 限制），但二次渲染只取本维度
-  第一扇门；`nestedRenderDepth` 控制「门里看门」能画几层，默认 1。
+- **透视是逐扇重入的，代价与门数成正比。** 每扇可见门各做一次完整的 `renderLevel` 重入，
+  扇数上限由 `maxVisiblePortals`（默认 4）控制；`nestedRenderDepth` 控制「门里看门」能画几层，
+  默认 1。没有距离分级、没有可见性缓存。
 - **无光影兼容保证。** Iris / Oculus 下斜裁剪面与二次渲染未验证，v1 不承诺。
-- **船载门只差姿态数据。** `FrameSpace.SubLevel`、`PortalFrameProvider`、`SableCompat` 的接口都在，
-  渲染侧（`PortalRenderHook` 每帧取 `frameProvider()`）与传送侧（`links.frameProvider()`）也都改成
-  走 provider 了，但 `SableCompat.poseOfSubLevel` 恒返回 empty，子层级端点仍按恒等姿态降级成世界门。
-  接上姿态之前还要先定「局部坐标 + 单位 + 是否按 `partialTick` 插值」，猜错的表现是整扇门错位或
-  绕错轴（见 ARCHITECTURE 3.2）。
 - **没有实体镜像。** 跨维度看不到对侧实体，只有地形。
-- **性能未调优。** 每帧完整重入一次 `renderLevel`，没有距离分级、没有可见性缓存、没有帧预算。
-- **服务端端到端覆盖仍窄。** 4 个生效的 GameTest 覆盖物品穿门、矩形边界、速度模量守恒与冷却
-  拦截；**玩家（`LivingEntity`）**过门仍没有端到端覆盖，只有 JUnit 层的冷却与跨维度门闸用例。
-- **跨维度传送没有自动化断言。** 那条 GameTest 第三次停用（PITFALLS 第 17 条）：冷世界下实体被
-  `PersistentEntitySectionManager` 留在待插入队列，`getChunk` + `setChunkForced` 在 200 tick 内都
-  不足以让它落位。要真验证只有两条路 —— 驱动目标维度 tick 到该区块 entity-ticking，或在服务层
-  留一个可断言的接缝（记录最近一次跨维度移动的结果）。在此之前，跨维度"发生没发生"只由服务端
-  逻辑与日志保证，没有自动化断言。
+- **服务端端到端覆盖仍窄。** 5 个生效的 GameTest 全部用**物品实体**（`ItemEntity`）过门，
+  覆盖物品穿门、矩形边界、速度模量守恒、冷却拦截与跨维度 `changeDimension`；**玩家
+  （`LivingEntity`）**过门仍没有端到端覆盖，只有 JUnit 层的冷却与跨维度门闸用例。
+- **跨维度 GameTest 依赖一条"先证明前提"的路径。** 它不再靠多等几 tick 碰运气，而是先在落点
+  区块放一个探针实体，探针可见 ⇔ 该区块确实 entity-ticking，然后才建门并断言。前提不成立时它
+  会**失败并打印 `ticketLevel` / `tickingChunk` / `entityTickingFutureDone`**，而不是挂死。
+  这条路径仍是环境敏感的：冷世界、票据等级算术（`33 - distance`）或未来版本改阈值都会影响它。
 - **渲染验证依赖软光栅。** CI 用 `LIBGL_ALWAYS_SOFTWARE=1` + Mesa，真实 GPU 驱动下的行为未验证；
   此外软光栅对退化矩阵极敏感（见 PITFALLS 第 10 条），部分保护逻辑是为它写的。

@@ -39,7 +39,16 @@ public final class SableCompat {
     private static final BoundingBox3d EVERYTHING =
             new BoundingBox3d(-3.0e7, -1.0e5, -3.0e7, 3.0e7, 1.0e5, 3.0e7);
 
-    private static final Map<UUID, SubLevelAccess> CACHE = new HashMap<>();
+    /**
+     * 索引与速度缓存必须线程安全。
+     *
+     * <p>两个刷新点分别跑在**服务端线程**（{@code AeroPortals#onServerTick}）与
+     * **渲染线程**（{@code PortalRenderHook#onRenderLevel}）；单机集成服务器上两者同时存在，
+     * 会并发读写同一份状态。用 ConcurrentHashMap 而不是在调用点加锁：
+     * 这里是纯查询热点，锁会把渲染帧和服务端 tick 串起来。
+     */
+    private static final java.util.concurrent.ConcurrentMap<UUID, SubLevelAccess> CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * 把姿态采样喂给它，就能得到参考系速度。
@@ -49,8 +58,19 @@ public final class SableCompat {
      */
     private static final PoseDiffVelocityTracker VELOCITY = new PoseDiffVelocityTracker();
 
-    /** 上次刷新时的游戏时间；用以把刷新限制到每 tick 一次。 */
-    private static long refreshedAt = Long.MIN_VALUE;
+    /**
+     * 每个调用方上次刷新的 tick。
+     *
+     * <p>为什么按调用方分开记：服务端用 {@code getTickCount()}、客户端用 {@code level.getGameTime()}，
+     * 两个计数器彼此独立。共用一个去重键的话，在单机集成服务器上两边几乎永远不会相等，
+     * 等于去重完全失效——每帧都整份枚举一次。
+     */
+    private static final java.util.concurrent.ConcurrentMap<String, Long> REFRESHED_AT =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 两个刷新点的名字，用作 {@link #REFRESHED_AT} 的键。 */
+    private static final String CLIENT = "client";
+    private static final String SERVER = "server";
 
     private SableCompat() {
     }
@@ -76,10 +96,14 @@ public final class SableCompat {
      * （客户端渲染帧、服务端 tick）。
      */
     public static void refresh(Level level, long gameTime) {
-        if (level == null || gameTime == refreshedAt) {
+        if (level == null) {
             return;
         }
-        refreshedAt = gameTime;
+        String side = level.isClientSide() ? CLIENT : SERVER;
+        if (Long.valueOf(gameTime).equals(REFRESHED_AT.get(side))) {
+            return;
+        }
+        REFRESHED_AT.put(side, gameTime);
         if (!isAvailable()) {
             CACHE.clear();
             return;
@@ -105,6 +129,11 @@ public final class SableCompat {
      * @return 索引里没有该 UUID、或 Sable 不在场时返回 empty（上层按恒等姿态处理）
      */
     public static Optional<Pose> poseOfSubLevel(UUID subLevelId) {
+        // ConcurrentHashMap 不接受 null 键（HashMap 接受），这里必须显式挡一下：
+        // 端点 id 可能来自损坏的存档，渲染/传送路径不该因此抛异常。
+        if (subLevelId == null) {
+            return Optional.empty();
+        }
         SubLevelAccess access = CACHE.get(subLevelId);
         if (access == null) {
             return Optional.empty();

@@ -67,10 +67,15 @@ public final class AeroPortalsNetwork {
         if (target == null) {
             return;
         }
-        // 目标端点的中心位置
+        // 目标端点的中心位置。
+        // 必须 resolve 成**世界几何**再取区块：localOrigin 是端点自己坐标系里的值，
+        // 对世界门恰好等价，但对船载门（SubLevel）它是船体局部坐标——
+        // 直接拿它算 ChunkPos 会去几百万格外找区块，高度场也会全 0。
         var endpoint = link.b();
-        var origin = endpoint.localOrigin();
-        ChunkPos center = new ChunkPos((int) (origin.x / 16.0), (int) (origin.z / 16.0));
+        var origin = endpoint.resolve(links.frameProvider()).origin();
+        ChunkPos center = new ChunkPos(
+                net.minecraft.util.Mth.floor(origin.x) >> 4,
+                net.minecraft.util.Mth.floor(origin.z) >> 4);
         int radius = Math.max(1, Math.min(16, payload.radiusChunks()));
         // 跨维度时客户端没有对应的 ClientLevel，区块 NBT 收下来也用不上；
         // 而且生成目标维度区块是同步的、很慢，只会拖长整条链路。跨维度只发地形。
