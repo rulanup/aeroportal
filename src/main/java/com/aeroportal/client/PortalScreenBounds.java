@@ -1,6 +1,8 @@
 package com.aeroportal.client;
 
 import com.aeroportal.portal.PortalGeometry;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
@@ -13,11 +15,19 @@ import org.joml.Vector4f;
  * <p><b>不要用渲染事件里的 model-view 矩阵</b>：那个矩阵在 stage 事件里的语义不保证是
  * "世界 → 视图"，实测用它算出来的 w 全是负的（包围盒恒为空）。这里用相机位置与朝向
  * 自己构造视图变换，语义确定、可单测。
+ *
+ * <p><b>斜门</b>（任意平面）下两个角可能落到近平面之后（w ≤ 0）：直接除会得到反向甚至无穷大的 NDC，
+ * 整个包围盒就废了。旧实现遇到这种角直接放弃（返回空 → 调用方退回屏幕中央的兜底矩形，
+ * 门里画面就画在错误的位置）。现在按多边形把矩形裁到 {@code w >= ε} 的一侧再取包围盒，
+ * 剩下的部分仍然能给出正确的屏幕范围。
  */
 public final class PortalScreenBounds {
 
     public record Bounds(int x, int y, int width, int height) {
     }
+
+    /** 近平面阈值：w 比它还小的点在相机后面（或正落在相机平面上），不能直接做齐次除法。 */
+    private static final float NEAR_W_EPSILON = 1e-6f;
 
     private PortalScreenBounds() {
     }
@@ -28,22 +38,29 @@ public final class PortalScreenBounds {
         Matrix4f view = new Matrix4f().rotation(new Quaternionf(cameraRotation).conjugate());
         Matrix4f viewProjection = new Matrix4f(projection).mul(view);
 
-        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE;
-        double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
-
+        // 四个角必须按矩形**边界顺序**排（左下 → 右下 → 右上 → 左上）：
+        // 裁剪是按多边形的边逐条走的，顺序错（比如 00/10/01/11 这种对角顺序）会裁出自交的形状。
+        Vector4f[] corners = new Vector4f[4];
         for (int i = 0; i < 4; i++) {
-            double u = (i & 1) == 0 ? 0.0 : portal.width();
-            double v = (i & 2) == 0 ? 0.0 : portal.height();
+            double u = (i == 1 || i == 2) ? portal.width() : 0.0;
+            double v = (i >= 2) ? portal.height() : 0.0;
             Vector3d corner = new Vector3d(portal.origin())
                     .fma(u, portal.axisW())
                     .fma(v, portal.axisH())
                     .sub(cameraPos);
-
-            Vector4f clip = viewProjection.transform(new Vector4f(
+            corners[i] = viewProjection.transform(new Vector4f(
                     (float) corner.x, (float) corner.y, (float) corner.z, 1.0f));
-            if (clip.w <= 1e-6f) {
-                return Optional.empty();
-            }
+        }
+
+        List<Vector4f> polygon = clipAgainstNearPlane(corners);
+        if (polygon.isEmpty()) {
+            // 整面矩形都在相机背后：语义上就是"这扇门看不见"，交给调用方决定兜底
+            return Optional.empty();
+        }
+
+        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE;
+        double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
+        for (Vector4f clip : polygon) {
             double ndcX = clip.x / clip.w;
             double ndcY = clip.y / clip.w;
             minX = Math.min(minX, ndcX);
@@ -66,5 +83,29 @@ public final class PortalScreenBounds {
             return Optional.empty();
         }
         return Optional.of(new Bounds(x0, y0, x1 - x0, y1 - y0));
+    }
+
+    /**
+     * Sutherland–Hodgman：把矩形裁到 {@code w >= NEAR_W_EPSILON} 的一侧。
+     *
+     * <p>用 {@code w} 而不是真正的近平面对 {@code -w <= z} 做裁剪，是因为后面只做齐次除法：
+     * 只要 w 足够大，除法就不会炸；多留下来的那一小片会被屏幕范围夹住，不影响正确性。
+     */
+    private static List<Vector4f> clipAgainstNearPlane(Vector4f[] corners) {
+        List<Vector4f> output = new ArrayList<>(corners.length + 2);
+        for (int i = 0; i < corners.length; i++) {
+            Vector4f current = corners[i];
+            Vector4f next = corners[(i + 1) % corners.length];
+            boolean currentInside = current.w >= NEAR_W_EPSILON;
+            boolean nextInside = next.w >= NEAR_W_EPSILON;
+            if (currentInside) {
+                output.add(current);
+            }
+            if (currentInside != nextInside) {
+                float t = (NEAR_W_EPSILON - current.w) / (next.w - current.w);
+                output.add(new Vector4f(current).lerp(next, t));
+            }
+        }
+        return output;
     }
 }

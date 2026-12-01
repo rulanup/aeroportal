@@ -38,12 +38,16 @@ public final class PortalDebugOverlay {
     private static final int LINE_HEIGHT = 10;
 
     /**
-     * 6 行：前 5 行是渲染管线计数，第 6 行是 Sable 速度来源计数。
+     * 7 行：前 5 行是渲染管线计数，第 6 行是 Sable 速度来源计数，
+     * 第 7 行是虚拟相机姿态（含 roll 是否真的写进了 Camera）。
      *
      * <p>速度那一行单独占一行、而不是挤进已有行里：它回答的是另一个问题
      * （「速度是怎么取到的」而不是「画了几扇门」），混在一起之后任何一次取值都要重读整行。
+     *
+     * <p>相机姿态那一行同理：斜门是否带 roll、反射通道是否生效，是「门内画面歪不歪」的
+     * 第一现场证据；混在 scissor 行里之后，验收时就得逐字比对一串数字。
      */
-    private static final int LINE_COUNT = 6;
+    private static final int LINE_COUNT = 7;
     private static final String NONE = "none";
 
     /** 渲染线程专用，预先分配好避免每帧 new 一个数组（HUD 路径上能省则省）。 */
@@ -90,6 +94,11 @@ public final class PortalDebugOverlay {
         LINES[3] = "scissor: " + nullSafe(scissor);
         LINES[4] = "cross-dim frames: " + crossDimFrames + " terrain box: " + nullSafe(terrainBox);
         LINES[5] = sableLine();
+        // 斜门的门内画面是否摆正，全看这一位：pose=exact 表示含 roll 的完整姿态
+        // 已经写进 Camera（Billboard 实体、雾、天空都跟着对）；
+        // 出现 "no roll" 就说明反射通道失效，只剩 yaw/pitch。
+        String pose = PortalRenderHook.lastPoseExact ? "exact" : "yaw/pitch only";
+        LINES[6] = "virtual camera [" + pose + "]: " + nullSafe(PortalRenderHook.lastCamera);
     }
 
     /** lastBounds / lastTerrainBox 在首帧之前可能是 null，直接拼进字符串会显示成 "null"。 */

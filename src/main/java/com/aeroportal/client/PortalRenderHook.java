@@ -57,6 +57,14 @@ public final class PortalRenderHook {
     public static volatile String lastTerrainBox = "none";
     /** 最近一次虚拟相机姿态（诊断用）。 */
     public static volatile String lastCamera = "none";
+    /**
+     * 最近一次虚拟相机姿态是否被**完整**写入（含 roll + 精确位置）。
+     *
+     * <p>false 通常意味着反射通道不可用，此时门内画面仍然按完整四元数渲染
+     * （视图矩阵不信相机），但实体的朝向广告牌、雾等读 {@code camera.rotation()} 的子系统
+     * 只看到 yaw/pitch。像素断言和人工验收都可以先看这一位。
+     */
+    public static volatile boolean lastPoseExact;
     /** 最近一次 scissor 矩形（像素断言用）。 */
     public static volatile PortalScreenBounds.Bounds lastBoundsRect;
 
@@ -306,44 +314,67 @@ public final class PortalRenderHook {
             if (virtual == null) {
                 return;
             }
+            // 重入 renderLevel 会覆盖主相机的 cullingFrustum，退出时必须还原。
+            // 注意要在动相机**之前**取：event.getCamera() 就是下面要改的那个对象。
+            Vec3 savedCameraPos = new Vec3(cameraPos.x, cameraPos.y, cameraPos.z);
+            Matrix4f savedView = new Matrix4f(event.getModelViewMatrix());
+            Matrix4f savedProjection = new Matrix4f(event.getProjectionMatrix());
+            // 完整姿态（含 roll）：任意平面的门，两侧基底之间的相对旋转是一个任意旋转，
+            // 一般带 roll。这里直接拿四元数，不再从朝向反解——反解就是丢 roll 的地方。
+            Quaternionf virtualRotation = new Quaternionf(virtual.rotation());
+            PortalCameraOrientation.YawPitchRoll angles =
+                    PortalCameraOrientation.fromRotation(virtualRotation);
+            // 只有朝向的老分解：幽灵实体那条通道没有 roll，仅作反射不可用时的退路与诊断显示。
+            PortalCameraOrientation.YawPitchRoll flat =
+                    PortalCameraOrientation.yawPitchFromForward(virtualRotation);
             Vector3d forward = virtual.rotate(new Vector3d(0, 0, -1));
-            float yaw = (float) Math.toDegrees(Math.atan2(-forward.x, forward.z));
-            float pitch = (float) Math.toDegrees(-Math.asin(Math.max(-1.0, Math.min(1.0, forward.y))));
 
-            lastCamera = String.format("pos=(%.2f,%.2f,%.2f) yaw=%.1f pitch=%.1f fwd=(%.2f,%.2f,%.2f)",
+            lastCamera = String.format(
+                    "pos=(%.2f,%.2f,%.2f) yaw=%.2f pitch=%.2f roll=%.2f fwd=(%.2f,%.2f,%.2f)",
                     virtual.position().x, virtual.position().y, virtual.position().z,
-                    yaw, pitch, forward.x, forward.y, forward.z);
+                    angles.yaw(), angles.pitch(), angles.roll(),
+                    forward.x, forward.y, forward.z);
 
-            // ghost entity：Camera 的 setPosition/setRotation 是 protected，用 setup() 绕开
+            // ghost entity：Camera 的 setPosition/setRotation 是 protected，setup() 是唯一公开入口。
+            // 它负责把 level/entity/initialized 等字段按原版语义建起来；姿态随后由
+            // PortalCameraPose 精确覆盖（反射拿 protected setter，见那个类的注释）。
             ItemEntity ghost = new ItemEntity(minecraft.level,
                     virtual.position().x, virtual.position().y, virtual.position().z,
                     new ItemStack(Items.STONE));
-            ghost.setYRot(yaw);
-            ghost.setXRot(pitch);
+            ghost.setYRot(flat.yaw());
+            ghost.setXRot(flat.pitch());
             ghost.setOldPosAndRot();
 
             float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);
-            camera.setup(minecraft.level, ghost, true, false, partialTick);
+            // 还原真实相机时要用原版的 detached 语义（第三人称时是 true），先记下来
+            boolean wasDetached = camera.isDetached();
+            // detached 传 false：detached=true 是第三人称分支，setup 会把相机沿视线向后推
+            // 最多 4 格（move(-getMaxZoom(4.0))），虚拟相机不能有这种偏移。
+            camera.setup(minecraft.level, ghost, false, false, partialTick);
+            // setup 的旋转只有 yaw/pitch，位置还叠了 eyeHeight 插值（按**玩家**实体算的，
+            // 不是幽灵的），两处都用完整姿态覆盖掉；反射不可用时保持 setup 的结果。
+            lastPoseExact = PortalCameraPose.apply(camera,
+                    new Vec3(virtual.position().x, virtual.position().y, virtual.position().z), angles);
             try {
                 if (!isFinite(camera.getPosition()) || !Float.isFinite(camera.rotation().x)) {
                     return;
                 }
-                Quaternionf viewRotation = new Quaternionf(camera.rotation()).conjugate();
-                Matrix4f view = new Matrix4f().rotation(viewRotation);
+                // 视图矩阵与斜裁剪面必须用**同一个**旋转，且都取完整四元数：
+                // 反射失败时相机对象只剩 yaw/pitch，但画面本身不该跟着歪。
+                Quaternionf viewRotation = new Quaternionf(virtualRotation).conjugate();
+                Matrix4f view = PortalCameraOrientation.viewMatrix(virtualRotation);
+                // 视锥与斜裁剪面的原点取**实际**写进相机的位置：三者不一致就会裁错。
+                Vec3 eye = camera.getPosition();
+                Vector3d renderEye = new Vector3d(eye.x, eye.y, eye.z);
                 // 单变量验证：系统属性 -Daeroportal.oblique=false 时关闭斜裁剪
                 boolean useOblique = !"false".equals(System.getProperty("aeroportal.oblique"));
                 Matrix4f projection = useOblique
-                        ? obliqueProjection(event, mirrorTarget, virtual, viewRotation)
+                        ? obliqueProjection(event, mirrorTarget, renderEye, viewRotation)
                         : new Matrix4f(event.getProjectionMatrix());
 
                 // renderLevel 不自己算视锥，用的是主相机预先准备好的 cullingFrustum。
                 // 不重算的话，从虚拟相机看得见的区块会全部被剔除，只剩天空。
-                Vec3 savedCameraPos = event.getCamera().getPosition();
-                Matrix4f savedView = new Matrix4f(event.getModelViewMatrix());
-                Matrix4f savedProjection = new Matrix4f(event.getProjectionMatrix());
-                minecraft.levelRenderer.prepareCullFrustum(
-                        new Vec3(virtual.position().x, virtual.position().y, virtual.position().z),
-                        view, projection);
+                minecraft.levelRenderer.prepareCullFrustum(eye, view, projection);
 
                 try {
                     minecraft.levelRenderer.renderLevel(
@@ -362,7 +393,9 @@ public final class PortalRenderHook {
             } finally {
                 Entity player = minecraft.player;
                 if (player != null) {
-                    camera.setup(minecraft.level, player, false, false, partialTick);
+                    // detached 用原来的值：第三人称时真实相机是 detached 的，
+                    // 一律传 false 会让这一帧剩下的渲染看到一个"第一人称"的相机。
+                    camera.setup(minecraft.level, player, wasDetached, false, partialTick);
                 }
             }
         } catch (Throwable t) {
@@ -384,14 +417,16 @@ public final class PortalRenderHook {
      * 没有对侧几何时退回原始投影矩阵。
      */
     private static Matrix4f obliqueProjection(RenderLevelStageEvent event, PortalGeometry destination,
-                                              Pose virtual, Quaternionf viewRotation) {
+                                              Vector3d cameraEye, Quaternionf viewRotation) {
         Matrix4f projection = new Matrix4f(event.getProjectionMatrix());
         if (destination == null) {
             return projection;
         }
+        // 平面必须与视图矩阵用同一个旋转、同一个原点：视图矩阵只有旋转，
+        // 平移由 LevelRenderer 用相机位置抵消，所以这里减的是**实际写进相机的**位置。
         Vector3d normal = new Quaternionf(viewRotation).transform(destination.normal(), new Vector3d());
         Vector3d point = new Quaternionf(viewRotation)
-                .transform(new Vector3d(destination.origin()).sub(virtual.position()), new Vector3d());
+                .transform(new Vector3d(destination.origin()).sub(cameraEye), new Vector3d());
         double d = -normal.dot(point);
         return ObliqueProjection.apply(projection,
                 new Vector4f((float) normal.x, (float) normal.y, (float) normal.z, (float) d));
