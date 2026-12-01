@@ -96,6 +96,11 @@ public final class PortalRenderHook {
         // 之前这里写死恒等姿态，等于把"门跟着船动"这条路彻底断掉。
         // provider 缺失（未初始化）时退回恒等，与世界坐标门的行为一致。
         PortalFrameProvider frames = frameProvider();
+        // 渲染侧也要刷新：客户端没有服务端 tick，只能借渲染帧；
+        // SableCompat 内部按 gameTime 去重，所以这里每帧调用也只是一次比较。
+        if (minecraft.level != null) {
+            com.aeroportal.compat.SableCompat.refresh(minecraft.level, minecraft.level.getGameTime());
+        }
         Vec3 cameraPos = event.getCamera().getPosition();
         PoseStack poseStack = event.getPoseStack();
         MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();

@@ -5,9 +5,27 @@ plugins {
     id 'idea'
 }
 
+repositories {
+    // Sable Companion：Sable（Create Aeronautics 的物理库）官方提供的兼容层。
+    // 用 exclusiveContent 只放行这一个 group，不给整个 maven 站点开信任。
+    exclusiveContent {
+        forRepository {
+            maven { url = "https://maven.ryanhcode.dev/releases" }
+        }
+        filter {
+            includeGroup("dev.ryanhcode.sable-companion")
+        }
+    }
+}
+
 dependencies {
     // MC 自带 JOML，但 moddev 不把它传到 test 源集，显式声明一次（版本与 1.21.1 一致）
     implementation 'org.joml:joml:1.10.5'
+    // Sable Companion 是 JiJ 友好的兼容库：自带全部方法的"安全默认实现"，
+    // 装了 Sable 时由 Sable 覆盖。所以即使没装 Sable，本依赖也只是多一个轻量 jar。
+    jarJar(api('dev.ryanhcode.sable-companion:sable-companion-common-1.21.1:1.6.0')) {
+        version { prefer('1.6.0') }
+    }
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }

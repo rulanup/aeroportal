@@ -150,6 +150,14 @@ public class AeroPortals {
     }
 
     @SubscribeEvent
+    public void onServerTick(net.neoforged.neoforge.event.tick.ServerTickEvent.Post event) {
+        // 传送侧按 UUID 查子层级姿态，索引过期会让"门跟着船动"变成"门停在上一秒的位置"。
+        // Sable 的 plot 网格挂在维度里，这里用主世界——载具绝大多数在主世界。
+        com.aeroportal.compat.SableCompat.refresh(
+                event.getServer().overworld(), event.getServer().getTickCount());
+    }
+
+    @SubscribeEvent
     public void onRegisterCommands(RegisterCommandsEvent event) {
         AeroPortalsCommand.register(event.getDispatcher());
     }
