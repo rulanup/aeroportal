@@ -96,12 +96,17 @@ public final class PortalRenderHook {
         // 之前这里写死恒等姿态，等于把"门跟着船动"这条路彻底断掉。
         // provider 缺失（未初始化）时退回恒等，与世界坐标门的行为一致。
         PortalFrameProvider frames = frameProvider();
+        Vec3 cameraPos = event.getCamera().getPosition();
         // 渲染侧也要刷新：客户端没有服务端 tick，只能借渲染帧；
         // SableCompat 内部按 gameTime 去重，所以这里每帧调用也只是一次比较。
         if (minecraft.level != null) {
+            // 声明关注范围：以相机为中心 96 格。Sable 的 getAllIntersecting 内部是对全部子层级的
+            // 惰性过滤（包围盒只影响结果不影响遍历次数），所以这里的收益在于**减少枚举频率**，
+            // 以及把每 tick 的姿态换算/速度差分限制在范围内的船，而不是让 Sable 内部变快。
+            com.aeroportal.compat.SableCompat.declareInterestAround(minecraft.level,
+                    new org.joml.Vector3d(cameraPos.x, cameraPos.y, cameraPos.z), 96.0);
             com.aeroportal.compat.SableCompat.refresh(minecraft.level, minecraft.level.getGameTime());
         }
-        Vec3 cameraPos = event.getCamera().getPosition();
         PoseStack poseStack = event.getPoseStack();
         MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
 

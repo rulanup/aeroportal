@@ -568,11 +568,12 @@ terrainBox = y[-63.9,-56.9]        门框 = y[-59.9,-56.9]
 **缺口是验证，不是代码**：真实装 Sable 的端到端（建船 → 船上建门 → 开船过门）没有跑过。
 另外 3.2.1 的「每 tick 用整个世界包围盒枚举子层级」是已知的性能风险，没有在真实载具数量下测过。
 
-**还有一处已知未修复的坐标系错误**：`AeroPortalsNetwork#handleSubscribe` 直接拿
+**一处曾存在、现已修掉的坐标系错误**：`AeroPortalsNetwork#handleSubscribe` 过去直接拿
 `link.b().localOrigin()` 当世界坐标算 `ChunkPos` 与高度场 `baseX/baseZ`。对 `FrameSpace.World`
-它恰好等价，对 `FrameSpace.SubLevel` 它却是船体局部坐标 —— 于是订阅会去几百万格外找区块。
-这一处**本轮只记录、未修改**（见 PITFALLS 第 22 条）。判据是：凡要拿去和世界对齐的坐标，
-都必须来自 `endpoint.resolve(provider).origin()`，`localOrigin` 只允许留在坐标系内部的运算里。
+它恰好等价，对 `FrameSpace.SubLevel` 它却是船体局部坐标 —— 订阅会去几百万格外找区块。
+现在改用 `endpoint.resolve(links.frameProvider()).origin()`（bc6dac5，见 PITFALLS 第 22 条）。
+判据保留：凡要拿去和世界对齐的坐标，都必须来自 `endpoint.resolve(provider).origin()`，
+`localOrigin` 只允许留在坐标系内部的运算里。
 
 其余仍然留着的结构：
 

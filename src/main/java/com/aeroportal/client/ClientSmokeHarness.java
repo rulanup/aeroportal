@@ -1,14 +1,21 @@
 package com.aeroportal.client;
 
 import com.aeroportal.AeroPortals;
+import com.aeroportal.portal.FrameSpace;
+import com.aeroportal.portal.PortalEndpoint;
+import com.aeroportal.portal.PortalFrameProvider;
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
+import com.aeroportal.portal.PortalLinkManager;
 import com.aeroportal.portal.Pose;
 import com.mojang.blaze3d.platform.NativeImage;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import org.joml.Quaterniond;
 import org.joml.Vector3d;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
@@ -30,6 +37,10 @@ import org.slf4j.LoggerFactory;
  *
  * <p>门由服务端创建并通过 {@code PortalLinkSyncPayload} 下发——客户端只负责：
  * 关掉阻塞界面、摆一座判据用的洋红塔、断言"同步到达 / 包围盒正确 / 透视真的画了"。
+ *
+ * <p>端点几何一律走 {@code AeroPortals.links().frameProvider()}，与渲染侧同一份姿态来源；
+ * 可选的船载场景（{@code -Daeroportal.shipSmoke=true}）在解析链路上单独验证"姿态由 provider 提供"，
+ * 与上面的像素断言互不依赖。
  */
 @EventBusSubscriber(modid = AeroPortals.MODID, value = Dist.CLIENT)
 public final class ClientSmokeHarness {
@@ -40,6 +51,17 @@ public final class ClientSmokeHarness {
     private static final int PILLAR_AT_TICK = 20;
     private static final int ASSERT_AT_TICK = 300;
     private static final int GIVE_UP_AT_TICK = 1800;
+
+    /** 船载冒烟的开关：-Daeroportal.shipSmoke=true。默认关闭，它断言的是解析链路而不是世界内容。 */
+    private static final String SHIP_SMOKE_PROPERTY = "aeroportal.shipSmoke";
+
+    /**
+     * 船载冒烟用的假子层级 UUID。
+     *
+     * <p>固定值而不是随机：同一份 marker 跑两次要能对比。它不进存档，也不会去 Sable 的索引里查——
+     * 姿态完全由测试自己造的可控 provider 提供，所以没装 Sable 也能跑。
+     */
+    private static final UUID SHIP_SUBLEVEL_ID = new UUID(0x5A1B0C00L, 0x000000000001L);
 
     private static int ticks;
     private static int idleTicks;
@@ -110,6 +132,9 @@ public final class ClientSmokeHarness {
             return;
         }
         try {
+            // 船载场景不依赖世界里的任何东西（姿态是测试自己喂的），所以放在最前面跑：
+            // 后面的主断言一旦抛异常，日志里也已经留下它的结论了。
+            String ship = runShipScenarioIfEnabled();
             verifyPillar(minecraft);
             runAssertions(minecraft);
             List<PortalLink> links = ClientPortalCache.links();
@@ -122,7 +147,11 @@ public final class ClientSmokeHarness {
                     + " remoteLevel=" + RemoteLevelCache.lastResult
                     + " terrain=" + RemoteTerrainCache.size()
                     + " crossDimFrames=" + PortalRenderHook.crossDimensionFrames
-                    + " terrainBox=" + PortalRenderHook.lastTerrainBox);
+                    + " terrainBox=" + PortalRenderHook.lastTerrainBox
+                    // provider=real 表示 harness 拿到的是链接管理器的真 provider；
+                    // 出现 identity-fallback 说明 links() 还是 null，三处解析会退化成恒等姿态
+                    + " provider=" + (AeroPortals.links() != null ? "real" : "identity-fallback")
+                    + " ship=" + ship);
             finish(minecraft, null);
         } catch (Throwable t) {
             finish(minecraft, t);
@@ -144,7 +173,8 @@ public final class ClientSmokeHarness {
             if (!candidate.dimA().equals(dim) || !candidate.dimB().equals(dim)) {
                 continue;
             }
-            PortalGeometry g = candidate.a().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
+            // 姿态必须走真 provider：船载门的 space 是 SubLevel，写死恒等会让"门跟着船动"在冒烟里假绿
+            PortalGeometry g = resolveEndpoint(candidate.a());
             double d = g.origin().distance(pos.x, pos.y, pos.z);
             if (d < bestDistance) {
                 bestDistance = d;
@@ -152,6 +182,40 @@ public final class ClientSmokeHarness {
             }
         }
         return best;
+    }
+
+    /**
+     * 取当前的 frame provider（世界恒等 + 子层级姿态）。
+     *
+     * <p>和 {@link PortalRenderHook} 用同一份实现：门端点的世界几何必须由 provider 给出姿态。
+     * 之前 harness 里三处写死恒等姿态，等于"渲染读 provider、harness 读恒等"两套事实——
+     * 将来让 harness 覆盖船载门，就会拿到恒等姿态而误判为通过。
+     *
+     * <p>拿不到就退回恒等：链接管理器在 {@code ServerStartedEvent} 之后才存在，
+     * 而客户端可能在更早的 tick 就跑起来。
+     */
+    private static PortalFrameProvider frameProvider() {
+        PortalLinkManager manager = AeroPortals.links();
+        if (manager != null) {
+            return manager.frameProvider();
+        }
+        // 分支写成语句而不是三元表达式：lambda 放进三元分支里需要目标类型推断，容易出歧义
+        return space -> Optional.of(Pose.IDENTITY);
+    }
+
+    /** 解析端点的世界几何：harness 里所有"门在哪、朝哪"的判定都走这里，不再各自写死恒等。 */
+    private static PortalGeometry resolveEndpoint(PortalEndpoint endpoint) {
+        return resolveEndpoint(endpoint, frameProvider());
+    }
+
+    /**
+     * 带注入 provider 的版本：只给船载冒烟用。
+     *
+     * <p>为什么不改全局状态而是加一个参数：冒烟跑在真实客户端进程里，
+     * 渲染线程正在读同一个 provider，动静态字段会污染同一进程的渲染路径。
+     */
+    private static PortalGeometry resolveEndpoint(PortalEndpoint endpoint, PortalFrameProvider provider) {
+        return endpoint.resolve(provider);
     }
 
     /** 订阅同维度那扇门的目标侧区块。 */
@@ -180,7 +244,7 @@ public final class ClientSmokeHarness {
             LOGGER.warn("no portal to position against yet");
             return;
         }
-        PortalGeometry g = links.get(0).a().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
+        PortalGeometry g = resolveEndpoint(links.get(0).a());
         Vector3d n = g.normal();
         Vector3d eye = new Vector3d(g.origin())
                 .fma(1.0, g.axisW())
@@ -251,6 +315,92 @@ public final class ClientSmokeHarness {
         LOGGER.info("pillar placed blocks={} at ({},{},{})", placed, center.x, center.y, center.z);
     }
 
+    /**
+     * 船载门冒烟：验证「端点解析链路真的读 frame provider」。
+     *
+     * <p><b>做法</b>：用 {@link PortalEndpoint#onSubLevel} 造一个子层级端点，再用可控 provider
+     * 喂两个不同的世界姿态，断言解析出来的世界几何跟着变（原点随平移、轴向随旋转）。
+     * 端点故意建在局部原点、朝向局部 +X/+Y，这样姿态一变，世界几何必然跟着变，判据最直白。
+     *
+     * <p><b>为什么还要一条反向对照</b>：旧写法在这里恒等姿态，同一个端点喂两个姿态解析结果完全相等，
+     * 断言照样"通过"——那正是误判的来源。所以这里显式用恒等 provider 再解析两次，
+     * 断言两次结果相等（identityBlind），证明本用例确实有区分力、不是恒真。
+     *
+     * <p><b>边界（不要夸大）</b>：姿态是测试自己喂的，不经过 {@code SableCompat} 索引、
+     * 不查真实子层级、也不存在真的载具，所以<b>没装 Sable 时同样能跑</b>。
+     * 它验证的是"解析链路读 provider"，<b>不是 Sable 本身</b>：Sable 的
+     * {@code getAllIntersecting} 索引、{@code logicalPose()} 的数值正确性、真实船载门
+     * 的端到端（建船 → 船上建门 → 开船过门）都不在覆盖范围内。
+     *
+     * <p><b>为什么端点不注册进 {@code PortalLinkManager}</b>：注册就会变成一条真实链接，
+     * 被同步给客户端并参与渲染——假子层级没有载具，真 provider 会把它解析到世界原点，
+     * 于是凭空多出一扇门，污染主场景的像素断言。注册入口在 {@code AeroPortals}/{@code PortalLinkManager}
+     * 里（本任务禁改），而本场景要证明的是解析链路，不是链接存储。
+     *
+     * @return 写进 marker 的字段值；开关关闭时返回 {@code off}
+     */
+    private static String runShipScenarioIfEnabled() {
+        if (!"true".equals(System.getProperty(SHIP_SMOKE_PROPERTY))) {
+            return "off";
+        }
+        PortalEndpoint endpoint = PortalEndpoint.onSubLevel(SHIP_SUBLEVEL_ID,
+                new Vector3d(0.0, 0.0, 0.0),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+        // 姿态 A：船停在局部原点、没转向；姿态 B：船平移走 + 绕 Y 轴转 90°。
+        // 选 90° 是为了让 axisW 的点积正好落到 0，浮点误差再大也判得出差别。
+        Pose poseA = Pose.IDENTITY;
+        Pose poseB = new Pose(new Vector3d(100.0, 64.0, -40.0), new Quaterniond().rotateY(Math.PI / 2.0));
+
+        PortalGeometry a = resolveEndpoint(endpoint, fixedPose(poseA));
+        PortalGeometry b = resolveEndpoint(endpoint, fixedPose(poseB));
+        double originDelta = a.origin().distance(b.origin());
+        double axisDot = a.axisW().dot(b.axisW());
+        double normalDot = a.normal().dot(b.normal());
+        if (originDelta < 1.0) {
+            throw new IllegalStateException("ship smoke: sublevel endpoint ignored the pose translation, originDelta="
+                    + originDelta);
+        }
+        if (axisDot > 0.9 || normalDot > 0.9) {
+            throw new IllegalStateException("ship smoke: sublevel endpoint ignored the pose rotation, axisDot="
+                    + axisDot + " normalDot=" + normalDot);
+        }
+        // 反向对照：恒等 provider 对同一端点的两次解析必须完全一致（旧写法无法区分姿态）
+        double blindDelta = resolveEndpoint(endpoint, identityOnlyProvider()).origin()
+                .distance(resolveEndpoint(endpoint, identityOnlyProvider()).origin());
+        if (blindDelta > 1e-9) {
+            throw new IllegalStateException("ship smoke: identity provider is not pose-blind, delta=" + blindDelta);
+        }
+        // 生产路径的降级：真 provider 索引不到这个假子层级（没装 Sable、或船不在场）→ 按恒等处理，不能抛
+        PortalGeometry viaRealProvider = resolveEndpoint(endpoint);
+        if (viaRealProvider.origin().length() > 1e-9) {
+            throw new IllegalStateException("ship smoke: unknown sublevel should degrade to identity, origin="
+                    + viaRealProvider.origin());
+        }
+        // 尺寸不参与姿态变换，必须原样带出来（否则门会被缩放成 0 或错位）
+        if (a.width() != 2.0 || a.height() != 3.0 || b.width() != 2.0 || b.height() != 3.0) {
+            throw new IllegalStateException("ship smoke: size changed during pose resolution, a="
+                    + a.width() + "x" + a.height() + " b=" + b.width() + "x" + b.height());
+        }
+        String summary = String.format(java.util.Locale.ROOT,
+                "pass originDelta=%.2f axisDot=%.3f normalDot=%.3f identityBlind=true realProvider=identity",
+                originDelta, axisDot, normalDot);
+        LOGGER.info("ship smoke: {} (poseA={} poseB={} sable={})", summary, poseA.position(), poseB.position(),
+                com.aeroportal.compat.SableCompat.isAvailable() ? "present" : "absent");
+        return summary;
+    }
+
+    /** 可控 provider：子层级端点用给定姿态，世界端点仍恒等（与 WorldFrameProvider 的形状一致）。 */
+    private static PortalFrameProvider fixedPose(Pose pose) {
+        return space -> space instanceof FrameSpace.SubLevel ? Optional.of(pose) : Optional.of(Pose.IDENTITY);
+    }
+
+    /** 旧写法原样搬过来：一律恒等。用来做"这条断言能不能区分姿态"的反向对照。 */
+    private static PortalFrameProvider identityOnlyProvider() {
+        return space -> Optional.of(Pose.IDENTITY);
+    }
+
     private static void finish(Minecraft minecraft, Throwable failure) {
         finished = true;
         if (failure == null) {
@@ -275,7 +425,7 @@ public final class ClientSmokeHarness {
         if (link == null) {
             throw new IllegalStateException("no same-dimension portal synced");
         }
-        PortalGeometry ga = link.a().resolve(space -> java.util.Optional.of(Pose.IDENTITY));
+        PortalGeometry ga = resolveEndpoint(link.a());
 
         String bounds = PortalRenderHook.lastBounds;
         if (bounds == null || bounds.startsWith("fallback") || bounds.startsWith("rejected")) {

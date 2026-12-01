@@ -517,8 +517,10 @@ int baseX = (int) Math.floor(origin.x) - size / 2;
 `localOrigin` 只允许出现在"这个坐标系内部"的运算里（例如 `PortalEndpoint` 自己的序列化与
 `PortalCrossingDetector` 的局部几何）。
 
-**状态**：本条是**已知缺陷，尚未修复**（本轮只允许改文档）。它和 PITFALLS 第 20 条是同一个
-根因的两个面 —— 第 20 条是"把外部坐标存进局部坐标字段"，本条是"把局部坐标当成世界坐标用"。
+**状态**：**已修复**（bc6dac5）。`AeroPortalsNetwork#handleSubscribe` 现在用
+`endpoint.resolve(links.frameProvider()).origin()` 取区块中心，再用 `Mth.floor(...) >> 4` 转 ChunkPos。
+它和 PITFALLS 第 20 条是同一个根因的两个面 —— 第 20 条是"把外部坐标存进局部坐标字段"，
+本条是"把局部坐标当成世界坐标用"；两者都在同一次改动里修掉了。
 
 **教训**：一个字段名叫 `origin` 不代表它是世界坐标。**坐标系必须跟着数值走**：要么在类型上
 区分（`PortalEndpoint` 已经用 `FrameSpace` 做到了），要么在每次取值处显式转换。

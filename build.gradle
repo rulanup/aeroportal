@@ -91,6 +91,11 @@ neoForge {
             if (project.hasProperty('portalViewOff')) {
                 jvmArguments.add('-Daeroportal.portalView=false')
             }
+            // 船载冒烟场景：验证端点解析链路确实读了 frame provider。
+            // 与 portalViewOff 同一风格的单变量开关，便于单独复现。
+            if (project.hasProperty('shipSmoke')) {
+                jvmArguments.add('-Daeroportal.shipSmoke=true')
+            }
             // 跨维度演示场景（默认关闭，因为它会触发服务端同步生成目标维度区块）
             if (project.hasProperty('crossDim')) {
                 jvmArguments.add('-Daeroportal.crossDimDemo=true')

@@ -104,6 +104,10 @@ public final class PortalTeleportService {
         }
         PortalEndpoint endpoint = sideA ? link.a() : link.b();
         PortalGeometry geometry = endpoint.resolve(links.frameProvider());
+        // 声明关注范围：以这扇门的世界位置为中心 32 格。传送每 tick 都要解析几何，
+        // 把子层级索引限制在门附近，避免为视野外的船做姿态换算与速度差分。
+        com.aeroportal.compat.SableCompat.declareInterestAround(level,
+                new Vector3d(geometry.origin()), 32.0);
         // 移动门的判定必须在「门自己的参考系」里做，否则门的位移会被算成实体的位移：
         // 船朝人开来会凭空传送（假阳性），船带着人走会该传不传（假阴性）。
         // 上一 tick 姿态取不到时退化成当前姿态，等价于旧的纯世界坐标行为（首次采样不判定）。

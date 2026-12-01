@@ -242,13 +242,21 @@ F3 打开调试屏后左上角会多出 5 行绿色计数（`PortalDebugOverlay`
   再按 `gameTime` 去重成每 tick 一次。子层级数量是个位数时成本可以忽略，但这是**已知的性能风险**：
   载具数量上百或 `getAllIntersecting` 内部不是线性扫描时，这条路径会成为每 tick 的固定开销。
   真要做对得让上游提供按 id 查询，或者我们改成按门所在区块查询 + 局部缓存。
+  代价模型、判据与优化方向见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) 第 1 节；**那里没有实测数字**。
+  工作树里另有一份**未提交**的改动，把它降到「每 10 tick 一次全量回扫、有声明时只查声明范围」
+  （未验证编译、未实测），见该文档 1.6 节。
 - **跨维度只发地形，不发区块。** 客户端拿不到对应维度的 `ClientLevel`，区块 NBT 收下来没有
   消费者，而服务端同步生成区块很慢 —— 所以订阅处理按维度分叉，跨维度跳过区块。
-- **⚠️ 已知未修复：船载门的订阅坐标用错了坐标系。** `AeroPortalsNetwork#handleSubscribe` 直接拿
-  `link.b().localOrigin()` 当世界坐标算区块与高度场基准；对世界门它恰好等价，对子层级端点它是
-  **船体局部坐标**（而且是从 plot 坐标换算来的），结果是订阅要么在几百万格外同步生成区块、
-  要么高度场全 0。正确做法是先 `endpoint.resolve(links.frameProvider()).origin()`。
-  这条是本轮**读代码发现的，没有修**（只改文档），详见 PITFALLS 第 22 条。
+- **船载门的订阅坐标（已修，保留记录）。** `AeroPortalsNetwork#handleSubscribe` 曾经直接拿
+  `link.b().localOrigin()` 当世界坐标算区块与高度场基准：对世界门恰好等价，对子层级端点却是
+  **船体局部坐标**（而且是从 plot 坐标换算来的），结果是订阅去几百万格外同步生成区块、
+  或者高度场全 0 —— 一次订阅就能生成上百个区块，是这套实现里代价最高的错误之一。
+  现在改为 `endpoint.resolve(links.frameProvider()).origin()`（bc6dac5）。根因与判据见
+  PITFALLS 第 22 条（该条的「尚未修复」状态已过时，待同步）。
+- **性能全部未实测。** 没有任何一个性能数字来自实测：`SableCompat` 的每 tick 枚举、每扇门重入
+  `renderLevel`、跨维度订阅的高度场采样与区块生成、传送扫描的实体查询，都只有代价模型与测法，
+  没有数据。`maxVisiblePortals = 4` 是**取舍**而不是测量结果。代价模型、判据、三组对照实验与
+  「怎么在本地测 tick 耗时」见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)，其中第 7 节是未实测清单。
 - **地形高度被夹到 ±16 格。** 高度场是 `byte`，以中位数居中后再叠加门竖直中心偏移，
   超过 ±16 的高差会被截断；地形上沿与门框上沿重合，超出门框范围的部分由 scissor 裁掉。
 - **透视是逐扇重入的，代价与门数成正比。** 每扇可见门各做一次完整的 `renderLevel` 重入，
@@ -259,9 +267,20 @@ F3 打开调试屏后左上角会多出 5 行绿色计数（`PortalDebugOverlay`
 - **服务端端到端覆盖仍窄。** 5 个生效的 GameTest 全部用**物品实体**（`ItemEntity`）过门，
   覆盖物品穿门、矩形边界、速度模量守恒、冷却拦截与跨维度 `changeDimension`；**玩家
   （`LivingEntity`）**过门仍没有端到端覆盖，只有 JUnit 层的冷却与跨维度门闸用例。
+- **真实玩家视角未验证。** 透视画面的证据全部来自无头 harness：服务端把玩家摆到门的进入侧
+  固定位置、在背后 25 格摆一座洋红塔，断言只检查「门框矩形内有洋红像素、框外为 0」。真人操作
+  下的情形 —— 自己走位、转身、贴面、第三人称、同屏多门、门框被地形或实体遮挡 —— 都没有验证；
+  相机姿态是由 `AeroPortals#createSmokePortal` 决定的，不是玩家自己走到的位置。
 - **跨维度 GameTest 依赖一条"先证明前提"的路径。** 它不再靠多等几 tick 碰运气，而是先在落点
   区块放一个探针实体，探针可见 ⇔ 该区块确实 entity-ticking，然后才建门并断言。前提不成立时它
   会**失败并打印 `ticketLevel` / `tickingChunk` / `entityTickingFutureDone`**，而不是挂死。
   这条路径仍是环境敏感的：冷世界、票据等级算术（`33 - distance`）或未来版本改阈值都会影响它。
+- **`ClientSmokeHarness` 是测试代码，且住在主源集里。** 它只在 `AEROPORTAL_SMOKE=1` 时生效，
+  随正式 jar 一起发布。**历史遗留里已修的部分**：`PortalViewSubscribePayload` 曾经只有它会发，
+  普通玩家永远拿不到目标侧数据（于是透视画不出地形）—— 现在由 `ClientPortalSubscription` 接进
+  正常 tick 循环（只在发现新增门时发一次、断线清空、半径取 `viewRadiusChunks`），harness 在
+  `AEROPORTAL_SMOKE=1` 时让位给它，避免复用存档里的历史测试门在几百万格外生成 17×17 区块。
+  **仍然遗留的**：harness 自己的订阅半径硬编码 2（不看配置）；`placePillar` 已 `@Deprecated`
+  且无调用方，留着是为了记录「客户端摆布景会静默失败」这条教训（PITFALLS 第 12 条）。
 - **渲染验证依赖软光栅。** CI 用 `LIBGL_ALWAYS_SOFTWARE=1` + Mesa，真实 GPU 驱动下的行为未验证；
   此外软光栅对退化矩阵极敏感（见 PITFALLS 第 10 条），部分保护逻辑是为它写的。

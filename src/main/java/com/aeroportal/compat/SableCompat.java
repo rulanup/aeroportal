@@ -1,16 +1,22 @@
 package com.aeroportal.compat;
 
+import com.aeroportal.frame.InterestRanges;
 import com.aeroportal.frame.PoseDiffVelocityTracker;
+import com.aeroportal.frame.SubLevelRefreshPolicy;
 import com.aeroportal.portal.FrameVelocity;
 import com.aeroportal.portal.Pose;
 import dev.ryanhcode.sable.companion.SableCompanion;
 import dev.ryanhcode.sable.companion.SubLevelAccess;
 import dev.ryanhcode.sable.companion.math.BoundingBox3d;
 import dev.ryanhcode.sable.companion.math.Pose3dc;
-import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicLong;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import org.joml.Quaterniond;
 import org.joml.Vector3d;
@@ -25,19 +31,90 @@ import org.joml.Vector3d;
  *
  * <p><b>失败行为：</b>仍然一律降级为"不在场"（返回 empty）。兼容层不许因为另一个 mod
  * 的类加载问题把主 mod 带崩，这条约束没变。
+ *
+ * <h2>索引是按需建立的，不是每 tick 全量重建</h2>
+ *
+ * <p><b>改动前的实现</b>（2026-12 之前）：每 tick 用 ±3e7 的世界包围盒调一次
+ * {@code getAllIntersecting}，把所有子层级拉一遍、按 UUID 建索引、逐个采样姿态做速度差分。
+ * 服务端 tick 一次、渲染帧一次（单机集成服务器上两者同时存在）。在只有一艘船的开发世界里
+ * 这没有成本；在大整合包里几十艘船时，每 tick 要做几十次姿态换算 + 四元数分配 + 哈希表写入，
+ * 而且<b>与"这一 tick 有没有人关心那艘船"完全无关</b>。
+ *
+ * <p><b>改动后的模型</b>分三层：
+ * <ol>
+ *   <li><b>声明</b>：调用方用 {@link #declareInterest} / {@link #declareInterestAround}
+ *       按门/相机/传送点的位置声明"我关心的世界范围"。声明是<b>幂等</b>的，每帧每 tick
+ *       无脑调用即可，合并与去重由 {@link InterestRanges} 负责。</li>
+ *   <li><b>决策</b>：{@link SubLevelRefreshPolicy} 决定这一 tick 是"只查声明的范围"、
+ *       "全量回扫一次"、还是"什么都不做"（同 tick 去重、周期回扫、miss 触发的强制回扫）。</li>
+ *   <li><b>索引</b>：{@link #CACHE} 只保留"UUID → access"的<b>成员关系</b>。
+ *       姿态是每次现取的（{@code logicalPose()}），<b>不是缓存值</b>——这一点很关键：
+ *       它意味着索引过期不会让门的位置变旧，只会让<b>新出现</b>的子层级在一小段时间内查不到。</li>
+ * </ol>
+ *
+ * <h2>为什么范围要封顶、要合并、要裁剪</h2>
+ *
+ * <p>用 {@code javap} 对 Sable 2.0.6 的 {@code ActiveSableCompanion#getAllIntersecting}
+ * 做过确认：它转发到 {@code SubLevelContainer#queryIntersecting}，而后者是
+ * <pre>new ListBackedFilterIterator(box::intersects, allSubLevels)</pre>
+ * ——一个对<b>全部子层级</b>的惰性过滤。也就是说包围盒只影响<b>过滤结果</b>，
+ * <b>不影响遍历次数</b>。由此得出三条必须写进代码的结论（都在 {@link InterestRanges} 里实现）：
+ * <ul>
+ *   <li>每个声明范围 = 一次 O(N) 谓词遍历 ⇒ 范围数量必须硬上限（{@code MAX_BOXES}）；</li>
+ *   <li>合并相邻范围能直接减少遍历次数 ⇒ 合并，但<b>不能</b>把相距很远的范围并成一个大盒子，
+ *       那会让并集与中间所有船相交，等于退化回全量查询；</li>
+ *   <li>裁剪掉荒谬范围（NaN、plot 坐标当成世界坐标、整盒在世界外）⇒ 坏输入不允许
+ *       悄悄变成一次全量扫描。</li>
+ * </ul>
+ *
+ * <p>所以本次优化的收益不是"让 Sable 的扫描变快"（那不可能，它是线性过滤），而是：
+ * <b>①</b> 把"每 tick 每侧一次全量"降到"每 N tick 一次全量，或者只查声明范围"；
+ * <b>②</b> 把每 tick 的<b>姿态换算 / 四元数分配 / 速度差分 / 哈希写入</b>从"全部船"降到
+ * "范围内的船"。第二项与船数成正比，在几十艘船的场景里是主要收益。
+ *
+ * <h2>为什么还留着全量回扫</h2>
+ *
+ * <p>两个现有调用点（{@code AeroPortals#onServerTick}、{@code PortalRenderHook#onRenderLevel}）
+ * 目前不声明任何范围。为了保证"一行都不改也不回退"，无人声明范围时仍走全量枚举，
+ * 但频率从<b>每 tick</b>降到<b>每 {@link SubLevelRefreshPolicy#DEFAULT_FULL_SCAN_INTERVAL_TICKS}
+ * tick</b>。全量路径同时也是"声明漏了"的兜底：任何一次索引 miss 都会在
+ * {@link SubLevelRefreshPolicy#DEFAULT_FORCED_SCAN_INTERVAL_TICKS} tick 内触发一次全量回扫。
+ *
+ * <h2>两侧的计数器不能混用（这是本次顺手修掉的既有缺陷）</h2>
+ *
+ * <p>服务端用 {@code getServer().getTickCount()}，客户端用 {@code level.getGameTime()}，
+ * 两个计数器<b>起点与速率都不同</b>（单机里 gameTime 是世界年龄，通常远大于 tick 计数）。
+ * 改动前的实现让两侧共用一个 {@link PoseDiffVelocityTracker}：差分用 {@code tick - 上次 tick}，
+ * 于是客户端的一次采样会让服务端的下一次采样算出巨大的 dt（速度被稀释成接近零），
+ * 反之算出负 dt（速度直接变成零）。因此本类<b>每侧各持一份</b>速度跟踪器与刷新策略；
+ * 索引条目的"最近见到"时间也改用<b>全局单调代次</b>而不是调用方的 tick，
+ * 否则一侧的 tick 会让另一侧的条目被误判为过期而提前淘汰。
  */
 public final class SableCompat {
 
     /**
-     * 覆盖整个世界的包围盒。
+     * 全量回扫用的包围盒。
      *
-     * <p>Sable Companion 没有"按 UUID 查子层级"的入口，只有
-     * {@code getContaining(位置)} 与 {@code getAllIntersecting(包围盒)}。
-     * 我们的模型以 UUID 为键（门对要跨维度、跨会话持久化），所以只能整份枚举一遍建索引。
-     * 子层级数量是个位数（几艘船），一次枚举的成本可以忽略，因此按 tick 缓存。
+     * <p>只在<b>回退路径</b>（无人声明范围、索引为空、或发生 miss）使用，不再是每 tick 的常态。
+     * 保留 ±3e7 是为了不改变语义：这条路径必须能找到"这个世界里的任何子层级"，
+     * 否则会出现"某扇门只在特定位置才跟得上船"这种极难排查的问题。
      */
-    private static final BoundingBox3d EVERYTHING =
+    private static final BoundingBox3d FULL_SCAN_BOX =
             new BoundingBox3d(-3.0e7, -1.0e5, -3.0e7, 3.0e7, 1.0e5, 3.0e7);
+
+    /**
+     * 索引条目：子层级 access + 最近一次被枚举到的<b>扫描代次</b>。
+     *
+     * <p>为什么必须记时间戳：索引要能被回收。一艘船被拆掉之后，它的 UUID 如果不淘汰，
+     * 就会永久占着一条"看起来存在、其实已经不存在"的索引——{@code poseOfSubLevel} 会返回
+     * 一个陈旧的 access（或抛异常被吞掉），表现为门停在原地。<b>没有淘汰机制 = 索引无界增长</b>，
+     * 这在长时间运行的服务器上是内存泄漏，不只是性能问题。
+     *
+     * <p>为什么记"代次"而不是调用方的 tick：两侧的 tick 计数器不同源（见类注释），
+     * 混用会让一侧的条目被另一侧误判过期。
+     */
+    private record Indexed(SubLevelAccess access, long generation) {
+    }
 
     /**
      * 索引与速度缓存必须线程安全。
@@ -47,30 +124,60 @@ public final class SableCompat {
      * 会并发读写同一份状态。用 ConcurrentHashMap 而不是在调用点加锁：
      * 这里是纯查询热点，锁会把渲染帧和服务端 tick 串起来。
      */
-    private static final java.util.concurrent.ConcurrentMap<UUID, SubLevelAccess> CACHE =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final ConcurrentMap<UUID, Indexed> CACHE = new ConcurrentHashMap<>();
+
+    /** 每次真正执行的扫描递增一次；索引条目的"最近见到"时间以它为准。 */
+    private static final AtomicLong GENERATION = new AtomicLong();
 
     /**
-     * 把姿态采样喂给它，就能得到参考系速度。
+     * 一侧的完整状态：范围集合 + 刷新策略 + 速度跟踪器。
      *
-     * <p>Sable 只提供姿态（位置+朝向），没有速度。差分是唯一可行的来源，
-     * 而差分的正确性（dt 处理、四元数相对旋转、容量上限）全部在这个纯类里有单测。
+     * <p>打包在一起是为了让"两侧必须各持一份"这件事在类型上就成立——
+     * 改动前它们是三个散落的静态字段，很容易被后来人合并成一个（那正是上面说的缺陷）。
      */
-    private static final PoseDiffVelocityTracker VELOCITY = new PoseDiffVelocityTracker();
+    private record Side(String name, InterestRanges ranges, SubLevelRefreshPolicy policy,
+                        PoseDiffVelocityTracker velocity) {
+    }
+
+    private static final Side CLIENT = new Side(
+            "client", new InterestRanges(), new SubLevelRefreshPolicy(), new PoseDiffVelocityTracker());
+    private static final Side SERVER = new Side(
+            "server", new InterestRanges(), new SubLevelRefreshPolicy(), new PoseDiffVelocityTracker());
 
     /**
-     * 每个调用方上次刷新的 tick。
+     * "有人查了一个索引里没有的 UUID"。
      *
-     * <p>为什么按调用方分开记：服务端用 {@code getTickCount()}、客户端用 {@code level.getGameTime()}，
-     * 两个计数器彼此独立。共用一个去重键的话，在单机集成服务器上两边几乎永远不会相等，
-     * 等于去重完全失效——每帧都整份枚举一次。
+     * <p>这是"声明的范围漏了这艘船"的唯一信号。置位后由下一次
+     * {@link SubLevelRefreshPolicy} 决策消费成一次强制全量回扫。
      */
-    private static final java.util.concurrent.ConcurrentMap<String, Long> REFRESHED_AT =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile boolean missPending;
 
-    /** 两个刷新点的名字，用作 {@link #REFRESHED_AT} 的键。 */
-    private static final String CLIENT = "client";
-    private static final String SERVER = "server";
+    /**
+     * 已知查不到的 UUID（有界负缓存）。
+     *
+     * <p>为什么需要它：一条指向<b>已销毁</b>子层级的陈旧门链会每帧都 miss。
+     * 如果每次 miss 都触发回扫，就等于把回扫变成每 {@code forcedScanInterval} tick 一次、
+     * 永不停止。把 miss 过的 id 记下来之后，同一个 id 只在<b>第一次</b> miss 时触发回扫；
+     * 之后要么它被索引到（从集合里移除），要么它就是真的不存在（不再浪费扫描）。
+     */
+    private static final java.util.Set<UUID> MISS_HINTS =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    private static final int MAX_MISS_HINTS = 32;
+
+    /**
+     * 索引条目在多少次扫描没有被看到之后被回收。
+     *
+     * <p>400 代。单机下每 tick 两次扫描（服务端 tick + 客户端 tick），约 200 tick = 10 秒；
+     * 专用服务器约 400 tick = 20 秒。取值依据：回退路径每 10 tick 全量一次，所以"活着且有人关心"
+     * 的船每 10 tick 就会被刷新一次；而"只在声明范围内"被索引的船，只要调用方持续声明就会持续刷新。
+     * 这么长时间没被任何一次枚举看见，意味着它要么被销毁了，要么已经离开了所有关注范围——
+     * 两种情况下继续留着都是纯浪费（还会让 {@code velocityOfSubLevel} 返回一个陈旧速度）。
+     */
+    public static final int INDEX_TTL_GENERATIONS = 400;
+
+    /** 上一次扫描的结果规模，供 {@link #describe()} 与调试叠加层显示。 */
+    private static volatile int lastScanHits;
 
     private SableCompat() {
     }
@@ -89,42 +196,241 @@ public final class SableCompat {
         }
     }
 
+    // ------------------------------------------------------------------
+    // 新增：声明关注范围
+    // ------------------------------------------------------------------
+
     /**
-     * 刷新 UUID -&gt; 子层级 的索引。
+     * 声明"我关心这个世界范围里的子层级"。
      *
-     * <p>每个游戏 tick 最多做一次。调用点应当放在已经拿得到 {@link Level} 的地方
-     * （客户端渲染帧、服务端 tick）。
+     * <p><b>这是本次改动新增的唯一入口。</b>调用方应当在自己的刷新点之前调用它，
+     * 传入"这一帧/这一 tick 真正需要的世界范围"：渲染侧给相机附近的盒子，
+     * 传送侧给门框附近的盒子。声明是幂等的——同一个盒子重复声明多少次，
+     * 最终都只产生一次查询，因此调用方不需要自己记"这一 tick 说过了没有"。
+     *
+     * <p>越界、NaN、超大范围会被裁剪或丢弃（见 {@link InterestRanges}），
+     * 静默处理：渲染与 tick 路径不该因为一次坏坐标就抛异常或刷日志。
+     *
+     * @param level 用于区分服务端/客户端两侧的范围集合；为 {@code null} 时直接忽略
+     * @return 是否被接受
+     */
+    public static boolean declareInterest(Level level, InterestRanges.Box box) {
+        if (level == null || box == null) {
+            return false;
+        }
+        if (!isAvailable()) {
+            return false;
+        }
+        return sideOf(level).ranges().add(box);
+    }
+
+    /**
+     * 声明一个以 {@code center} 为中心、{@code radius} 为半径的关注范围。
+     *
+     * <p>给"我知道门/相机在哪，但不想自己拼包围盒"的调用方用。半径会被
+     * {@link InterestRanges#MAX_EXTENT} 裁剪，所以传一个荒谬的大半径不会变成全量查询。
+     *
+     * @param level  用于区分两侧；为 {@code null} 时直接忽略
+     * @param center 世界坐标中心；为 {@code null} 时直接忽略
+     * @param radius 半径（格）；负数/NaN 会被丢弃
+     */
+    public static boolean declareInterestAround(Level level, Vector3d center, double radius) {
+        if (level == null || center == null) {
+            return false;
+        }
+        return declareInterest(level,
+                InterestRanges.Box.around(center.x, center.y, center.z, radius));
+    }
+
+    /**
+     * 丢弃某一侧尚未被消费的声明。
+     *
+     * <p>切换维度、卸载世界、以及测试里需要"从干净状态开始"时用。正常路径不需要调用它：
+     * {@link #refresh} 每次都会把声明取走（取走即清空），这是"范围集合不会无界增长"的保证。
+     */
+    public static void clearInterest(Level level) {
+        if (level == null) {
+            CLIENT.ranges().clear();
+            SERVER.ranges().clear();
+            return;
+        }
+        sideOf(level).ranges().clear();
+    }
+
+    /**
+     * 显式请求下一次刷新做一次全量回扫。
+     *
+     * <p>给"我知道自己漏了"的场景用（例如命令重新绑定了门、或者客户端刚切换维度）。
+     * 与 miss 触发的回扫共用同一个防抖窗口，所以不会因为被每帧调用而变成每帧回扫。
+     */
+    public static void requestFullRescan() {
+        missPending = true;
+    }
+
+    // ------------------------------------------------------------------
+    // 刷新
+    // ------------------------------------------------------------------
+
+    /**
+     * 按需刷新 UUID -&gt; 子层级 的索引。
+     *
+     * <p>每个游戏 tick 最多做一次实际工作，<b>而且不一定做</b>：
+     * <ul>
+     *   <li>有人声明了关注范围 → 只枚举这些范围（主路径）；</li>
+     *   <li>没人声明 → 每 {@link SubLevelRefreshPolicy#DEFAULT_FULL_SCAN_INTERVAL_TICKS} tick
+     *       做一次全量回扫（回退路径，保证现有调用点不回退）；</li>
+     *   <li>发生 miss → 在防抖窗口内补一次全量回扫（安全网）；</li>
+     *   <li>其余情况 → 直接返回，一次 Sable 调用都不做。</li>
+     * </ul>
+     *
+     * <p>调用点不需要改：仍然放在已经拿得到 {@link Level} 的地方（客户端渲染帧、服务端 tick）。
      */
     public static void refresh(Level level, long gameTime) {
         if (level == null) {
             return;
         }
-        String side = level.isClientSide() ? CLIENT : SERVER;
-        if (Long.valueOf(gameTime).equals(REFRESHED_AT.get(side))) {
+        Side side = sideOf(level);
+
+        // 注意顺序：先问"有没有声明"再决策，但只在真的要按范围查时才 drain。
+        // 反过来（先 drain 再决策）会在"这一 tick 已经刷新过"时把调用方的声明丢掉，
+        // 下一 tick 就变成"没人声明"→ 退化回全量回扫。这个 bug 很隐蔽：只在
+        // "渲染帧比 tick 快"或"服务端两个 handler 顺序颠倒"时才出现。
+        boolean hasRanges = side.ranges().pendingCount() > 0;
+        SubLevelRefreshPolicy.Mode mode = side.policy().decide(
+                gameTime, hasRanges, missPending, CACHE.isEmpty());
+        if (mode == SubLevelRefreshPolicy.Mode.NONE) {
             return;
         }
-        REFRESHED_AT.put(side, gameTime);
         if (!isAvailable()) {
+            // Sable 被移除/加载失败：索引已经没有意义，清掉让上层按恒等姿态降级
             CACHE.clear();
+            MISS_HINTS.clear();
+            CLIENT.ranges().clear();
+            SERVER.ranges().clear();
+            missPending = false;
             return;
         }
         try {
-            CACHE.clear();
-            for (SubLevelAccess access : SableCompanion.INSTANCE.getAllIntersecting(level, EVERYTHING)) {
-                UUID id = access.getUniqueId();
-                CACHE.put(id, access);
-                // 同一 tick 只采样一次：PoseDiffVelocityTracker 对 dt<=0 返回零速度且不覆盖基准，
-                // 但重复采样也是白算，这里用 gameTime 去重后本来就每 tick 一次。
-                VELOCITY.observe(id, toPose(access.logicalPose()), gameTime);
+            if (mode == SubLevelRefreshPolicy.Mode.RANGED) {
+                List<InterestRanges.Box> boxes = side.ranges().drain();
+                int hits = 0;
+                for (InterestRanges.Box box : boxes) {
+                    hits += scan(level, box, gameTime, side);
+                }
+                lastScanHits = hits;
+            } else {
+                missPending = false;
+                lastScanHits = scan(level, null, gameTime, side);
+                // 全量回扫时顺手把"玩家所在的船"直接索引一遍。
+                // 这是 O(玩家数) 的精确发现，不需要包围盒，也不依赖任何声明——
+                // 它覆盖了最常见的一类：玩家站在船上，那艘船上有一扇门。
+                indexTrackedShips(level, gameTime, side);
             }
         } catch (Throwable t) {
-            // 枚举失败就当作"这一 tick 不知道任何子层级"：上层退回恒等姿态，画面只是不跟着船动
-            CACHE.clear();
+            // 枚举失败<b>不再清空索引</b>。改动前是 clear()，那会让一次偶发异常把所有门
+            // 打回恒等姿态（船载门整体偏移），比"这一 tick 少更新几艘船"糟糕得多。
+            // 保持旧索引 + 下一 tick 重试，是更安全的降级。
+        }
+        evictStale();
+    }
+
+    /**
+     * 枚举一个范围（{@code box == null} 表示全量回扫），把结果并入索引。
+     *
+     * @return 本次枚举到的子层级数量（性能证据）
+     */
+    private static int scan(Level level, InterestRanges.Box box, long tick, Side side) {
+        BoundingBox3d query = box == null
+                ? FULL_SCAN_BOX
+                : new BoundingBox3d(box.minX(), box.minY(), box.minZ(), box.maxX(), box.maxY(), box.maxZ());
+        long generation = GENERATION.incrementAndGet();
+        int hits = 0;
+        for (SubLevelAccess access : SableCompanion.INSTANCE.getAllIntersecting(level, query)) {
+            if (index(access, tick, generation, side)) {
+                hits++;
+            }
+        }
+        return hits;
+    }
+
+    /** 把一条枚举结果并入索引，并采样一次姿态供速度差分使用。 */
+    private static boolean index(SubLevelAccess access, long tick, long generation, Side side) {
+        if (access == null) {
+            return false;
+        }
+        UUID id = access.getUniqueId();
+        if (id == null) {
+            return false;
+        }
+        CACHE.put(id, new Indexed(access, generation));
+        // 找到了就从负缓存里移除：下次它再 miss 时应当重新触发回扫
+        MISS_HINTS.remove(id);
+        // 同一 tick 只采样一次：PoseDiffVelocityTracker 对 dt<=0 返回零速度且不覆盖基准，
+        // 但重复采样也是白算（一次四元数归一化 + 两次向量分配）
+        side.velocity().observe(id, toPose(access.logicalPose()), tick);
+        return true;
+    }
+
+    /**
+     * 把"玩家所在的子层级"直接并入索引。
+     *
+     * <p>为什么不走包围盒：Sable 的 {@code getTrackingOrVehicleSubLevel(entity)} 是 O(1) 的
+     * 精确查询（先看实体跟踪的子层级，再看它的载具所在的子层级），比"用盒子去筛"既准又便宜。
+     * 这一条覆盖了船载门最常见的场景，而且完全不依赖调用方声明范围。
+     *
+     * <p>只做<b>增量</b>：查不到就跳过，绝不移除已有索引——它是发现路径，不是权威列表。
+     */
+    private static void indexTrackedShips(Level level, long tick, Side side) {
+        long generation = GENERATION.incrementAndGet();
+        for (Player player : level.players()) {
+            try {
+                index(SableCompanion.INSTANCE.getTrackingOrVehicleSubLevel(player), tick, generation, side);
+            } catch (Throwable ignored) {
+                // 单个实体查询失败不该影响整次刷新（实体刚跨维度、Sable 内部状态未就绪都会走到这里）
+            }
         }
     }
 
     /**
+     * 回收长时间没被枚举到的索引条目。
+     *
+     * <p>用 {@code remove(key, value)} 而不是 {@code remove(key)}：并发下如果另一个线程
+     * 刚好刷新了同一条（value 变了），无条件删除会把新条目一起删掉，表现为"船突然不动了"。
+     */
+    private static void evictStale() {
+        if (CACHE.isEmpty()) {
+            return;
+        }
+        long now = GENERATION.get();
+        for (Map.Entry<UUID, Indexed> entry : CACHE.entrySet()) {
+            Indexed indexed = entry.getValue();
+            if (indexed == null) {
+                continue;
+            }
+            if (now - indexed.generation() > INDEX_TTL_GENERATIONS) {
+                if (CACHE.remove(entry.getKey(), indexed)) {
+                    // 两份跟踪器都要清：同一条船可能被两侧都采样过
+                    CLIENT.velocity().forget(entry.getKey());
+                    SERVER.velocity().forget(entry.getKey());
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 查询（签名保持不变）
+    // ------------------------------------------------------------------
+
+    /**
      * 取某个子层级当前（logical）姿态。
+     *
+     * <p><b>姿态是现取的，不是缓存值。</b>索引只回答"这个 UUID 存在吗"，
+     * 真正的姿态每次调用 {@code logicalPose()} 现拿。因此"索引每 N tick 才刷新一次"
+     * 不会让门的位置变旧，只会让新出现的船在最多 N tick 内查不到。
+     *
+     * <p>查不到时置一次 miss 信号：这是"声明范围漏了这艘船"的唯一线索，
+     * 由下一次 {@link #refresh} 消费成一次全量回扫。重复 miss 同一个 id 不会反复触发
+     * （见 {@link #MISS_HINTS}）。
      *
      * @return 索引里没有该 UUID、或 Sable 不在场时返回 empty（上层按恒等姿态处理）
      */
@@ -134,15 +440,29 @@ public final class SableCompat {
         if (subLevelId == null) {
             return Optional.empty();
         }
-        SubLevelAccess access = CACHE.get(subLevelId);
-        if (access == null) {
+        Indexed indexed = CACHE.get(subLevelId);
+        if (indexed == null) {
+            noteMiss(subLevelId);
             return Optional.empty();
         }
         try {
-            return Optional.of(toPose(access.logicalPose()));
+            return Optional.of(toPose(indexed.access().logicalPose()));
         } catch (Throwable t) {
             return Optional.empty();
         }
+    }
+
+    /** 记录一次 miss；同一个 id 只触发一次强制回扫，避免陈旧门链把回扫变成常态。 */
+    private static void noteMiss(UUID subLevelId) {
+        if (MISS_HINTS.contains(subLevelId)) {
+            return;
+        }
+        if (MISS_HINTS.size() >= MAX_MISS_HINTS) {
+            // 提示集合无界增长比"多一次回扫"危险得多，满了就整体清空
+            MISS_HINTS.clear();
+        }
+        MISS_HINTS.add(subLevelId);
+        missPending = true;
     }
 
     /**
@@ -171,6 +491,10 @@ public final class SableCompat {
      * <p>建门时用它决定这扇门是"世界门"还是"船载门"。Sable 的子层级方块位于 plot 网格里
      * 的极远坐标，所以玩家在船上点出来的 {@code BlockPos} 其实是 plot 坐标——
      * 这正是为什么不能一律按世界坐标记录。
+     *
+     * <p>这条路径<b>不走索引</b>：{@code getContaining} 是 plot 网格的 O(1) 查表
+     * （{@code SubLevelContainer#getPlot(chunkX, chunkZ)}），比任何枚举都便宜，
+     * 所以它不需要关心索引是否新鲜。
      */
     public static java.util.Optional<UUID> subLevelAt(Level level, Vector3d worldPos) {
         if (level == null || worldPos == null || !isAvailable()) {
@@ -192,12 +516,16 @@ public final class SableCompat {
      * 就会变成"局部坐标是几百万"的荒谬值，传送和渲染都会当场崩。
      */
     public static java.util.Optional<Vector3d> toSubLevelLocal(UUID subLevelId, Vector3d worldPos) {
-        SubLevelAccess access = subLevelId == null ? null : CACHE.get(subLevelId);
-        if (access == null || worldPos == null) {
+        Indexed indexed = subLevelId == null ? null : CACHE.get(subLevelId);
+        if (indexed == null || worldPos == null) {
+            if (subLevelId != null && worldPos != null) {
+                // 这也是"漏了一艘船"的信号：建门时算不出局部坐标会让门落到世界原点附近
+                noteMiss(subLevelId);
+            }
             return java.util.Optional.empty();
         }
         try {
-            net.minecraft.world.phys.Vec3 local = access.logicalPose().transformPositionInverse(
+            net.minecraft.world.phys.Vec3 local = indexed.access().logicalPose().transformPositionInverse(
                     new net.minecraft.world.phys.Vec3(worldPos.x, worldPos.y, worldPos.z));
             return java.util.Optional.of(new Vector3d(local.x, local.y, local.z));
         } catch (Throwable t) {
@@ -210,12 +538,28 @@ public final class SableCompat {
      *
      * <p><b>取不到的语义是"零速度"，不是失败</b>：调用方不需要分支，直接
      * {@code orElse(FrameVelocity.ZERO)}。首次采样、刚出现、Sable 不在场都属于这种情况。
+     *
+     * <p>读的是<b>服务端</b>那份跟踪器：唯一的消费者是 {@code PortalTeleportService}
+     * （服务端线程）。客户端那份目前没有消费者——渲染用的是姿态而不是速度——
+     * 但必须存在，否则客户端每帧的采样会把服务端的基准样本覆盖掉（见类注释）。
+     *
+     * <p><b>采样间隔可能大于 1 tick</b>（按需刷新之后），此时返回的是这段时间的平均速度。
      */
     public static java.util.Optional<FrameVelocity> velocityOfSubLevel(UUID subLevelId) {
         if (!isAvailable() || !CACHE.containsKey(subLevelId)) {
             return java.util.Optional.empty();
         }
-        return java.util.Optional.of(VELOCITY.lastKnown(subLevelId));
+        return java.util.Optional.of(SERVER.velocity().lastKnown(subLevelId));
+    }
+
+    /** 当前索引里的子层级数量（调试与性能证据用）。 */
+    public static int indexedCount() {
+        return CACHE.size();
+    }
+
+    /** 某一侧尚未被消费的声明数量（调试与测试用）。 */
+    public static int pendingInterestCount(Level level) {
+        return level == null ? 0 : sideOf(level).ranges().pendingCount();
     }
 
     /** 探测结果的人类可读描述，供日志与调试叠加层显示。保证非空。 */
@@ -224,9 +568,18 @@ public final class SableCompat {
             return "absent";
         }
         try {
-            return "sable=present indexed=" + CACHE.size();
+            return "sable=present indexed=" + CACHE.size()
+                    + " lastHits=" + lastScanHits
+                    + " full=" + (SERVER.policy().fullScanCount() + CLIENT.policy().fullScanCount())
+                    + " ranged=" + (SERVER.policy().rangedScanCount() + CLIENT.policy().rangedScanCount())
+                    + " skipped=" + (SERVER.policy().skippedCount() + CLIENT.policy().skippedCount())
+                    + " pending=" + (CLIENT.ranges().pendingCount() + SERVER.ranges().pendingCount());
         } catch (Throwable t) {
             return "sable=present (describe failed: " + t.getClass().getSimpleName() + ")";
         }
+    }
+
+    private static Side sideOf(Level level) {
+        return level.isClientSide() ? CLIENT : SERVER;
     }
 }
