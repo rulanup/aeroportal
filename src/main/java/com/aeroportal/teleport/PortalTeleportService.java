@@ -119,6 +119,27 @@ public final class PortalTeleportService {
         AABB search = boundingBox(geometry).inflate(SEARCH_MARGIN);
 
         for (Entity entity : level.getEntitiesOfClass(Entity.class, search)) {
+            // 乘客跟着载具走，不单独处理。
+            //
+            // 为什么：MC 的 Entity#changeDimension 已经处理了乘客——它先 unRide、对每个乘客递归
+            // changeDimension、再 startRiding 重新骑上；同维度的 teleportTo 也会 teleportPassengers。
+            // 如果这里再把乘客单独传一次，就会出现"乘客被传两次"或"位置互相打架"，
+            // 而且结果**取决于遍历顺序**（载具先 → 乘客被带走；乘客先 → 乘客自己走），
+            // 这正是之前那条骑乘测试时红时绿的根因。
+            //
+            // 附带好处：玩家作为乘客时不走 ServerPlayer#teleportTo → 不进 connection.teleport，
+            // 因此绕开了 Sable 那个按源船 pose 改写坐标包的 @WrapOperation 分支。
+            //
+            // 例外：载具不在搜索盒里（比如玩家骑着一匹探出盒外的马）时，乘客是孤儿，
+            // 没有载具会带它走，只能单独传送——那种情况才需要先下船。
+            if (entity.isPassenger()) {
+                Entity vehicle = entity.getVehicle();
+                boolean vehicleInRange = vehicle != null && !vehicle.isRemoved()
+                        && search.contains(vehicle.position());
+                if (vehicleInRange) {
+                    continue;
+                }
+            }
             Vector3d current = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
             Sample previous = samples.put(entity.getUUID(), new Sample(current, level.getGameTime()));
             if (previous == null) {
@@ -203,17 +224,9 @@ public final class PortalTeleportService {
         Vector3d newVel = PortalTransform.mapRelativeVelocity(src, dst,
                 new Vector3d(delta.x, delta.y, delta.z));
 
-        // 传送前先下船。
-        //
-        // 为什么必须：Sable 的 ServerPlayerMixin 用 @WrapOperation 包了
-        // ServerGamePacketListenerImpl.teleport(DDDFF)，条件分支是
-        //   getVehicle() == null            → 原样调用
-        //   getContaining(vehicle) == null  → 原样调用
-        //   否则                             → absMoveTo(世界坐标) + 手动发
-        //                                      ClientboundPlayerPositionPacket(plot 坐标)
-        // 最后那条按**源船**的 pose 做 transformPositionInverse——而传送之后玩家已经不在那艘船上了，
-        // 客户端收到的坐标必然是错的（表现为：骑载具过门后被拉回原船 / 位置瞬移）。
-        // 站着的玩家（无载具）走第一条分支，本来就不受影响；这里防的是"骑着船上的矿车/船过门"。
+        // 孤儿乘客兜底：正常情况下列表里根本不会有"载具在范围内的乘客"（循环开头已经跳过），
+        // 能走到这里的乘客说明它的载具不在本门附近——那就不存在"被载具带走"这回事，
+        // 必须先下船，否则会带着一个留在原地的载具关系穿门。
         if (entity.getVehicle() != null) {
             entity.stopRiding();
         }

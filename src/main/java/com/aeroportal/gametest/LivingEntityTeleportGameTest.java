@@ -153,20 +153,25 @@ public class LivingEntityTeleportGameTest {
      * 它验证的是**我们那一半**（传送前 stopRiding），不验证 Sable 的改写分支本身
      * （那个需要真实子层级，GameTest 里造不出来）。
      */
-    // 停用：这条测试**不稳定**，而且不稳定暴露的是一类设计缺陷，不是偶发。
-    //
-    // 实测：同一份代码一次绿一次红。红的时候断言是「过门后仍骑着载具」。
-    // 根因：传送服务遍历搜索盒内的**所有**实体。乘客与载具都在盒内，
-    // 行的先后决定了结果：
-    //   - 乘客先被处理 → stopRiding() 生效，断言通过；
-    //   - 载具先被处理 → 载具被传送走，乘客作为 passenger 被 MC 一起带过去，
-    //     乘客自己**从未被单独传送**，stopRiding() 根本没执行，断言失败。
-    // 也就是说"骑乘过门"的结果取决于遍历顺序，这本身就是一个需要先想清楚的语义问题
-    // （乘客该跟载具走，还是该被独立传送？），不是测试写法能绕过的。
-    //
-    // 保留方法体作为可执行记录；语义定清楚后再启用。
-    // @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living")
-    public static void testRidingPassengerDismountsBeforeTeleport(GameTestHelper helper) {
+    /**
+     * 骑着载具过门：**乘客跟着载具走**。
+     *
+     * <p><b>这是本轮定下的语义</b>，理由三条：
+     * <ol>
+     *   <li>最符合直觉——骑矿车过门，人和车一起到对面；</li>
+     *   <li>MC 本身就这么做：{@code Entity#changeDimension} 先 {@code unRide()}、对每个乘客递归
+     *       {@code changeDimension}、再 {@code startRiding} 重新骑上；同维度的 {@code teleportTo}
+     *       也会 {@code teleportPassengers}；</li>
+     *   <li>玩家作为乘客时不走 {@code ServerPlayer#teleportTo} → 不进 {@code connection.teleport}，
+     *       因此绕开 Sable 那个按源船 pose 改写坐标包的 {@code @WrapOperation} 分支。</li>
+     * </ol>
+     *
+     * <p><b>为什么之前这条测试时红时绿：</b>传送服务遍历搜索盒内所有实体，乘客与载具都在盒内。
+     * 乘客先被处理 → 它自己走一遍；载具先被处理 → 乘客被 MC 带走。结果取决于遍历顺序。
+     * 现在循环开头会跳过"载具也在范围内"的乘客，只由载具带它走，顺序不再影响结果。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living")
+    public static void testRidingPassengerFollowsItsVehicle(GameTestHelper helper) {
         PortalLinkManager links = AeroPortals.links();
         helper.assertTrue(links != null, "portal link manager not initialised");
         ServerLevel level = helper.getLevel();
@@ -180,37 +185,35 @@ public class LivingEntityTeleportGameTest {
                 PortalEndpoint.world(bOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
                 level.dimension(), level.dimension());
 
-        // 乘客与载具都放在门面进入侧。
-        Zombie rider = helper.spawnWithNoFreeWill(EntityType.ZOMBIE, 1, 1, 1);
-        rider.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z + 0.4);
-        rider.setNoGravity(true);
-        rider.setInvulnerable(true);
-
         net.minecraft.world.entity.vehicle.Minecart cart =
                 helper.spawn(EntityType.MINECART, 1, 1, 1);
         cart.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z + 0.4);
         cart.setNoGravity(true);
-        // 让僵尸骑上矿车：这就是 Sable 改写分支的触发条件（getVehicle() != null）。
+
+        Zombie rider = helper.spawnWithNoFreeWill(EntityType.ZOMBIE, 1, 1, 1);
+        rider.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z + 0.4);
+        rider.setNoGravity(true);
+        rider.setInvulnerable(true);
         rider.startRiding(cart, true);
         helper.assertTrue(rider.getVehicle() != null, "前置条件不成立：僵尸没有骑上矿车");
 
         helper.onEachTick(() -> {
-            // **必须给载具速度，不是给乘客**：骑乘实体的位置由载具的 positionRider 决定，
-            // 对乘客 setDeltaMovement 不会让它移动（实测位置一动不动、180 tick 都没过门）。
+            // 只给载具速度：骑乘实体的位置由载具的 positionRider 决定，
+            // 对乘客 setDeltaMovement 不会让它移动（实测过：位置一动不动）。
             if (!cart.isRemoved()) {
                 cart.setDeltaMovement(0, 0, -CROSSING_SPEED);
             }
-            if (!rider.isRemoved()) {
-                rider.setDeltaMovement(0, 0, -CROSSING_SPEED);
-            }
-            if (rider.position().distanceToSqr(bOrigin.x + 1.0, bOrigin.y + 1.0, bOrigin.z) < 9.0) {
-                // 核心断言：过门后乘客关系已被解除（这就是传送前 stopRiding 的效果）。
-                helper.assertTrue(rider.getVehicle() == null,
-                        "过门后仍骑着载具；Sable 的 teleport 包改写会把客户端坐标算错");
+            if (cart.position().distanceToSqr(bOrigin.x + 1.0, bOrigin.y + 1.0, bOrigin.z) < 9.0) {
+                // 核心断言：乘客**仍然骑着**载具，且两者都在目标侧——这就是"跟着载具走"。
+                helper.assertTrue(rider.getVehicle() != null,
+                        "乘客不该被单独传送；它应当由载具带走");
+                helper.assertTrue(rider.position().distanceToSqr(
+                                bOrigin.x + 1.0, bOrigin.y + 1.0, bOrigin.z) < 16.0,
+                        "乘客应当跟着载具到了目标侧，实测 " + rider.position());
                 helper.succeed();
             }
             helper.assertTrue(helper.getTick() < 180,
-                    "180 tick 内没有过门；当前 " + rider.position() + " 载具 " + rider.getVehicle());
+                    "180 tick 内载具没有过门；当前 " + cart.position() + " 速度 " + cart.getDeltaMovement());
         });
     }
 }
