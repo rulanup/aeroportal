@@ -46,12 +46,59 @@ public final class PortalTransform {
      * 速度映射：先扣除出发侧参考系速度，旋转到目标侧，再叠加目标侧参考系速度。
      *
      * <p>静止门（两侧 {@link FrameVelocity#ZERO}）时退化为纯旋转，模长不变。
+     *
+     * <p><b>入参 {@code v} 的语义是「世界系真实速度」</b>：本方法会主动减掉 {@code srcFrame.at(p)}，
+     * 所以调用方必须传"已经含参考系拖带"的速度。{@code Entity#getDeltaMovement()} <b>不是</b>这个值——
+     * Sable 用改写位置的方式携带实体（{@code EntitySubLevelUtil#setOldPosNoMovement} 把
+     * xOld/xo/yOld/yo/zOld/zo 全设成同一个位置值，位移被抹平），实体的 deltaMovement 因此停在
+     * "相对载具"的数值上，世界速度 = deltaMovement + 参考系速度。传错时参考系速度被<b>扣两次</b>、
+     * 目标侧又<b>加一次</b>；两侧在同一艘船上时误差恒等于 {@code v_src - R·v_src}（{@code R} 为两门间旋转），
+     * 而正确值是 0。需要"相对进、相对出"语义时用 {@link #mapRelativeVelocity}。
      */
     public static Vector3d mapVelocity(PortalGeometry src, PortalGeometry dst, Vector3d p, Vector3d v,
                                        FrameVelocity srcFrame, FrameVelocity dstFrame) {
         Vector3d relative = new Vector3d(v).sub(srcFrame.at(p));
         Vector3d mapped = rotateDirection(src, dst, relative);
         return mapped.add(dstFrame.at(mapPosition(src, dst, p)));
+    }
+
+    /**
+     * 相对速度映射：把「实体相对出发侧参考系的速度」旋转成「相对目标侧参考系的速度」。
+     *
+     * <p>这是船载门场景下该用的速度映射。它与 {@link #mapVelocity} 的差别不在算法，而在
+     * <b>参考系速度由谁负责</b>：这里一项都不出现，因为它们在正确的入/出约定下恒等相消。
+     *
+     * <h2>为什么参考系速度会整项消掉</h2>
+     * <p>设 {@code d} 为实体的 {@code deltaMovement}，{@code v_s}/{@code v_d} 为两侧参考系在相应点的速度。
+     * 按 Sable 的携带方式（改写位置、不给加速度）有：
+     * <pre>
+     *   世界速度        w  = d + v_s                （载具把实体抬着走，d 是它自己的位移）
+     *   过门后应有      w' = R·(w - v_s) + v_d       （相对速度按两门间的旋转 R 搬过去）
+     *   deltaMovement   d' = w' - v_d
+     * </pre>
+     * 两式相消得 {@code d' = R·d}。所以本函数既不需要 {@link FrameVelocity} 参数，
+     * 也就不会踩"该在哪个点采样参考系速度"这个坑。
+     *
+     * <h2>已知取舍（知情选择，不是 bug）</h2>
+     * <p>本语义保证<b>相对参考系的轨迹连续</b>，不保证<b>世界动量连续</b>：
+     * <ul>
+     *   <li>两侧同一艘船、{@code d = 0} → 输出 0，人稳稳站在甲板上；</li>
+     *   <li>目标侧静止、{@code d = 0} → 输出 0，人<b>不会</b>带着船速飞出去。这与
+     *       {@code PortalTransformTest#testSourceFrameVelocityIsSubtracted} 里
+     *       "随船运动过门后应静止"的既有期望同向。</li>
+     * </ul>
+     * <p>若将来要的是世界动量连续（船上的人穿过静止门后被以船速抛出），公式得改成
+     * {@code R·(d + v_s) - v_d}；但那样"同船静止"就不再是 0。两者不可兼得，
+     * 除非 {@code R} 恰好把 {@code v_s} 映回自己。
+     *
+     * @param relative 实体<b>相对出发侧参考系</b>的速度，即 {@code Entity#getDeltaMovement()} 原值；
+     *                 世界轴、单位「每 tick 格」，与 deltaMovement 同制
+     * @return 相对目标侧参考系的速度，可直接交给 {@code Entity#setDeltaMovement}
+     */
+    public static Vector3d mapRelativeVelocity(PortalGeometry src, PortalGeometry dst, Vector3d relative) {
+        // 只剩一次旋转。用 rotateDirection 而不是在这里另算一遍矩阵，是为了让"速度映射与位置映射
+        // 共用同一个 R"这件事只有一处实现（rotationBetween）——两套旋转各说各话是这类 bug 的温床。
+        return rotateDirection(src, dst, relative);
     }
 
     public static Quaterniond mapRotation(PortalGeometry src, PortalGeometry dst, Quaterniond q) {

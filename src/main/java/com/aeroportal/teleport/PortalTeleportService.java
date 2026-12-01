@@ -144,29 +144,8 @@ public final class PortalTeleportService {
             PortalEndpoint dstEndpoint = sideA ? link.b() : link.a();
             PortalGeometry destination = dstEndpoint.resolve(links.frameProvider());
             // 门可能在动（船上）。速度必须两侧都算：只扣不加等于后退，只加不扣等于速度翻倍。
-            Vector3d entityPos = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
-            teleport(level, entity, geometry, destination, destinationDim,
-                    frameVelocity(level, srcEndpoint.space(), entityPos),
-                    frameVelocity(level, dstEndpoint.space(), entityPos));
+            teleport(level, entity, geometry, destination, destinationDim);
         }
-    }
-
-    /**
-     * 把参考系换算成速度场。
-     *
-     * <p>取不到的语义是零速度，不是失败：Sable 不在场、子层级刚出现、首帧采样都属于这种情况，
-     * 调用方不该为此分支。世界坐标系恒为零速度。
-     */
-    private static FrameVelocity frameVelocity(ServerLevel level, FrameSpace space, Vector3d at) {
-        if (space instanceof FrameSpace.SubLevel sub) {
-            // 优先按**实体所在的那个点**取速度：参考系在旋转时，点速度 = 质心速度 + ω × r，
-            // 在门原点采样会丢掉 ω 项（ω 大、船大时误差可达每 tick 半格）。
-            // velocityAt 取不到（Sable 不在场/索引未命中）时再退回与位置无关的版本。
-            return com.aeroportal.compat.SableCompat.velocityAt(level, sub.id(), at)
-                    .or(() -> com.aeroportal.compat.SableCompat.velocityOfSubLevel(sub.id()))
-                    .orElse(FrameVelocity.ZERO);
-        }
-        return FrameVelocity.ZERO;
     }
 
     /**
@@ -210,14 +189,19 @@ public final class PortalTeleportService {
     }
 
     private void teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
-                          ResourceKey<Level> destinationDim,
-                          FrameVelocity srcFrame, FrameVelocity dstFrame) {
+                          ResourceKey<Level> destinationDim) {
         Vector3d pos = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
         Vector3d newPos = PortalTransform.mapPosition(src, dst, pos);
 
+        // 速度用**相对语义**：getDeltaMovement() 在 Sable 载具上只含实体自身运动，
+        // **不含船速**（Sable 靠每 tick 改写位置携带实体，全 jar 没有任何路径把船速写进 dm）。
+        // 若按"世界速度"处理并扣掉源侧参考系速度，就会扣掉一个本来不存在的量，
+        // 表现为：目标门静止时人以约一倍船速被**反向射出**；同船异基底几何时被弹到 3 倍船速。
+        // 正确语义：相对源门的运动被刚体旋转到目标门，过门后相对目标门保持同样的相对运动。
+        //   d' = R · d        （推导：w = d + v_src；w' = R·(w − v_src) + v_dst = R·d + v_dst；d' = w' − v_dst = R·d）
         Vec3 delta = entity.getDeltaMovement();
-        Vector3d newVel = PortalTransform.mapVelocity(src, dst, pos,
-                new Vector3d(delta.x, delta.y, delta.z), srcFrame, dstFrame);
+        Vector3d newVel = PortalTransform.mapRelativeVelocity(src, dst,
+                new Vector3d(delta.x, delta.y, delta.z));
 
         Vec3 look = entity.getLookAngle();
         Vector3d newLook = PortalTransform.rotateDirection(src, dst, new Vector3d(look.x, look.y, look.z));
