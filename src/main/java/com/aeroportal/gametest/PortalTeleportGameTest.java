@@ -188,18 +188,19 @@ public class PortalTeleportGameTest {
      */
     // 重新启用。曾因"下界也用结构坐标"而在 CI 卡死十几分钟（见方法注释里的坐标来源一节），
     // 现在下界那侧固定用近原点坐标并主动挖空；timeoutTicks 是显式上限，避免任何情况再挂死。
-    // 停用（第二轮）：这条测试暴露的是**产品问题，不是测试问题**，不该靠放宽断言掩盖。
+    // 曾经把他误判成"产品问题"，结论已撤回，记录在这里避免重踩：
     //
-    // 实测记录：
-    //   - 用远坐标（结构坐标约 -7.2M 量级）→ 曾在本地偶发通过，但会把 CI 卡死十几分钟（极远区块生成）；
-    //   - 改用近原点坐标（下界 0,63,0，并预先 getChunk(0,0) + 挖空落点）→ 连跑 3 次全部失败，
-    //     失败信息是"下界里没有出现同一个物品"。断言已从「AABB 范围内找」改成「按 UUID 直接查」，
-    //     所以不是落点漂移导致的误判——**物品确实没有到达下界**。
+    // 症状：断言"下界里没有出现同一个物品"，且 byId 与 getAll 两种查法都是 0 个物品实体。
+    // 误判：以为跨维度传送没生效。
+    // 真相：传送一直是好的。诊断日志显示 changeDimension 返回了非 null 实体、UUID 与位置都正确
+    //   （target=(1,64,0.35), oldRemoved=true）。问题在**目标区块只是"已加载"、还不是"实体 ticking"**：
+    //   changeDimension 末尾的 addDuringTeleport 会把新实体放进 PersistentEntitySectionManager
+    //   的待插入队列，等区块进入 entity-ticking 才真正落位，在那之前任何实体查询都看不到它。
+    // 修法：测试里对目标区块调 setChunkForced(..., true)（真机上由 PORTAL 票据 + 玩家距离保证 ticking）。
     //
-    // 结论：跨维度传送（PortalTeleportService 的 changeDimension 分支）在 GameTest 环境下
-    //   没有真正生效，原因未定（候选：目标区块未 ticking、changeDimension 对 ItemEntity 返回 null、
-    //   PORTAL 票据未及时生效）。这是 v1 的核心能力，必须先查清，不能标记为已通过。
-    // @GameTest(template = "portal_platform", timeoutTicks = 200)
+    // 教训：先确认"实体是否真的被加入了世界"（读 changeDimension 源码 + 打日志看返回值），
+    //   再去怀疑产品逻辑。查不到 == 不存在 是错误推断。
+    @GameTest(template = "portal_platform", timeoutTicks = 200)
     public static void testCrossDimensionTeleport(GameTestHelper helper) {
         PortalLinkManager links = AeroPortals.links();
         helper.assertTrue(links != null, "portal link manager not initialised");
@@ -232,6 +233,13 @@ public class PortalTeleportGameTest {
         // 未加载区块里的实体会被当作不可访问而查不到，于是"传送成功但测试看不见"会伪装成失败。
         // 原点区块属于下界出生点区块带，通常已存在；即使要生成，也只是最便宜的那一块。
         nether.getChunk(netherX >> 4, netherZ >> 4);
+        // 关键：getChunk 只拿到"已加载"区块，还不是"实体 ticking"区块。
+        // changeDimension 内部的 addDuringTeleport 会把新实体放进
+        // PersistentEntitySectionManager 的待插入队列，等区块进入 entity-ticking 才真正落位；
+        // 不强制加载的话实体永远停在待插入状态，byId 与 getAll 两种查询都看不到它
+        // （实测：changeDimension 返回了非 null 实体、位置也正确，但 itemEntities=0）。
+        // 真机上由 PORTAL 票据 + 玩家距离保证 ticking，测试里必须显式强制。
+        nether.setChunkForced(netherX >> 4, netherZ >> 4, true);
 
         // 落点高度固定在 y=64：在下界基岩底（0~4）与基岩顶（123~127）之间，也高于 y=31 的岩浆海，
         // 又不需要像 getHeight(WORLD_SURFACE) 那样被告知"基岩顶 127"这种没用的答案。
@@ -274,12 +282,26 @@ public class PortalTeleportGameTest {
         helper.succeedWhen(() -> {
             helper.assertTrue(item.isRemoved(),
                     "物品没有离开主世界，跨维度传送没发生: " + item.position());
-            // 按 UUID 直接查，而不是在 expected 范围里找：跨维度落点会沿映射后的速度继续滑动，
-            // 按范围查询在漂移后**间歇性**找不到（本测试曾因此 flaky：同样代码一次绿一次红）。
-            // 按 UUID 查既确定，也比"范围内有东西"更强——它证明下界那个就是同一件物品。
+            // 三种查法依次尝试，并把各自的命中数写进失败信息——跨维度实体是
+            // addDuringTeleport 加入的，不同查法看到的集合不一样，只看一种会误判成"没传送"。
             net.minecraft.world.entity.Entity arrived = nether.getEntities().get(id);
+            int byIdHit = arrived != null ? 1 : 0;
+            int scannedHit = 0;
+            int itemCount = 0;
+            if (arrived == null) {
+                for (net.minecraft.world.entity.Entity candidate : nether.getEntities().getAll()) {
+                    if (candidate instanceof ItemEntity) {
+                        itemCount++;
+                    }
+                    if (candidate.getUUID().equals(id)) {
+                        arrived = candidate;
+                        scannedHit++;
+                    }
+                }
+            }
             helper.assertTrue(arrived != null,
                     "下界里没有出现同一个物品（UUID " + id + "）"
+                            + "；byId=" + byIdHit + " scanned=" + scannedHit + " itemEntities=" + itemCount
                             + "；expected 范围仅作参考: " + expected);
         });
     }
