@@ -2,7 +2,9 @@ package com.aeroportal.client;
 
 import com.aeroportal.AeroPortals;
 import com.aeroportal.portal.PortalGeometry;
+import com.aeroportal.portal.PortalFrameProvider;
 import com.aeroportal.portal.PortalLink;
+import com.aeroportal.portal.PortalLinkManager;
 import com.aeroportal.portal.Pose;
 import com.aeroportal.portal.PortalTransform;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -90,6 +92,10 @@ public final class PortalRenderHook {
             return;
         }
 
+        // 端点几何必须走 frame provider：船载门的 space 是 SubLevel，
+        // 之前这里写死恒等姿态，等于把"门跟着船动"这条路彻底断掉。
+        // provider 缺失（未初始化）时退回恒等，与世界坐标门的行为一致。
+        PortalFrameProvider frames = frameProvider();
         Vec3 cameraPos = event.getCamera().getPosition();
         PoseStack poseStack = event.getPoseStack();
         MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
@@ -112,7 +118,7 @@ public final class PortalRenderHook {
             if (!link.dimA().equals(minecraft.level.dimension())) {
                 continue;
             }
-            PortalGeometry geometry = link.a().resolve(space -> Optional.of(Pose.IDENTITY));
+            PortalGeometry geometry = link.a().resolve(frames);
             // 相机离门面太近（含正好在平面上）时跳过：退化矩阵会让软光栅卡死
             double distanceToPlane = Math.abs(geometry.signedDistance(
                     new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z)));
@@ -123,7 +129,7 @@ public final class PortalRenderHook {
             if (geometry.origin().distance(cameraPos.x, cameraPos.y, cameraPos.z) > MAX_RENDER_DISTANCE) {
                 continue;
             }
-            PortalGeometry mirror = link.b().resolve(space -> Optional.of(Pose.IDENTITY));
+            PortalGeometry mirror = link.b().resolve(frames);
             // 每扇门重新取消费者：下面门面渲染会 flush 自己的 debugQuads 批次，
             // 跨迭代复用一个已 build 掉的 builder 会让 addVertex 抛 "Not building!"。
             VertexConsumer consumer = buffers.getBuffer(RenderType.lines());
@@ -182,6 +188,21 @@ public final class PortalRenderHook {
         } catch (IllegalStateException notLoadedYet) {
             return 4;
         }
+    }
+
+    /**
+     * 取当前的 frame provider（世界恒等 + 子层级姿态）。
+     *
+     * <p>拿不到就退回恒等：链接管理器在 ServerStartedEvent 之后才存在，
+     * 而客户端渲染可能在更早的帧就跑起来。
+     */
+    private static PortalFrameProvider frameProvider() {
+        PortalLinkManager manager = AeroPortals.links();
+        if (manager != null) {
+            return manager.frameProvider();
+        }
+        // 分支写成语句而不是三元表达式：lambda 放在三元分支里需要目标类型推断，容易出歧义
+        return space -> Optional.of(Pose.IDENTITY);
     }
 
     /** 把跨维度地形画在门框矩形内（独立 scissor 批次）。 */
