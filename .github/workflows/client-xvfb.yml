@@ -11,6 +11,13 @@ on:
     branches: [ main ]
     paths:
       - 'src/main/java/com/aeroportal/client/**'
+      # 下面三个不是 client/ 包，但都有客户端执行路径，漏掉会让改动逃过客户端验证：
+      # item/   —— Item#use / useOn 在客户端也会被调用（右键交互的手感与提示都在这里）
+      # net/    —— payload 的编解码两端都要一致，客户端解码失败是崩溃而不是报错
+      # event/  —— PortalConnectorUndoHandler 用 LeftClickBlock，本身就是客户端事件
+      - 'src/main/java/com/aeroportal/item/**'
+      - 'src/main/java/com/aeroportal/net/**'
+      - 'src/main/java/com/aeroportal/event/**'
       - '.github/workflows/client-xvfb.yml'
 
 jobs:
