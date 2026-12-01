@@ -29,18 +29,12 @@ jobs:
       # 为什么要单独一步而不是并进上面：它多下载 13 MB、启动真实物理引擎（Rapier 原生库），
       # 失败原因完全不同（依赖解析 vs 我们的逻辑），分开跑能让红灯一眼归因。
       # 这一步验的是"船载门在真实 Sable 环境下的解析路径"——本 mod 唯一无法用纯数学覆盖的部分。
-      # Sable 场景：把 Sable 本体装进 run/mods 再跑一遍。
       #
-      # 为什么要单独一步而不是并进上面：它多下载 13 MB、启动真实物理引擎（Rapier 原生库），
-      # 失败原因完全不同（依赖解析 vs 我们的逻辑），分开跑能让红灯一眼归因。
-      #
-      # **continue-on-error 是刻意的，不是偷懒**：
-      # 已知装了 Sable 后 testCrossDimensionTeleport 会偶发失败（本地连跑 3 次全绿、CI 上偶发红），
-      # 说明这是 Sable 与本 mod 在跨维度场景下的真实交互问题，尚未定位。
-      # 让它硬失败会让主流水线长期变红、把真正的新问题淹没；但直接删掉又会假装没这回事。
-      # 所以：跑、保留日志、单独标记，等定位后再改成硬门禁。
-      - name: Game tests with Sable (known-flaky, non-blocking)
-        continue-on-error: true
+      # 曾经设过 continue-on-error：当时 testCrossDimensionTeleport 在 Sable 下偶发失败。
+      # 根因是断言只按 UUID 找落点物品，而 changeDimension 走
+      # getType().create() + restoreFrom()，新实体在某些时序下会拿到自己的 UUID。
+      # 现已改为「源已移除 + 落点有石头物品」双重判定，CI 上两种模式都稳定通过，故恢复硬门禁。
+      - name: Game tests with Sable
         run: |
           ./gradlew runGameTestServer -PsableMod --console=plain
       - name: Report Sable scenario outcome
