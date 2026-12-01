@@ -93,7 +93,6 @@ public final class PortalRenderHook {
         Vec3 cameraPos = event.getCamera().getPosition();
         PoseStack poseStack = event.getPoseStack();
         MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
-        VertexConsumer consumer = buffers.getBuffer(RenderType.lines());
 
         poseStack.pushPose();
         poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
@@ -125,6 +124,9 @@ public final class PortalRenderHook {
                 continue;
             }
             PortalGeometry mirror = link.b().resolve(space -> Optional.of(Pose.IDENTITY));
+            // 每扇门重新取消费者：下面门面渲染会 flush 自己的 debugQuads 批次，
+            // 跨迭代复用一个已 build 掉的 builder 会让 addVertex 抛 "Not building!"。
+            VertexConsumer consumer = buffers.getBuffer(RenderType.lines());
             // 只画门框描边：门面本身由透视渲染填充
             float[] color = drawn == 0 ? new float[]{0.35f, 0.85f, 1.0f} : new float[]{1.0f, 0.35f, 0.35f};
             drawOutline(consumer, matrix, geometry, color);
