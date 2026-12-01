@@ -105,9 +105,12 @@ public final class AeroPortalsNetwork {
         int[] sorted = raw.clone();
         java.util.Arrays.sort(sorted);
         int median = sorted[sorted.length / 2];
+        // 还要把地形抬到门的**竖直中心**：门占 origin.y .. origin.y+height，
+        // 若只居中到 origin.y，地形只有顶沿那一丝落进门框内，画面上几乎看不见。
+        int verticalCenter = (int) Math.round(endpoint.height() / 2.0);
         byte[] heights = new byte[size * size];
         for (int k = 0; k < raw.length; k++) {
-            heights[k] = (byte) Math.max(-16, Math.min(16, raw[k] - median));
+            heights[k] = (byte) Math.max(-16, Math.min(16, raw[k] - median + verticalCenter));
         }
         // baseY 用门 B 的 Y：heights 已经是相对它的偏移，客户端还原时不会再错位
         PacketDistributor.sendToPlayer(player, new PortalTerrainPayload(
