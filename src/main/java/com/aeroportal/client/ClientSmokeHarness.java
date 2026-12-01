@@ -97,9 +97,11 @@ public final class ClientSmokeHarness {
         }
 
         ticks++;
+        // 门同步的到达时间不确定，订阅要等它到了再发；固定 tick 会在缓存还空的时候白试一次
+        if (!subscribed && ticks >= PILLAR_AT_TICK) {
+            subscribed = subscribeToNearestPortal(minecraft);
+        }
         if (ticks == PILLAR_AT_TICK) {
-            verifyPillar(minecraft);
-            subscribeToNearestPortal(minecraft);
             // 探针：能否在没有 ClientPacketListener 的情况下造出远端 ClientLevel
             RemoteLevelCache.getOrCreate(minecraft, minecraft.level.dimension().location().toString());
             LOGGER.info("remote level probe: {}", RemoteLevelCache.lastResult);
