@@ -96,8 +96,12 @@ public final class AeroPortalsNetwork {
         byte[] heights = new byte[size * size];
         for (int i = 0; i < size; i++) {
             for (int j = 0; j < size; j++) {
+                // 相对门 B 自己的 Y 采样并夹到 ±16：这样地形一定落在门平面附近，
+                // 不会因为门建在洞顶/洞底而把整片地形映射到玩家视野之外。
+                // （下界的 getHeight 返回基岩顶 127，直接用会差出上百格。）
                 int h = target.getHeight(Heightmap.Types.WORLD_SURFACE, baseX + i, baseZ + j);
-                heights[i * size + j] = (byte) (h - (int) origin.y);
+                int delta = Math.max(-16, Math.min(16, h - (int) Math.floor(origin.y)));
+                heights[i * size + j] = (byte) delta;
             }
         }
         // baseY 用门 B 的 Y：heights 已经是相对它的偏移，客户端还原时不会再错位
