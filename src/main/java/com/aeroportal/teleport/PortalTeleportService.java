@@ -144,8 +144,10 @@ public final class PortalTeleportService {
             PortalEndpoint dstEndpoint = sideA ? link.b() : link.a();
             PortalGeometry destination = dstEndpoint.resolve(links.frameProvider());
             // 门可能在动（船上）。速度必须两侧都算：只扣不加等于后退，只加不扣等于速度翻倍。
+            Vector3d entityPos = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
             teleport(level, entity, geometry, destination, destinationDim,
-                    frameVelocity(srcEndpoint.space()), frameVelocity(dstEndpoint.space()));
+                    frameVelocity(level, srcEndpoint.space(), entityPos),
+                    frameVelocity(level, dstEndpoint.space(), entityPos));
         }
     }
 
@@ -155,9 +157,13 @@ public final class PortalTeleportService {
      * <p>取不到的语义是零速度，不是失败：Sable 不在场、子层级刚出现、首帧采样都属于这种情况，
      * 调用方不该为此分支。世界坐标系恒为零速度。
      */
-    private static FrameVelocity frameVelocity(FrameSpace space) {
+    private static FrameVelocity frameVelocity(ServerLevel level, FrameSpace space, Vector3d at) {
         if (space instanceof FrameSpace.SubLevel sub) {
-            return com.aeroportal.compat.SableCompat.velocityOfSubLevel(sub.id())
+            // 优先按**实体所在的那个点**取速度：参考系在旋转时，点速度 = 质心速度 + ω × r，
+            // 在门原点采样会丢掉 ω 项（ω 大、船大时误差可达每 tick 半格）。
+            // velocityAt 取不到（Sable 不在场/索引未命中）时再退回与位置无关的版本。
+            return com.aeroportal.compat.SableCompat.velocityAt(level, sub.id(), at)
+                    .or(() -> com.aeroportal.compat.SableCompat.velocityOfSubLevel(sub.id()))
                     .orElse(FrameVelocity.ZERO);
         }
         return FrameVelocity.ZERO;

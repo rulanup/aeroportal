@@ -2,6 +2,7 @@ package com.aeroportal.compat;
 
 import com.aeroportal.frame.InterestRanges;
 import com.aeroportal.frame.PoseDiffVelocityTracker;
+import com.aeroportal.frame.SableVelocityUnits;
 import com.aeroportal.frame.SubLevelRefreshPolicy;
 import com.aeroportal.portal.FrameVelocity;
 import com.aeroportal.portal.Pose;
@@ -9,6 +10,7 @@ import dev.ryanhcode.sable.companion.SableCompanion;
 import dev.ryanhcode.sable.companion.SubLevelAccess;
 import dev.ryanhcode.sable.companion.math.BoundingBox3d;
 import dev.ryanhcode.sable.companion.math.Pose3dc;
+import java.lang.ref.WeakReference;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -89,6 +91,14 @@ import org.joml.Vector3d;
  * 反之算出负 dt（速度直接变成零）。因此本类<b>每侧各持一份</b>速度跟踪器与刷新策略；
  * 索引条目的"最近见到"时间也改用<b>全局单调代次</b>而不是调用方的 tick，
  * 否则一侧的 tick 会让另一侧的条目被误判为过期而提前淘汰。
+ *
+ * <h2>速度：直供为主，差分为降级</h2>
+ *
+ * <p>参考系速度现在优先向 Sable 直取（{@link #velocityAt} / {@link #velocityOfSubLevel}），
+ * {@link PoseDiffVelocityTracker} 退居降级路径（Sable 不在场、索引里没有该船、直供抛异常）。
+ * 直供优于差分的三条理由、以及直供自带的两个坑（单位是"每秒"要除 20、
+ * {@code getVelocity} 的位置参数是子层级局部坐标要先用 {@code transformPositionInverse} 换算），
+ * 都写在 {@link #velocityAt} 的注释里，改这条路径前请先读那一段。
  */
 public final class SableCompat {
 
@@ -125,6 +135,28 @@ public final class SableCompat {
      * 这里是纯查询热点，锁会把渲染帧和服务端 tick 串起来。
      */
     private static final ConcurrentMap<UUID, Indexed> CACHE = new ConcurrentHashMap<>();
+
+    /**
+     * 服务端侧的「UUID → (access, level)」，专供直供速度查询使用。
+     *
+     * <p><b>为什么不复用 {@link #CACHE}：</b>{@code CACHE} 是两侧共用的，单机集成服务器上
+     * 客户端扫描与服务端扫描会互相覆盖同一条 UUID——谁最后扫描谁留下。而
+     * {@code SableCompanion#getVelocity} 的分支取决于 access 的真实类型
+     * （{@code ServerSubLevel} 走物理句柄，否则走姿态差分），也取决于传入的 {@code Level}
+     * 能不能 {@code cast} 成 {@code ServerLevel}。服务端线程拿着客户端的 access 与
+     * {@code ClientLevel} 去查，轻则走错分支，重则跨线程碰客户端状态。
+     *
+     * <p>所以服务端单独记一份。代价是每条船多一个 map 条目，与船数成正比，
+     * 且跟着 {@link #evictStale()} 一起回收。
+     *
+     * <p>Level 用 {@link WeakReference} 持有：静态字段强引用 {@code ServerLevel} 会让
+     * 退出的世界永远无法回收（多人服务器反复开关世界时是真实的内存泄漏）。
+     */
+    private static final ConcurrentMap<UUID, ServerAccess> SERVER_ACCESS = new ConcurrentHashMap<>();
+
+    /** 一条服务端索引：access 本身由 {@link #CACHE} 强引用，这里不重复持有 Level 的强引用。 */
+    private record ServerAccess(SubLevelAccess access, WeakReference<Level> level) {
+    }
 
     /** 每次真正执行的扫描递增一次；索引条目的"最近见到"时间以它为准。 */
     private static final AtomicLong GENERATION = new AtomicLong();
@@ -178,6 +210,16 @@ public final class SableCompat {
 
     /** 上一次扫描的结果规模，供 {@link #describe()} 与调试叠加层显示。 */
     private static volatile int lastScanHits;
+
+    /**
+     * 直供成功 / 回退差分的累计次数。
+     *
+     * <p>为什么要计数：直供是否真的生效，从行为上几乎看不出来——差分的缺陷（相位滞后、
+     * dt 平均化、首帧为零）在慢速直航时和直供的结果几乎一样。没有这两个计数器，
+     * "Sable 装了但一直走降级"这种状态只能靠猜。调试叠加层与日志读 {@link #describe()} 即可。
+     */
+    private static final AtomicLong DIRECT_HITS = new AtomicLong();
+    private static final AtomicLong FALLBACK_HITS = new AtomicLong();
 
     private SableCompat() {
     }
@@ -304,6 +346,7 @@ public final class SableCompat {
         if (!isAvailable()) {
             // Sable 被移除/加载失败：索引已经没有意义，清掉让上层按恒等姿态降级
             CACHE.clear();
+            SERVER_ACCESS.clear();
             MISS_HINTS.clear();
             CLIENT.ranges().clear();
             SERVER.ranges().clear();
@@ -346,7 +389,7 @@ public final class SableCompat {
         long generation = GENERATION.incrementAndGet();
         int hits = 0;
         for (SubLevelAccess access : SableCompanion.INSTANCE.getAllIntersecting(level, query)) {
-            if (index(access, tick, generation, side)) {
+            if (index(level, access, tick, generation, side)) {
                 hits++;
             }
         }
@@ -354,7 +397,7 @@ public final class SableCompat {
     }
 
     /** 把一条枚举结果并入索引，并采样一次姿态供速度差分使用。 */
-    private static boolean index(SubLevelAccess access, long tick, long generation, Side side) {
+    private static boolean index(Level level, SubLevelAccess access, long tick, long generation, Side side) {
         if (access == null) {
             return false;
         }
@@ -363,6 +406,11 @@ public final class SableCompat {
             return false;
         }
         CACHE.put(id, new Indexed(access, generation));
+        // 服务端单独记一份：直供速度查询需要「服务端的 access + 能 cast 成 ServerLevel 的 Level」，
+        // 而 CACHE 是两侧共用、会被客户端扫描覆盖的（见 SERVER_ACCESS 的注释）。
+        if (level != null && !level.isClientSide()) {
+            SERVER_ACCESS.put(id, new ServerAccess(access, new WeakReference<>(level)));
+        }
         // 找到了就从负缓存里移除：下次它再 miss 时应当重新触发回扫
         MISS_HINTS.remove(id);
         // 同一 tick 只采样一次：PoseDiffVelocityTracker 对 dt<=0 返回零速度且不覆盖基准，
@@ -384,7 +432,8 @@ public final class SableCompat {
         long generation = GENERATION.incrementAndGet();
         for (Player player : level.players()) {
             try {
-                index(SableCompanion.INSTANCE.getTrackingOrVehicleSubLevel(player), tick, generation, side);
+                index(level, SableCompanion.INSTANCE.getTrackingOrVehicleSubLevel(player),
+                        tick, generation, side);
             } catch (Throwable ignored) {
                 // 单个实体查询失败不该影响整次刷新（实体刚跨维度、Sable 内部状态未就绪都会走到这里）
             }
@@ -412,6 +461,9 @@ public final class SableCompat {
                     // 两份跟踪器都要清：同一条船可能被两侧都采样过
                     CLIENT.velocity().forget(entry.getKey());
                     SERVER.velocity().forget(entry.getKey());
+                    // 直供索引跟着一起回收，否则被拆掉的船会留一条永远查得到、速度却停在
+                    // 最后一刻的条目（门会跟着一个不存在的船"漂"）。
+                    SERVER_ACCESS.remove(entry.getKey());
                 }
             }
         }
@@ -534,21 +586,160 @@ public final class SableCompat {
     }
 
     /**
-     * 取某个子层级当前的速度场。
+     * 取某个子层级在<b>指定世界坐标点</b>上的速度（Sable 直供，主路径）。
      *
-     * <p><b>取不到的语义是"零速度"，不是失败</b>：调用方不需要分支，直接
-     * {@code orElse(FrameVelocity.ZERO)}。首次采样、刚出现、Sable 不在场都属于这种情况。
+     * <h2>为什么直供优于姿态差分</h2>
      *
-     * <p>读的是<b>服务端</b>那份跟踪器：唯一的消费者是 {@code PortalTeleportService}
-     * （服务端线程）。客户端那份目前没有消费者——渲染用的是姿态而不是速度——
-     * 但必须存在，否则客户端每帧的采样会把服务端的基准样本覆盖掉（见类注释）。
+     * <p>差分（{@link PoseDiffVelocityTracker}）是我们拿两次姿态自己减出来的，它有三个绕不开的缺陷：
+     * <ol>
+     *   <li><b>≤1 tick 的相位滞后</b>：速度描述的是"上一次采样到这一次采样之间"的平均，
+     *       而调用方是在"现在"这个时刻用它。船在加速时，门用的永远是上一 tick 的速度。</li>
+     *   <li><b>dt 平均化</b>：{@link #refresh} 改成按需刷新之后，两次采样之间可能隔了好几个 tick，
+     *       差分给出的是这整段时间的平均速度，短促的加减速被抹平。
+     *       更糟的是两侧 tick 计数器不同源，混用会让 dt 变成两个计数器之差（速度被稀释成 0）。</li>
+     *   <li><b>首帧为零</b>：第一次采样没有参照，只能返回零速度。船刚被索引到的那一刻，
+     *       站在门里的玩家会得到"参考系没动"的结论。</li>
+     * </ol>
      *
-     * <p><b>采样间隔可能大于 1 tick</b>（按需刷新之后），此时返回的是这段时间的平均速度。
+     * <p>直供没有这三条：Sable 给的是<b>当前这一 tick</b>的物理状态，不需要"上一次"，
+     * 也不依赖我们的采样节奏。
+     *
+     * <h2>两个必须同时讲清的坑（它们是同一个坑的两个面）</h2>
+     *
+     * <p><b>① 单位：Sable 给「每秒」，我们的契约是「每 tick」。</b>
+     * 换算在 {@link SableVelocityUnits#perSecondToPerTick} 里，证据也写在那儿
+     * （Sable 自己拿到返回值后立刻 ×0.05 当实体速度用；物理步长就是 0.05 秒）。
+     * 漏了这一步，船速会大 20 倍，而静止的船看起来完全正常——极难发现。
+     *
+     * <p><b>② 坐标系：{@code getVelocity} 的 {@code pos} 参数活在「子层级自身坐标系」里，不是世界坐标。</b>
+     * Sable 内部算的是 {@code r = pose.transformPosition(pos) - pose.position()}，而
+     * {@code transformPosition} 是「局部 → 世界」。传世界坐标进去，{@code r} 会变成
+     * {@code R*(worldPos - rotationPoint)}，离船中心越远错得越离谱（而且不会报错，只会让门
+     * 在远离船中心时出现越来越大的偏移）。所以这里必须先
+     * {@code pose.transformPositionInverse(worldPos)} 转成局部坐标再传。
+     * 这与建门时"船上点出来的 BlockPos 其实是 plot 坐标，必须换算成本地原点"是<b>同一类错误</b>，
+     * 只不过那次错在写入、这次错在读取。
+     *
+     * <h2>点速度语义与它的代价</h2>
+     *
+     * <p>{@code getVelocity} 返回的是<b>查询点</b>的速度（{@code v_质心 + ω × (p - 质心)}），
+     * 不是质心速度。所以这里把点速度直接当 {@code linear}、{@code angular} 置零、
+     * {@code center} 取该点：点速度已经含了角速度贡献，再补一项就是重复计算。
+     *
+     * <p><b>代价（务必读）：</b>这样构造出的速度场只在<b>采样点</b>精确。对另一个点 {@code p'}，
+     * {@code FrameVelocity#at(p')} 会退化成纯平移，丢掉 {@code ω × (p' - p)}。
+     * 当前唯一的消费者 {@code PortalTeleportService#frameVelocity(FrameSpace)} 只拿得到
+     * {@code FrameSpace}、拿不到实体位置，所以只能在一个与实体无关的锚点上采样，
+     * 这个误差是<b>接口限制造成的，不是实现 bug</b>。
+     * 将来若能把实体位置传下来，改成 {@code velocityAt(level, id, entityPos)} 即可精确。
+     *
+     * <p><b>成本：</b>一次 {@code getVelocity} = 一次物理句柄查表 + 一次四元数变换 +
+     * 两三个 {@code Vector3d} 分配。调用频度是"每 tick 每端点一次"（服务端传送路径），
+     * 不是渲染帧，所以<b>不做缓存</b>——加一层按 tick 的缓存只会引入"缓存键算错就返回上一 tick 速度"
+     * 的新故障面，换不来可测量的收益。
+     *
+     * @param level      必须是该子层级所在那一侧的 {@link Level}；服务端分支会把它 cast 成
+     *                   {@code ServerLevel}，客户端 {@code Level} 会走姿态差分分支
+     * @param subLevelId 端点持久化的子层级 UUID；为 {@code null} 时返回 empty
+     * @param worldPos   要查询的<b>世界</b>坐标点；为 {@code null} 时返回 empty
+     * @return 该点的速度场；Sable 不在场、索引里没有该 UUID、或 Sable 抛异常时返回 empty
+     *         （调用方按零速度处理）
      */
-    public static java.util.Optional<FrameVelocity> velocityOfSubLevel(UUID subLevelId) {
-        if (!isAvailable() || !CACHE.containsKey(subLevelId)) {
+    public static java.util.Optional<FrameVelocity> velocityAt(Level level, UUID subLevelId, Vector3d worldPos) {
+        if (level == null || subLevelId == null || worldPos == null || !isAvailable()) {
             return java.util.Optional.empty();
         }
+        SubLevelAccess access = accessFor(level, subLevelId);
+        if (access == null) {
+            noteMiss(subLevelId);
+            return java.util.Optional.empty();
+        }
+        try {
+            FrameVelocity direct = sampleVelocityAt(level, access, worldPos);
+            DIRECT_HITS.incrementAndGet();
+            return java.util.Optional.of(direct);
+        } catch (Throwable t) {
+            // 兼容层不许因为另一个 mod 的类加载/状态问题把主 mod 带崩：这条约束贯穿整个类。
+            return java.util.Optional.empty();
+        }
+    }
+
+    /**
+     * 按调用方所在的一侧挑一份 access。
+     *
+     * <p>服务端优先用 {@link #SERVER_ACCESS}：{@code CACHE} 是两侧共用的，单机上会被客户端扫描覆盖，
+     * 拿着 {@code ClientSubLevel} 去跑服务端查询会走错 {@code getVelocity} 分支。
+     * 客户端则只能用 {@code CACHE}（客户端扫描不会写 {@code SERVER_ACCESS}）。
+     */
+    private static SubLevelAccess accessFor(Level level, UUID subLevelId) {
+        if (!level.isClientSide()) {
+            ServerAccess server = SERVER_ACCESS.get(subLevelId);
+            if (server != null && server.access() != null) {
+                return server.access();
+            }
+        }
+        Indexed indexed = CACHE.get(subLevelId);
+        return indexed == null ? null : indexed.access();
+    }
+
+    /**
+     * 真正调 Sable 的那一步：世界坐标 → 子层级局部坐标 → 直供速度 → 单位换算。
+     *
+     * <p>抽成独立方法是为了让 {@link #velocityAt} 与 {@link #velocityOfSubLevel} 共用同一段换算，
+     * 避免两处各写一遍、其中一处忘了 {@code transformPositionInverse} 或忘了除 20。
+     */
+    private static FrameVelocity sampleVelocityAt(Level level, SubLevelAccess access, Vector3d worldPos) {
+        Pose3dc pose = access.logicalPose();
+        // 注意：Sable 的 pos 参数是"子层级自身坐标系"，不是世界坐标（见 velocityAt 的注释②）。
+        Vector3d local = pose.transformPositionInverse(worldPos, new Vector3d());
+        Vector3d perSecond = SableCompanion.INSTANCE.getVelocity(level, access, local, new Vector3d());
+        return SableVelocityUnits.pointVelocityToFrame(perSecond, worldPos);
+    }
+
+    /**
+     * 取某个子层级当前的速度场（无位置参数的兼容入口）。
+     *
+     * <p><b>取不到的语义是"零速度"，不是失败</b>：调用方不需要分支，直接
+     * {@code orElse(FrameVelocity.ZERO)}。Sable 不在场、索引里没有该 UUID、物理句柄还没建好
+     * 都属于这种情况。
+     *
+     * <p><b>优先走直供</b>（见 {@link #velocityAt} 的"为什么直供优于姿态差分"），
+     * 锚点取子层级的 {@code pose.position()}——那是刚体参考点在世界里的位置，
+     * 也正是 Sable 自己算 {@code r} 时减掉的那个点，所以这里的点速度最接近"线速度"。
+     *
+     * <p><b>失败一律回退姿态差分</b>（{@link PoseDiffVelocityTracker}）。差分不是历史包袱：
+     * 没有 Sable、Sable 版本行为变了、{@code getVelocity} 抛异常、{@code SERVER_ACCESS} 里
+     * 没有服务端条目（例如这条船只在客户端被索引到），这些情况都只有差分能给出速度。
+     * 差分的三个缺陷（相位滞后、dt 平均化、首帧为零）在这种降级场景下是可以接受的代价。
+     *
+     * <p>差分的另一处语义差异：差分给出的是<b>完整速度场</b>（含 angular），
+     * 而直供给出的是<b>单点速度</b>（angular 为零）。也就是说"直供失败时"与"直供成功时"
+     * {@code at(p)} 在远离锚点处的行为不完全一致——这是两条路径的本质差异，不是可修的 bug。
+     */
+    public static java.util.Optional<FrameVelocity> velocityOfSubLevel(UUID subLevelId) {
+        if (subLevelId == null || !isAvailable()) {
+            return java.util.Optional.empty();
+        }
+        ServerAccess server = SERVER_ACCESS.get(subLevelId);
+        if (server == null && !CACHE.containsKey(subLevelId)) {
+            return java.util.Optional.empty();
+        }
+        if (server != null) {
+            Level level = server.level().get();
+            if (level != null) {
+                try {
+                    Pose3dc pose = server.access().logicalPose();
+                    FrameVelocity direct =
+                            sampleVelocityAt(level, server.access(), new Vector3d(pose.position()));
+                    DIRECT_HITS.incrementAndGet();
+                    return java.util.Optional.of(direct);
+                } catch (Throwable ignored) {
+                    // 落到下面的差分。可能是子层级刚被销毁、物理句柄未就绪，
+                    // 或者 Sable 换了 getVelocity 的行为。降级远好过抛异常打断整个服务端 tick。
+                }
+            }
+        }
+        FALLBACK_HITS.incrementAndGet();
         return java.util.Optional.of(SERVER.velocity().lastKnown(subLevelId));
     }
 
@@ -573,7 +764,9 @@ public final class SableCompat {
                     + " full=" + (SERVER.policy().fullScanCount() + CLIENT.policy().fullScanCount())
                     + " ranged=" + (SERVER.policy().rangedScanCount() + CLIENT.policy().rangedScanCount())
                     + " skipped=" + (SERVER.policy().skippedCount() + CLIENT.policy().skippedCount())
-                    + " pending=" + (CLIENT.ranges().pendingCount() + SERVER.ranges().pendingCount());
+                    + " pending=" + (CLIENT.ranges().pendingCount() + SERVER.ranges().pendingCount())
+                    + " direct=" + DIRECT_HITS.get()
+                    + " fallback=" + FALLBACK_HITS.get();
         } catch (Throwable t) {
             return "sable=present (describe failed: " + t.getClass().getSimpleName() + ")";
         }
