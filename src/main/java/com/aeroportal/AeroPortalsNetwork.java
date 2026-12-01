@@ -92,15 +92,22 @@ public final class AeroPortalsNetwork {
         int size = 16;
         int baseX = (int) Math.floor(origin.x) - size / 2;
         int baseZ = (int) Math.floor(origin.z) - size / 2;
-        byte[] heights = new byte[size * size];
+        // 先把整片地形的原始高度采下来，再以**中位数**为基准居中。
+        // 只做"相对门 Y + 夹到 ±16"是不够的：若整片地形都比门低 20 格，夹完全落在 -16，
+        // 于是整片地形贴在门框下沿、只有一丝重叠，画面里几乎看不见。
+        // 减去中位数能让地形跨在门平面上（一半在上、一半在下），高度差也原样保留。
+        int[] raw = new int[size * size];
         for (int i = 0; i < size; i++) {
             for (int j = 0; j < size; j++) {
-                int h = surfaceYAt(target, baseX + i, baseZ + j);
-                // 相对门 B 的 Y 采样并夹到 ±16：保证地形落在门平面附近，
-                // 不会因为采样与建门用了不同的层而把整片地形映射到视野之外。
-                int delta = Math.max(-16, Math.min(16, h - (int) Math.floor(origin.y)));
-                heights[i * size + j] = (byte) delta;
+                raw[i * size + j] = surfaceYAt(target, baseX + i, baseZ + j);
             }
+        }
+        int[] sorted = raw.clone();
+        java.util.Arrays.sort(sorted);
+        int median = sorted[sorted.length / 2];
+        byte[] heights = new byte[size * size];
+        for (int k = 0; k < raw.length; k++) {
+            heights[k] = (byte) Math.max(-16, Math.min(16, raw[k] - median));
         }
         // baseY 用门 B 的 Y：heights 已经是相对它的偏移，客户端还原时不会再错位
         PacketDistributor.sendToPlayer(player, new PortalTerrainPayload(
