@@ -44,6 +44,7 @@ public final class ClientSmokeHarness {
     private static int ticks;
     private static int idleTicks;
     private static boolean finished;
+    private static boolean subscribed;
 
     private ClientSmokeHarness() {
     }
@@ -152,16 +153,20 @@ public final class ClientSmokeHarness {
     }
 
     /** 订阅同维度那扇门的目标侧区块。 */
-    private static void subscribeToNearestPortal(Minecraft minecraft) {
+    /** @return 是否成功发出订阅 */
+    private static boolean subscribeToNearestPortal(Minecraft minecraft) {
         PortalLink nearest = sameDimensionLink(minecraft);
         if (nearest == null) {
-            LOGGER.warn("no same-dimension portal to subscribe to");
-            return;
+            if (ticks % 100 == 0) {
+                LOGGER.info("waiting for a same-dimension portal to appear (synced={}, total={})",
+                        ClientPortalCache.syncedCount(), ClientPortalCache.links().size());
+            }
+            return false;
         }
-        double best = 0.0;
         net.neoforged.neoforge.network.PacketDistributor.sendToServer(
                 new com.aeroportal.net.PortalViewSubscribePayload(nearest.id(), 2));
-        LOGGER.info("subscribed to portal {}", nearest.id());
+        LOGGER.info("subscribed to portal {} at tick {}", nearest.id(), ticks);
+        return true;
     }
 
     /** 把玩家搬到门的正前方（门可能由服务端创建在任何位置）。 */
