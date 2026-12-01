@@ -1,5 +1,7 @@
 package com.aeroportal.teleport;
 
+import com.aeroportal.AeroPortals;
+import com.aeroportal.config.AeroPortalsConfig;
 import com.aeroportal.portal.FrameVelocity;
 import com.aeroportal.portal.PortalCrossingDetector;
 import com.aeroportal.portal.PortalGeometry;
@@ -31,6 +33,15 @@ public final class PortalTeleportService {
 
     private static final int SAMPLE_MAX_AGE = 40;
     private static final double SEARCH_MARGIN = 2.0;
+
+    /**
+     * 跨维度被拒只记一次日志。
+     *
+     * <p>玩家站在门里时 {@code handleSide} 每 tick 都会命中同一条门，逐次记录会把日志刷爆，
+     * 真正的原因（开关是关的）反而被埋掉。配置是 COMMON 级、改了要重启，
+     * 所以一个服务端实例只提示一次就够。
+     */
+    private boolean crossDimensionDeniedLogged;
 
     private final PortalLinkManager links;
     private final TeleportCooldown cooldown;
@@ -74,13 +85,59 @@ public final class PortalTeleportService {
             if (crossing.isEmpty()) {
                 continue;
             }
+            // 判定放在冷却之前：被开关拒掉的一次不该算"过门"，
+            // 否则改完配置重启后，站在门里的玩家还得再等一个冷却才过得去。
+            ResourceKey<Level> destinationDim = sideA ? link.dimB() : link.dimA();
+            if (!isCrossDimensionAllowed(crossDimensionEnabled(), destinationDim.equals(level.dimension()))) {
+                notifyCrossDimensionDenied(link, destinationDim);
+                continue;
+            }
             if (!cooldown.tryConsume(entity.getUUID(), level.getGameTime())) {
                 continue;
             }
             PortalGeometry destination = (sideA ? link.b() : link.a()).resolve(links.frameProvider());
-            ResourceKey<Level> destinationDim = sideA ? link.dimB() : link.dimA();
             teleport(level, entity, geometry, destination, destinationDim);
         }
+    }
+
+    /**
+     * 跨维度放行判定。
+     *
+     * <p>抽成 public static 纯函数是刻意的：真正的传送路径要 MinecraftServer / ServerLevel，
+     * 纯 JUnit 里构造不出来，而"同维度永远放行、跨维度看开关"这条规则恰恰是最该被钉住的行为。
+     * 把规则与 Minecraft 世界状态解耦后，{@code CrossDimensionGateTest} 可以直接打真值表。
+     */
+    public static boolean isCrossDimensionAllowed(boolean configEnabled, boolean sameDimension) {
+        // 同维度不受开关影响：关掉跨维度只应影响"两侧不同维度"的门，
+        // 否则船载门在同维度内也会失灵，那属于功能被误杀而不是被禁用。
+        return sameDimension || configEnabled;
+    }
+
+    /**
+     * 读跨维度开关。
+     *
+     * <p>配置尚未加载时按默认值 true 处理：本键默认就是放行，而在配置加载完成前的早期 tick 里
+     * {@code get()} 会抛 IllegalStateException；为一次读配置把整条传送服务打挂不值得。
+     */
+    private static boolean crossDimensionEnabled() {
+        try {
+            return AeroPortalsConfig.ENABLE_CROSS_DIMENSION.get();
+        } catch (IllegalStateException configNotLoadedYet) {
+            return true;
+        }
+    }
+
+    /** 跨维度被拒的提示：只写一次，见 {@link #crossDimensionDeniedLogged}。 */
+    private void notifyCrossDimensionDenied(PortalLink link, ResourceKey<Level> destinationDim) {
+        if (crossDimensionDeniedLogged) {
+            return;
+        }
+        crossDimensionDeniedLogged = true;
+        AeroPortals.LOGGER.warn(
+                "refused cross-dimension teleport through portal {} (destination {}): "
+                        + "aeroportal.enableCrossDimension=false, same-dimension portals still work. "
+                        + "This is logged once per server run.",
+                link.id(), destinationDim.location());
     }
 
     private void teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,

@@ -163,6 +163,8 @@ NPE，而且就算伪造 listener，后面还有 chunk source、实体、光照�
 前者已经被 4 个 JUnit 钉死（往返可逆、门面中心互映、深度镜像、null 安全），后者是仍然
 未完成的探针。后续接 `ClientLevel` 时数据面已经就绪，只需要替换"怎么画"。
 
+这条线的完整链路、为什么跨维度只发地形、以及当前已知的 Y 对齐问题，见第 6 节。
+
 ### 5.4 屏幕包围盒为什么自己算 view 矩阵
 
 `RenderLevelStageEvent` 里的 model-view 矩阵**语义不保证是"世界 → 视图"**。实测直接拿它投影
@@ -195,7 +197,66 @@ Sable 位姿是双精度，远距离飞船上门的位置差 1e-3 就会让门�
 把 MOD 总线的事件挂到 GAME 上不会报错，只是**永远不会被调用** —— 表现为"包发不出去、收不到"，
 没有任何日志。这是 PITFALLS 第 7 条。
 
-## 6. 网络协议
+## 6. 跨维度地形方案
+
+跨维度的画面不是"在客户端持有第二个世界"，而是"把对侧地形换算回本维度再画"。这条路线是
+5.3 的直接后果：`ClientLevel` 那条路无法分段验收，而地形换算的每一步都能单独钉死。
+
+### 6.1 链路
+
+```
+服务端                                          客户端
+PortalTerrainPayload(维度, baseX/baseY/baseZ, 16×16 高度偏移)
+        │                                             │
+        └─ handleSubscribe：surfaceYAt 采样 ──────────► RemoteTerrainCache
+                                                      │
+                                         RemoteTerrainMath.toSourceFrame
+                                         （PortalTransform 的逆变换，B → A）
+                                                      │
+                                         PortalRenderHook：柱子线框（lines）
+```
+
+`RemoteTerrainMath` 是唯一知道"B 侧坐标怎么变成 A 侧坐标"的地方，7 个 JUnit 钉死往返可逆、
+门面中心互映、深度镜像与 null 安全。渲染侧只把 `columnGeometry` 返回的柱子顶点连成线，
+不参与任何坐标推导 —— 几何错和渲染错因此永远分得开。
+
+### 6.2 为什么跨维度只发地形、不发区块
+
+`PortalChunkPayload` 送的是原版 `ChunkSerializer` 的区块 NBT，客户端存进 `RemoteChunkStorage`。
+但这份数据只有在"能构造出对应维度的 `ClientLevel`"时才有消费者，而现在构造不出来（5.3）。
+跨维度再发区块等于：服务端付出同步生成区块的代价（`getChunk(..., true)` 是阻塞的）、网络上
+传几十个区块的 NBT，客户端收下来却没有任何一处代码会读它。
+
+所以 `handleSubscribe` 里按 `sameDimension` 分叉：同维度照发区块（25/25 往返，有 `ClientLevel`
+能真正用起来），跨维度只发 `PortalTerrainPayload`。这个分叉是代码里一条显式条件，不是"顺手
+跳过" —— 将来接上跨维度 `ClientLevel` 时把条件改成恒真即可，其余不变。
+
+### 6.3 当前已知问题：Y 对齐
+
+地形能画出来，但整片落在门框下方约 16 格，画面上看不见。冒烟标记已经能证明链路是通的：
+
+```
+crossDimFrames=224  terrain=2  terrainBox=x[-17,-1] y[-80.9,-74.9] z[6,22]
+```
+
+`terrainBox` 有值意味着那 224 帧里确实有顶点被算出来并提交渲染 —— 问题只剩位置。
+
+根因是**两个 Y 来自不同时刻的两次采样**：
+
+| 值 | 来源 | 时刻 |
+|---|---|---|
+| 门 B 的 Y（`origin.y`，同时被当成 `PortalTerrainPayload.baseY` 下发） | `AeroPortals#createSmokePortal` 从 y=70 往下扫第一块实心方块 | 玩家登录时，一次 |
+| 高度场 `heights[i][j]` | `AeroPortalsNetwork#handleSubscribe` 里 `surfaceYAt` 再扫一遍 | 每次订阅请求 |
+
+两次扫描之间目标区块被生成、加载过，结果就不同（下界尤其明显：登录时可能拿到基岩顶 127/128，
+下发时约 40）。于是 `h - origin.y` 被夹到 −16，整片地形被压到门平面下方 16 格，而门框只有
+3 格高 —— 地形整个掉出画面。
+
+修法方向明确：不在登录时缓存门 B 的 Y，而是在 `handleSubscribe` 里**同一时刻**同时算门 B 的 Y
+与高度场（最好直接用同一份扫描结果），让 `delta` 与 `baseY` 同源。改之前必须把"数据通路"和
+"位置正确"分开报告：前者已通，后者未通。
+
+## 7. 网络协议
 
 | Payload | 方向 | 触发 | 内容 |
 |---|---|---|---|
@@ -210,7 +271,7 @@ Sable 位姿是双精度，远距离飞船上门的位置差 1e-3 就会让门�
 设计文档里的 `PortalStatePayload`（船载姿态同步）与 `PortalEntityPayload`（实体镜像）
 **尚未实现**。
 
-## 7. 为未完成部分预留的结构
+## 8. 为未完成部分预留的结构
 
 - `FrameSpace.SubLevel(uuid)` + `PortalFrameProvider`：船载门只差一个 `SubLevelFrameProvider`
   实现，核心包不需要任何改动，也不需要 import Sable 的类。

@@ -291,6 +291,11 @@ public final class PortalRenderHook {
             return;
         }
         int size = terrain.size();
+        // size 与 heights 是 payload 里两个独立字段，解码端不保证一致；
+        // 按 i*size+j 索引前必须自校验，否则损坏包会直接 AIOOBE。
+        if (size <= 0 || terrain.heights().length != size * size) {
+            return;
+        }
         boolean drew = false;
         double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, minZ = Double.MAX_VALUE;
         double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE, maxZ = -Double.MAX_VALUE;

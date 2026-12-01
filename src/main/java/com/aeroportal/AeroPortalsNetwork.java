@@ -4,7 +4,6 @@ import com.aeroportal.client.ClientPortalCache;
 import com.aeroportal.net.PortalChunkPayload;
 import com.aeroportal.net.PortalTerrainPayload;
 import com.aeroportal.client.RemoteTerrainCache;
-import net.minecraft.world.level.levelgen.Heightmap;
 import com.aeroportal.net.PortalLinkSyncPayload;
 import com.aeroportal.net.PortalViewSubscribePayload;
 import com.aeroportal.client.RemoteChunkStorage;
@@ -96,10 +95,9 @@ public final class AeroPortalsNetwork {
         byte[] heights = new byte[size * size];
         for (int i = 0; i < size; i++) {
             for (int j = 0; j < size; j++) {
-                // 相对门 B 自己的 Y 采样并夹到 ±16：这样地形一定落在门平面附近，
-                // 不会因为门建在洞顶/洞底而把整片地形映射到玩家视野之外。
-                // （下界的 getHeight 返回基岩顶 127，直接用会差出上百格。）
-                int h = target.getHeight(Heightmap.Types.WORLD_SURFACE, baseX + i, baseZ + j);
+                int h = surfaceYAt(target, baseX + i, baseZ + j);
+                // 相对门 B 的 Y 采样并夹到 ±16：保证地形落在门平面附近，
+                // 不会因为采样与建门用了不同的层而把整片地形映射到视野之外。
                 int delta = Math.max(-16, Math.min(16, h - (int) Math.floor(origin.y)));
                 heights[i * size + j] = (byte) delta;
             }
@@ -110,6 +108,23 @@ public final class AeroPortalsNetwork {
 
         com.aeroportal.AeroPortals.LOGGER.info("sent {} chunks + terrain for portal {} in {}",
                 sent, link.id(), link.dimB().location());
+    }
+
+
+    /**
+     * 取某列的地表高度。
+     *
+     * <p><b>不能用 {@code getHeight(WORLD_SURFACE)}</b>：在下界它返回基岩顶（127/128），
+     * 于是整片"地形"其实是屋顶，映射到主世界后必然落在门框之外。这里从 {@code y=70}
+     * 往下扫第一块非空气方块——下界的洞穴地面基本都在 70 以下，而洞顶岩架在 70 以上。
+     */
+    private static int surfaceYAt(ServerLevel level, int x, int z) {
+        for (int y = 70; y > 0; y--) {
+            if (!level.getBlockState(new net.minecraft.core.BlockPos(x, y, z)).isAir()) {
+                return y + 1;
+            }
+        }
+        return 32;
     }
 
     /** 把当前所有门同步给一名玩家。 */

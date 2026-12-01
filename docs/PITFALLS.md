@@ -1,7 +1,8 @@
 # 踩坑记录
 
-每个坑按 **现象 → 根因 → 修法** 记。这些都是已经修掉的，留着是为了别踩第二次 ——
-其中好几条的"现象"和"根因"几乎没有因果关系，光看报错永远猜不到。
+每个坑按 **现象 → 根因 → 修法** 记。除了第 13 条（那是流程纪律，不是代码缺陷）之外都是
+已经修掉的，留着是为了别踩第二次 —— 其中好几条的"现象"和"根因"几乎没有因果关系，
+光看报错永远猜不到。
 
 ## 1. 重入渲染后，门框里只剩天空
 
@@ -220,6 +221,34 @@ Matrix3d s = new Matrix3d()
 相关代码：`portal/PortalTransform#rotationBetween`、`portal/PortalTransform#basis`、
 测试 `PortalTransformRotationTest#rotationMapsSourceBasisOntoDeclaredTargetBasis`。
 
+## 12. 客户端摆方块静默失败：未加载区块上 `setBlockAndUpdate` 返回 false
+
+**现象**：冒烟日志 `pillar placed blocks=0`，随后像素断言报 `inside=0`。门就在旁边、坐标也算
+对了，看上去"方块摆上去了"，实际世界一个都没变。
+
+**根因**：`Level#setBlockAndUpdate` 对**未加载**区块直接返回 `false` —— 不抛异常、不打日志。
+客户端只加载玩家周围一圈，判据塔摆在门后 25 格，很容易落在还没同步到的区块里。
+`ClientSmokeHarness#verifyPillar` 会 warn 一句 `pillar missing`，但那是警告不是失败，
+最容易被当成噪声跳过，然后一路在"塔明明摆好了"的错误前提上排查渲染。
+
+**修法**：判据布景一律由**服务端**摆（`AeroPortals#createSmokePortal`，5×5×6 = 150 块
+`MAGENTA_CONCRETE`，位置在玩家背后 25 格），客户端只负责渲染与断言；客户端侧只保留
+`verifyPillar` 做核对，不承担布置。
+
+相关代码：`AeroPortals#createSmokePortal`、`client/ClientSmokeHarness#verifyPillar`。
+
+## 13. 编辑工具可能静默不生效：改完必须回读文件
+
+**现象**：改完文件接着调试，行为一点没变；回头 `read` 才发现上一次编辑根本没落盘（或只落了
+一部分），于是整轮排查都建立在"我以为已经改了"的错误前提上。
+
+**根因**：编辑动作失败时不一定给出可观察的报错，工具返回成功也不等于内容真的写进了磁盘；
+同一路径存在多份副本（工作区 / 同步到构建机的目录）时，还容易改到不是正在被读的那一份。
+
+**修法**：改完**必须回读**（整篇或至少改动段落）确认内容真的在文件里，再进入下一步；任何
+"已经修好"的结论只能以回读结果为依据，不能以编辑调用的返回值为依据。这一条对文档和代码
+同样适用。
+
 ## 附：冒烟红灯时的排查顺序
 
 1. 看 `run/aeroportal-smoke-failure.txt` 里的第一句异常，比控制台日志精确；
@@ -227,4 +256,8 @@ Matrix3d s = new Matrix3d()
 3. `bounds=fallback` / `rejected` → 第 5.4 节的 view 矩阵问题，或相机压根不在门的进入侧；
 4. `reentrant=0` → 第 1 条（视锥没重算）或第 4 条（顶点格式）；
 5. `remoteChunks=0` → 第 8 条（`getChunk` 的 `false`）；
-6. 框内有像素但框外也有 → 第 2 条（斜裁剪索引）。
+6. 框内有像素但框外也有 → 第 2 条（斜裁剪索引）；
+7. `blocks=0` / `pillar missing` → 第 12 条（布景必须由服务端摆）；
+8. 改了文件但行为没变 → 第 13 条（先回读确认真的落盘）；
+9. `crossDimFrames=0` → 跨维度门没建（`-PcrossDim` 没传）或 `RemoteTerrainCache` 为空；
+   `crossDimFrames>0` 但画面上看不到 → ARCHITECTURE 第 6.3 节的 Y 对齐问题，不是渲染失败。

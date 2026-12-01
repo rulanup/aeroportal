@@ -1,9 +1,12 @@
 # Aero Portals
 
+最后更新：2026-12-01
+
 面向 **Create Aeronautics** 的船载跨维度透视传送门：门可以挂在 Sable 子层级（飞船）上，
 两侧分属不同维度，玩家过门时位置、速度与朝向连续，透过门能看到对侧世界。
 
-> 开发中，未发布。传送、同维度透视、门同步已经跑通；跨维度**还不能真正出画面**，
+> 开发中，未发布。传送、同维度透视、门同步、区块订阅都已跑通；跨维度地形已经画出来，
+> 但整片地形落在门框下方约 16 格，画面上还看不见 —— 差的是 Y 对齐，不是数据通路。
 > 具体到哪一步、差什么，见下面的状态表。
 
 ## 项目信息
@@ -25,15 +28,18 @@
 |---|---|---|
 | 传送核心 | ✅ | 移动参考系速度继承、双向一致性、冷却，含旋转/垂直门的刚性与边界用例 |
 | GameTest | ✅ | 1 个端到端测试通过（物品穿门） |
-| 同维度透视 | ✅ | 真实客户端 xvfb 验证，像素断言 inside=463 / outside=0 |
+| 同维度透视 | ✅ | 真实客户端 xvfb 验证，像素断言 inside=555 / outside=0（判据塔 150 块由服务端摆放） |
 | 门同步 | ✅ | 服务端创建 → `PortalLinkSyncPayload` → 客户端渲染（synced=3） |
-| 区块订阅 | ✅ | 25/25 区块往返 |
+| 区块订阅 | ✅ | 同维度门 25/25 区块往返；跨维度门只发地形、不发区块（客户端没有对应的 `ClientLevel`，区块用不上） |
 | 跨维度映射几何 | ✅ | 往返可逆、门面中心互映、深度镜像、列几何的竖直延伸 |
-| 跨维度**渲染出画面** | ⬜ 未完成 | 地形数据能到客户端，但 `ClientLevel` 构造强依赖 `ClientPacketListener`（NPE），目前走高度场线框方案，还差垂直方向的可视性 |
+| 跨维度地形渲染 | ⚠️ 链路通、画面不可见 | `crossDimFrames=224`、`terrain=2`、`terrainBox=x[-17,-1] y[-80.9,-74.9] z[6,22]`：地形经 `RemoteTerrainMath` 逆变换后确实提交了渲染，但整片落在门框下方约 16 格 |
+| 跨维度**画面对齐** | ⬜ 未完成 | 门 B 的 Y 与高度场采样不是同一时刻的同一值（详见 docs/ARCHITECTURE.md 第 6 节） |
 | 船载绑定（Sable SubLevel） | ⬜ 未开始 | 只有数据模型 `FrameSpace.SubLevel`，`WorldFrameProvider` 对子层级返回 empty 并按恒等姿态降级 |
 | 性能优化 | ⬜ 未做 | 每帧重入 `renderLevel`，无距离分级、无缓存 |
 
-测试源集当前共 **14 个测试类 / 92 个 `@Test`**，全部通过（`./gradlew test`）。分布：
+测试源集当前共 **16 个测试类 / 107 个 `@Test`**；其中 14 个类 / 92 个 `@Test` 已经在 CI 的
+Build 工作流里全绿，新增的 `net/PayloadCodecTest`（11 个）与 `teleport/CrossDimensionGateTest`
+（4 个）还没有 CI 结果，不算已通过。已验证那 92 个的分布：
 命令解析 23（含短码匹配 19）、变换与旋转 17、几何边界 14、跨越检测 15、
 跨维度地形映射 7、屏幕包围盒 4、虚拟相机 4、斜裁剪 3、冷却 3、序列化 2。
 
@@ -48,7 +54,8 @@
 | 客户端 | `client`、`net`（注册） | 门框描边、虚拟相机 + 斜裁剪 + scissor 的二次渲染、外来维度缓存、冒烟断言 harness |
 
 三层的类职责、"为什么这样设计"（为什么不用 stencil、为什么重入 `renderLevel` 要重算
-`cullingFrustum`、为什么跨维度绕开 `ClientLevel`）见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+`cullingFrustum`、为什么跨维度绕开 `ClientLevel`）见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；
+跨维度地形的完整链路、为什么跨维度只发地形、以及当前 Y 对齐问题在该文档第 6 节。
 
 踩过的坑按"现象 → 根因 → 修法"记在 [docs/PITFALLS.md](docs/PITFALLS.md)。
 
@@ -100,6 +107,11 @@ xvfb-run -a -s "-screen 0 1280x720x24" \
 它先跑 `runGameTestServer` 造世界、复制成 `run/saves/smoke` 并写一份 `options.txt`
 （关掉 onboarding、限制渲染距离、30 FPS），再以 `AEROPORTAL_SMOKE=1` 启动客户端。
 
+跨维度演示场景默认不跑。工作流带一个 `workflow_dispatch` 开关 `crossDim`（默认 `false`）：
+打开后 `-f crossDim=true` → `-PcrossDim` → `-Daeroportal.crossDimDemo=true`，冒烟里额外建一扇
+下界门，用来验证跨维度地形。当前 **Build** 与 **Client (Xvfb)** 两条工作流全绿
+（含打开 `crossDim` 的那一次）。
+
 harness（`ClientSmokeHarness`）在第 300 tick 做断言，把结果写进
 `run/aeroportal-smoke-success.txt` 或 `-failure.txt`；**工作流只认这两个标记文件，不看退出码**
 （`runClient` 超时被杀是常态，退出码不可信）。断言内容：
@@ -119,7 +131,7 @@ harness（`ClientSmokeHarness`）在第 300 tick 做断言，把结果写进
 |---|---|
 | `-PobliqueOff` | `-Daeroportal.oblique=false`，关斜裁剪面 |
 | `-PportalViewOff` | `-Daeroportal.portalView=false`，只画门框、不做透视 |
-| `-Daeroportal.crossDimDemo=true` | 冒烟时额外创建一扇跨维度门（默认关，它会触发下界区块同步生成拖慢链路） |
+| `-PcrossDim`（CI 里是 `-f crossDim=true`） | `-Daeroportal.crossDimDemo=true`，冒烟时额外创建一扇跨维度门（默认关，它会触发下界区块同步生成拖慢链路） |
 
 ## 用法
 
@@ -143,9 +155,11 @@ harness（`ClientSmokeHarness`）在第 300 tick 做断言，把结果写进
 
 ## 已知限制
 
-- **跨维度还看不到画面。** 目标维度的区块 NBT 与高度场都已经能送到客户端，但客户端无法
-  构造一个脱离 `ClientPacketListener` 的 `ClientLevel`（`registryAccess` 上 NPE）。当前用
-  高度场画线框网格代替，缺的是垂直方向的可视性，不是数据通路。
+- **跨维度地形画出来了，但落在门框外。** 高度场经 `RemoteTerrainMath` 逆变换后已经提交渲染
+  （`crossDimFrames=224`、`terrainBox` 有值），但整片地形落在门框下方约 16 格，画面上看不见。
+  根因是门 B 的 Y 与高度场采样不是同一时刻的同一值（见 ARCHITECTURE 第 6 节），不是数据通路问题。
+- **跨维度只发地形，不发区块。** 客户端拿不到对应维度的 `ClientLevel`，区块 NBT 收下来没有
+  消费者，而服务端同步生成区块很慢 —— 所以订阅处理按维度分叉，跨维度跳过区块。
 - **只渲染一扇门的透视。** 每帧取列表里第一扇同维度门做重入渲染，`maxVisiblePortals` 与
   `nestedRenderDepth` 两个配置项还没有接进渲染路径。
 - **无光影兼容保证。** Iris / Oculus 下斜裁剪面与二次渲染未验证，v1 不承诺。
