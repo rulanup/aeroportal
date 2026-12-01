@@ -86,8 +86,8 @@ v' = R_dst→src⁻¹ ( v - v_src_frame(p) ) + v_dst_frame(p')
 | `PortalTeleportService` | `ServerTickEvent.Post`：每扇门逐侧扫 AABB 内的实体，判定跨越、查冷却、执行变换 |
 | `WorldFrameProvider` | `PortalFrameProvider` 的唯一实现：世界坐标系返回恒等姿态，子层级转调 `compat/SableCompat#poseOfSubLevel`（拿不到就返回 empty，调用方按恒等降级） |
 | `compat/SableCompat` | Sable 子层级的**真实接入层**：编译期依赖官方 `sable-companion`，按 tick 缓存 `UUID → SubLevelAccess` 索引，提供姿态、速度、建门时的坐标换算（见 3.2） |
-| `block/PortalFrameBlock` | 门框方块：连接器右键采集两个对角角点 → 校验竖直矩形 → 建 `PortalLink`；角点表只存内存 |
-| `registry/ModBlocks`、`ModItems`、`ModCreativeTabs` | 门框方块、传送门连接器、`aeroportal:main` 创造页。自注册走 `FMLConstructModEvent` 取 mod 总线（1.21.1 的 `DeferredRegister` 只有 `register(IEventBus)`） |
+| `block/PortalFrameBlock` | 门框方块：连接器右键采集两个对角角点 → 校验竖直矩形 → 建 `PortalLink`；选点状态读写自手持 `ItemStack` 的数据组件 |
+| `registry/ModBlocks`、`ModItems`、`ModDataComponents`、`ModCreativeTabs` | 门框方块、传送门连接器（`item/PortalConnectorItem`）、选点状态的数据组件、`aeroportal:main` 创造页。自注册走 `FMLConstructModEvent` 取 mod 总线（1.21.1 的 `DeferredRegister` 只有 `register(IEventBus)`） |
 | `AeroPortalsNetwork` | `RegisterPayloadHandlersEvent`（**MOD 总线**）注册 4 个 payload；处理订阅请求 |
 
 传送分两条路径：
@@ -145,9 +145,11 @@ int height = outerHeight - 2;
 
 两个刻意的取舍：
 
-- **角点只存内存**（`Map<UUID, CornerSelection>`，按玩家而不是按维度）：持久化格式应当跟
-  `PortalLink` 一起定，现在写死一份 NBT 布局，接线时几乎一定返工。容量有 `MAX_SELECTIONS = 256`
-  的兜底（按插入顺序丢最旧的），登出时由 `AeroPortals` 调 `onPlayerLoggedOut` 清理；
+- **选点存在物品上**（`ItemStack` 的数据组件 `aeroportal:portal_connector_state`，见
+  `item/PortalConnectorItem` 与 `item/PortalConnectorState`）：状态的键是**物品实例**而不是玩家，
+  所以两把连接器各记各的、主副手互不干扰、玩家之间递连接器时状态跟着物品走。
+  旧实现是 `Map<UUID, CornerSelection>` 静态表，要靠 `MAX_SELECTIONS = 256` 容量兜底与登出时
+  `onPlayerLoggedOut` 清理才不会随登出玩家数无限增长——这两块代码在迁移后已整体删除；
 - **建门失败保留已选状态**：失败原因通常是环境性的（存档写不进去、端点非法），换个时刻重试即可，
   没必要让玩家重选两个点。
 
@@ -578,7 +580,7 @@ terrainBox = y[-63.9,-56.9]        门框 = y[-59.9,-56.9]
 其余仍然留着的结构：
 
 - `RemoteChunkStorage`：跨维度渲染接 `ClientLevel` 时，区块数据已经在这儿了。
-- **角点表持久化**：现在只存内存（按玩家 UUID），目标是跟 `PortalLink` 一起定 NBT 布局，
-  在那之前写死一份几乎一定返工。
+- ~~**角点表持久化**~~：已随选点迁移到物品数据组件而解决（组件自带 Codec/StreamCodec，
+  跟着物品栏一起存档与同步）；不再有"该不该给静态表定 NBT 布局"这个问题。
 - `AeroPortalsConfig` 的 `maxVisiblePortals` / `nestedRenderDepth`：**已接进渲染路径**（前者限制
   每帧处理几扇门，后者作为重入守卫）；剩下的缺口是距离分级与可见性缓存，不是这两个开关。

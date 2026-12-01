@@ -1,6 +1,7 @@
 package com.aeroportal.registry;
 
 import com.aeroportal.AeroPortals;
+import com.aeroportal.item.PortalConnectorItem;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.neoforged.bus.api.IEventBus;
@@ -26,10 +27,14 @@ public final class ModItems {
             "portal_frame", ModBlocks.PORTAL_FRAME, new Item.Properties());
 
     /**
-     * 传送门连接器：本身没有功能实现，作用只是给门框方块一个可判定的"选中角点"手势。
-     * 后续接线时它大概还会承担"提交建门"的触发，所以这里先占好注册位。
+     * 传送门连接器：右键门框选角点、潜行右键配对建门、右键空气清除选点。
+     *
+     * <p>从 {@code registerSimpleItem} 换成 {@link PortalConnectorItem}：选点状态现在存在物品自己的
+     * 数据组件里（见 {@link ModDataComponents#CONNECTOR_STATE}），所以它必须是一个有行为的物品类。
+     * 堆叠上限、默认组件等约束都由物品类自己声明，注册这里只管注册。
      */
-    public static final DeferredItem<Item> PORTAL_CONNECTOR = ITEMS.registerSimpleItem("portal_connector");
+    public static final DeferredItem<PortalConnectorItem> PORTAL_CONNECTOR =
+            ITEMS.registerItem("portal_connector", PortalConnectorItem::new, new Item.Properties());
 
     private ModItems() {
     }

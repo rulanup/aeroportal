@@ -143,13 +143,6 @@ public class AeroPortals {
     }
 
     @SubscribeEvent
-    public void onPlayerLogout(PlayerEvent.PlayerLoggedOutEvent event) {
-        // 门框选择状态是会话级内存状态，玩家走了没人会再读它；不清理就永久留一条 UUID。
-        // 配对成功后也会清，但半途退出的玩家只能靠这里。
-        com.aeroportal.block.PortalFrameBlock.onPlayerLoggedOut(event.getEntity().getUUID());
-    }
-
-    @SubscribeEvent
     public void onServerTick(net.neoforged.neoforge.event.tick.ServerTickEvent.Post event) {
         // 传送侧按 UUID 查子层级姿态，索引过期会让"门跟着船动"变成"门停在上一秒的位置"。
         // Sable 的 plot 网格挂在维度里，这里用主世界——载具绝大多数在主世界。
