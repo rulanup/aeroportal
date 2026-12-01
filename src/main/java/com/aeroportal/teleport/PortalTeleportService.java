@@ -218,6 +218,27 @@ public final class PortalTeleportService {
             entity.stopRiding();
         }
 
+        // 速度诊断：默认关闭，-Daeroportal.velocityDebug=true 时才打一行。
+        // 没有它的话「过门后速度对不对」只能靠肉眼看，而船载场景根本看不出来。
+        // 注意这里服务端不知道两侧参考系速度（传送已改成相对语义、不再读它们），
+        // 所以 src_v/dst_v 传 NONE，只记实体侧的量。
+        if (com.aeroportal.gametest.VelocityDiagnostics.enabled()) {
+            com.aeroportal.gametest.VelocityDiagnostics.log(new com.aeroportal.gametest.VelocityDiagnostics.Crossing(
+                    entity.getUUID(),
+                    level.dimension().location().toString(),
+                    destinationDim.location().toString(),
+                    pos,
+                    new Vector3d(delta.x, delta.y, delta.z),
+                    // 传送已改成相对语义、不再读参考系速度，所以这两格恒为零。
+                    // Source 标 WORLD 表示"按定义为零"，不是"降级失败"。
+                    new Vector3d(),
+                    new Vector3d(),
+                    newPos,
+                    newVel,
+                    com.aeroportal.gametest.VelocityDiagnostics.Source.WORLD,
+                    com.aeroportal.gametest.VelocityDiagnostics.Source.WORLD));
+        }
+
         Vec3 look = entity.getLookAngle();
         Vector3d newLook = PortalTransform.rotateDirection(src, dst, new Vector3d(look.x, look.y, look.z));
         float yaw = (float) Math.toDegrees(Math.atan2(-newLook.x, newLook.z));

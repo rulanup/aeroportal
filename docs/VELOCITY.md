@@ -24,7 +24,12 @@
 
 ---
 
-## 1. 当前实现：姿态差分
+## 1. 采样链：姿态差分 + Sable 直供（传送已不消费）
+
+> 本节描述 `SableCompat` 如何把姿态/物理状态变成 `FrameVelocity`。
+> **注意**：传送路径自 `b771d60` 起不再读取这个速度场（见 1.6、4 节状态注记）。
+> 本节的缺陷与代价仍然真实，只是它们现在影响的是"将来重新接线时的取样质量"与 F3 第 6 行，
+> 不是"过门速度"。
 
 ### 1.1 数据流
 
@@ -287,6 +292,11 @@ Sable 用 `@WrapOperation` 包了 `ServerGamePacketListenerImpl.teleport(DDDFF)`
 
 下面每条都是"机制 → 具体数值 → 触发条件 → 代码位置"。数值按 20 TPS、1 格 = 1 m 计。
 
+> **读这一节前先看这句**：这些缺陷是**采样链**的固有代价，而采样链自 `b771d60` 起
+> 不再参与传送（见 1.6 / 第 4 节状态注记）。所以本节里"过门后玩家相对甲板漂 X 格"这类后果，
+> 描述的是**旧路径**（参考系速度参与映射）下的表现，以及**将来若重新接线**会重新出现的风险。
+> 现行 `d' = R·d` 不消费 `FrameVelocity`，这些误差传不到 `setDeltaMovement`。
+
 ### 2.1 相位滞后：拿到的是区间平均，落后 dt/2
 
 `linear = (p_T − p_{T−1}) / 1` 是 [T−1, T] 上的**平均**速度，等于 T−0.5 时刻的瞬时速度。
@@ -452,7 +462,7 @@ if (access instanceof ServerSubLevel sub) {                    // 服务端分�
 | 采样间断 | 被平均、被稀释（2.4） | 不受影响 |
 | tick 内峰值 | 丢失（2.2） | 保留（若物理子步已算完） |
 | 角速度 | 由四元数相对旋转推出，dt 大时误差随之放大 | 物理引擎真值（但需另取 API） |
-| 单位 | 格/tick（我们自己定） | 格/秒（【推断】，需 × 0.05） |
+| 单位 | 格/tick（我们自己定） | 格/秒（`SableVelocityUnits` 注释给出四条反编译证据，需 × 0.05；本次未重跑 javap） |
 | 入参 | 只要 `Pose` | 需要 `SubLevelAccess` + `pos` 的**局部**坐标 |
 | 失败语义 | `Optional.empty` → `ZERO` | 零向量（与"真静止"不可区分） |
 | 依赖面 | 只有 `Pose` 与 JOML | companion 1.6.0（稳定）；`ω` 需 sable 本体 API |
@@ -460,9 +470,10 @@ if (access instanceof ServerSubLevel sub) {                    // 服务端分�
 
 ### 4.2 切换策略：直供优先，差分兜底
 
-【代码】`SableCompat#velocityOfSubLevel` 里的实际顺序（不是提案）：
+【代码】`SableCompat#velocityOfSubLevel` 里的实际顺序（**已实现，不是提案**）。
+注意这是"若有人调用它时"的顺序——传送路径已不再调用（见本节状态注记）：
 
-选择顺序（每一 tick、每个参考系独立判定）：
+选择顺序（每次查询、每个参考系独立判定）：
 
 1. **直供**：`SableCompat.isAvailable()` 且能拿到该 id 的 `SubLevelAccess`
    （服务端优先 `SERVER_ACCESS`，退回 `CACHE`；见 `SableCompat#accessFor`）→ 调 4 参 `getVelocity`，
@@ -508,41 +519,79 @@ if (access instanceof ServerSubLevel sub) {                    // 服务端分�
 
 ## 5. 怎么验证
 
-### 5.1 先决条件：目前**没有任何速度日志**
+### 5.1 现状：F3 叠加层有 6 行，第 6 行就是速度来源计数；日志仍为空
 
-【代码】核对结果：`AeroPortals`/`PortalTeleportService`/`SableCompat` 里没有任何一处打印
-速度数值；`SableCompat#describe()` 只有索引与扫描计数；`PortalDebugOverlay` 的 5 行全是渲染计数；
-`AeroPortalsCommand` 里没有速度相关子命令（`grep -i velocity` 零命中）。
+【代码】核对结果（2026-12-01）：
 
-所以第 5 节的第一步不是"去看日志"，而是**先加一条可开关的日志**。建议的注入点与理由：
+**F3 叠加层是 6 行，不是 5 行。** `client/PortalDebugOverlay` 里 `LINE_COUNT = 6`，
+前 5 行是渲染管线计数（`synced portals` / `portals this frame` / `reentrant frames` /
+`scissor` / `cross-dim frames + terrain box`），**第 6 行是速度来源计数**：
+
+```
+sable direct/fallback: <direct>/<fallback>
+```
+
+- 两个数字是从 `SableCompat#describe()` 的字符串里按 `direct=` / `fallback=` 前缀**抠**出来的
+  （`PortalDebugOverlay#countAfter`），不是新加的 getter。
+- 当 `direct == 0 && fallback > 0` 时行尾追加 **` (fallback only!)`**——这一行要回答的唯一问题
+  就是"装了 Sable 却一直走降级"，其余字段（`indexed/full/ranged/skipped/pending`）与降级无关。
+- 解析失败（`describe()` 返回 `absent` 或 `describe failed`）时**原样显示整串**，
+  而不是显示 `0/0`：把"解析不出来"伪装成"计数为零"正好会造成这条日志想避免的误判。
+- 【代码】`SableCompat#describe()` 现在返回
+  `sable=present indexed=… lastHits=… full=… ranged=… skipped=… pending=… direct=… fallback=…`
+  ——直供/差分计数在 `velocityOfSubLevel`/`velocityAt` 里累加。
+
+**但"速度数值"仍然没有任何一处打印**：
+
+- `AeroPortals` / `PortalTeleportService` / `SableCompat` 里没有一处打印速度向量；
+- `AeroPortalsCommand` 仍然没有速度相关子命令（`grep -i velocity src/main/java/com/aeroportal/command` 零命中）；
+- `gametest/VelocityDiagnostics` **存在但未接线**：它提供了格式（`[velocity] cross …`）与开关
+  （系统属性 `aeroportal.velocityDebug`），但 `grep VelocityDiagnostics src/main` 只命中它自己与
+  `VelocitySemanticsGameTest`——`PortalTeleportService#teleport` 里**没有**那三行调用。
+
+所以第 5 节的第一步仍然不是"去看日志"，而是**把 `VelocityDiagnostics` 接上（或另加一条可开关的日志）**。
+建议的注入点与理由：
 
 | 注入点 | 能覆盖 | 为什么选它 |
 | --- | --- | --- |
-| `SableCompat#velocityOfSubLevel` 返回前 | "取到零 / 取到陈旧值 / 取到正常值"三种情形 | 这是速度的唯一出口，`orElse(ZERO)` 的降级就发生在这里 |
-| `PortalTeleportService#teleport` 开头 | 映射前后两侧的 `deltaMovement` | 这是唯一消费点，能同时看到"进"与"出" |
+| `PortalTeleportService#teleport` | 映射前后的 `deltaMovement`（现行语义下只有一次旋转） | 这是**唯一**消费点，能同时看到"进"与"出"；也是 `VelocityDiagnostics` 注释里预留的三行位置 |
+| `SableCompat#velocityOfSubLevel` / `velocityAt` 返回前 | "取到零 / 取到陈旧值 / 取到正常值"三种情形 | 采样链的出口，`orElse(ZERO)` 的降级发生在这里；但**现行传送不经过它**，接了也只在 F3 计数与将来重接线时有用 |
 
-建议格式（字段顺序固定，便于 `grep`/比对）：
+**注意格式已经随语义变了。** `VelocityDiagnostics` 现在的记录结构是
+`Crossing(entity, srcDim, dstDim, pIn, vIn, vSrc, vDst, pOut, vOut, srcSource, dstSource)`，
+输出行是：
 
 ```
-[velocity] side=server id=<uuid> src=direct|diff dt=<n> age=<n>
-           linear=(x,y,z) angular=(x,y,z) center=(x,y,z)
-[velocity] cross  entity=<uuid> p_in=(x,y,z) v_in=(x,y,z) v_src=(x,y,z) v_dst=(x,y,z) v_out=(x,y,z)
+[velocity] cross entity=<uuid> src=<dim> dst=<dim> p_in=(x,y,z) p_out=(x,y,z) v_in=(x,y,z) v_src=(x,y,z) v_dst=(x,y,z) v_out=(x,y,z) src_v=direct|fallback|world|none dst_v=…
 ```
 
-`age`（距上次有效采样的 tick 数）是**新增的必要字段**：`FrameVelocity` 本身不带时间戳
+- `p_out` 与 `src_v`/`dst_v` 是文档旧版没提的三项：不给落点就核对不了"目标侧速度在哪个点采样"，
+  不给来源标记就分不清"直供"与"降级"。
+- 向量固定三位小数、`Locale.ROOT`（避免区域设置把小数点写成逗号让 `grep` 失效），
+  `-0.0` 折成 `0.0`——否则"同为零却长得不一样"会制造假差异。
+- 格式由 `VelocityDiagnostics#format` 提供、由 `VelocitySemanticsGameTest` 断言，
+  但**没有生产调用方**（见上）。
+
+`age`（距上次有效采样的 tick 数）仍是**未实现的必要字段**：`FrameVelocity` 本身不带时间戳
 （1.5 节），没有它就分不清"0.25 是当前速度"还是"0.25 是 40 tick 的平均值"。
+`VelocityDiagnostics` 也**没有**这个字段——它记的是 `v_src`/`v_dst` 的**来源标记**，不是新鲜度。
 
 ### 5.2 判据：什么叫"继承速度是对的"
 
-**核心判据不是"出射速度等于船速"**，而是：
+**现行语义下的核心判据**（`d' = R·d`）：
 
-> 过门前后，实体**相对参考系**的速度不变。
-> 即 `|(v_out − dstFrame.at(p_out)) − R · (v_in − srcFrame.at(p_in))| ≈ 0`。
+> 过门前后，实体**相对参考系**的速度不变，且模长守恒。
+> 即 `d_out == R · d_in`（`R` 是两门基底间的刚体旋转，行列式 +1，不缩放）。
 
-只在匀速平移门下，这条才退化成"v_out = 船速"。旋转门下两者会分叉，用错判据会把
-"漏了切向速度"判成通过。
+这条判据的写法与旧版等价（两边同时减去参考系速度后相消），但**结论完全不同**：
+旧版要求 `v_out` 里出现船速，新版要求 `v_out` 里**恰好没有**船速。
+照旧版的直觉去验收新版实现，会把"正确的 0"判成"漏加目标侧"。
 
-可操作的辅助判据：
+依据：`PortalRelativeVelocityTest#equalsPortalRotationOfRelativeVelocity`（逐分量等于
+`rotateDirection`）、`#preservesSpeedMagnitude`、`#roundTripIsIdentity`；
+以及 `PortalTransform#mapRelativeVelocity` 的 javadoc 推导。
+
+可操作的辅助判据（前三条打**采样链**，第四条打**传送 + 挂载**）：
 
 1. `dt` 必须 = 1（门在 32 格内、有链接时）。出现 `dt > 1` 就说明采样间断，
    此时的速度是平均值，不能用来判定精度。
@@ -550,47 +599,75 @@ if (access instanceof ServerSubLevel sub) {                    // 服务端分�
    格/秒没乘 0.05；看到 0.025 就是乘了两次。
 3. 船每 20 tick 转 90°：`|angular|` ≈ 0.0785 rad/tick。
 4. 过门后 20 tick 内，玩家相对目标门原点的位移 < 0.05 格（"相对静止"的量化版本）。
+   注意这一条现在同时依赖**两件独立的事**：`setDeltaMovement` 给了 0（相对语义保证），
+   以及 Sable 的甲板携带真的在生效（本 mod 不负责，见 [FRAME-VELOCITY.md](FRAME-VELOCITY.md) 第 6 节第 3 条）。
+   只满足前者、不满足后者时，玩家会站住然后被船开走。
 
 ### 5.3 场景矩阵
 
-按"最能暴露缺陷"的顺序排。S1 是回归基线，S2/S3 是主用例，S4–S7 分别打 2.1–2.4 的靶子。
+**S2/S3 的期望值已按相对语义重写**（旧版按"世界速度加减"写的，与现行代码不符）。
+矩阵因此分成两组：S1–S3 验收**传送路径**，S4–S7 打的是**采样链**（差分/直供）的靶子——
+采样链目前不参与传送，所以 S4–S7 的失败不会表现为"过门速度不对"，
+只会表现为"F3 第 6 行 / 将来接回参考系速度时的取样质量"。
+
+#### 传送路径（现行语义 `d' = R·d`）
 
 | # | 场景 | 期望 | 若失败说明什么 |
 | --- | --- | --- | --- |
-| S1 | 两侧都是世界门，实体以 0.5 格/tick 穿过 | 模长不变、方向按基底旋转 | 映射本身错了（已有 GameTest 覆盖） |
-| S2 | 玩家从静止世界门 → 船上匀速门（0.5 格/tick） | 出射 ≈ 0.5 格/tick，**且过门后相对甲板静止** | 漏加目标侧 → 被门甩下；单位错 → 10 或 0.025 |
-| S3 | 玩家从船上匀速门 → 静止世界门 | 出射 ≈ 0 | 漏扣源侧 → 以 0.5 格/tick 被弹射 |
-| S4 | 船以 a = 0.025 格/tick² 加速中过门 | 差分会系统性低估 0.0125 格/tick（0.25 格/秒）；过门后 1 秒相对漂 0.25 格 | 实测漂移明显大于 0.25 格 → 不只是相位滞后，另有 bug |
-| S5 | 船绕自身中心转（ω = 0.02 rad/tick），门在距中心 10 格处 | 门处切向速度 0.2 格/tick 被正确继承；过门后不横向滑 | 只继承 linear → 过门后横向滑 0.2 格/tick（4 格/秒） |
-| S6 | 船刚进入 32 格范围的那一 tick 过门 | 速度为零（**已知缺陷**，不是 bug 报告） | 若日志显示 `dt=0/首帧`，符合预期；若显示"速度正确"则说明采样时机与理解不符 |
-| S7 | 船开出 32 格 5 秒再回来过门 | 速度被稀释（dt ≈ 100，返回区间平均） | 日志里 `dt` 远大于 1 而速度看着"正常" → 正是 2.4 描述的静默失真 |
+| S1 | 两侧都是世界门，实体以 0.5 格/tick 穿过 | 模长不变、方向按基底旋转（`R` 是刚体旋转，不缩放） | 映射本身错了（`PortalTeleportGameTest`、`VelocitySemanticsGameTest#testStaticDoorsPreserveSpeedMagnitude` 已覆盖） |
+| S2 | 玩家从静止世界门 → 船上匀速门（0.5 格/tick），站着不动 | `deltaMovement = 0`（`d = 0` ⇒ `R·d = 0`）；**过门后由甲板携带**，相对甲板静止 | 若出射 ≈ 0.5 格/tick，说明参考系速度又被加回来了（旧 `mapVelocity` 路径回归）；单位错则是 10 或 0.025 |
+| S3 | 玩家从船上匀速门 → 静止世界门，相对甲板静止 | 出射 = 0，落地站住 | 若出现 ≈ 0.5 格/tick 且**方向与船速相反** → 旧公式的"反向射出"（1.6.2 表第 3 行）；同基底几何下可能变成 2 倍 `deltaMovement` / 3 倍世界速度 |
+| S3b | 玩家在船上**走**着过门（相对甲板 0.2 格/tick） | 出射 = `R·d`，模长仍是 0.2 | 模长变成 0.7 或 0.2 以外的值 → 又叠上了船速 |
+| S3c | 玩家**骑着**矿车/船过门 | 先 `stopRiding()`，不被 Sable 的 teleport 包改写坐标（1.7 节） | 骑载具过门后被拉回原船 / 位置瞬移 → 下船那一步没生效 |
+
+#### 采样链（只影响 `SableCompat` 的速度出口与 F3 计数，不影响传送）
+
+| # | 场景 | 期望 | 若失败说明什么 |
+| --- | --- | --- | --- |
+| S4 | 船以 a = 0.025 格/tick² 加速，读差分值 | 差分系统性低估 0.0125 格/tick（0.25 格/秒）——区间平均的固有代价 | 明显大于这个量 → 不只是相位滞后，另有 bug |
+| S5 | 船绕自身中心转（ω = 0.02 rad/tick），门在距中心 10 格处，读门处的值 | 直供给的是**点速度**：门处 0.2 格/tick；差分给的是完整速度场，`at(门)` 也含切向项 | 直供在锚点以外的点退化成纯平移（`SableVelocityUnits` 已写明这是设计取舍）；差分的切向项完全丢失 → `center` 或四元数取反写错 |
+| S6 | 船刚进入 32 格范围的那一 tick 读差分值 | 为零（**已知缺陷**，不是 bug 报告） | 若日志显示 `dt=0/首帧`，符合预期；若显示"速度正确"则说明采样时机与理解不符 |
+| S7 | 船开出 32 格 5 秒再回来，读差分值 | 被稀释（`dt` ≈ 100，返回区间平均） | `dt` 远大于 1 而速度看着"正常" → 正是 2.4 描述的静默失真 |
 
 ### 5.4 「门在动而人过门后相对门静止」怎么判读
 
-这是最直观、也最容易被误读的现象。分四种观感，对应四种不同的错：
+这是最直观、也最容易被误读的现象。**注意判读表已按相对语义重写**：
+"被甩下 / 被弹射"在现行代码里的归因与旧版完全不同。
 
 | 观感 | 判读 |
 | --- | --- |
-| 过门后玩家**站在甲板上，门框/船体在视野里不动**，F3 坐标与船的相对位置保持不变 | 正确（S2 通过） |
-| 过门后玩家原地不动，船开走，1 秒后离甲板 10 格 | 目标侧速度没加（或加了零） |
-| 过门后玩家以约 10 格/秒冲出静止门，通常撞墙或掉出世界 | 源侧速度没扣（或扣了零） |
-| 过门后玩家贴着甲板**横向**滑走（沿门面切向），位置随时间线性偏移 | 角速度/切向项丢了（`center` 或 `at(p)` 用错，见 S5） |
-| 玩家以约 200 格/秒射出（`deltaMovement` 模长 ≈ 10） | 直供的格/秒没换成格/tick |
+| 过门后玩家**站在甲板上，门框/船体在视野里不动**，F3 坐标与船的相对位置保持不变 | 正确（S2 通过）。注意这不是"速度继承"的功劳，而是 `d' = 0` + 甲板携带 |
+| 过门后玩家原地不动，船开走，1 秒后离甲板 10 格 | **缺的是挂载，不是速度**：相对语义下 `deltaMovement = 0` 就等于"相对甲板静止"，真正让玩家跟着甲板走的是 Sable 的携带（每 tick 改写位置），不是这一行 `setDeltaMovement`。见 [FRAME-VELOCITY.md](FRAME-VELOCITY.md) 第 6 节第 3 条 |
+| 过门后玩家以约 10 格/秒冲出静止门，通常撞墙或掉出世界 | 参考系速度被**重新接回**了映射（旧 `mapVelocity` 的"扣掉不存在的量"），即 1.6.2 表第 3 行的反向射出。现行代码不应出现 |
+| 过门后玩家贴着甲板**横向**滑走（沿门面切向），位置随时间线性偏移 | 现行语义**不采样**参考系速度，所以这不是"角速度项丢了"。优先查门几何/落点（`mapPosition`）与目标侧是否真的挂着玩家 |
+| 玩家以约 200 格/秒射出（`deltaMovement` 模长 ≈ 10） | 直供的格/秒没换成格/tick（`SableVelocityUnits#perSecondToPerTick`）。**注意**：直供当前没有生产调用方，所以这条只可能在"参考系速度重新接回映射"后出现 |
 
 注意"相对门静止"必须**用相对量判定**：世界坐标下玩家与船都在动，
 只看玩家坐标"没变"或"变了"都得不出结论。判定式用 5.2 的那条。
 
-### 5.5 一条容易被忽略的对照
+### 5.5 这条"未验证的推断"已经变成事实，并驱动了本次改动
 
-【未验证】`mapVelocity` 扣源侧速度时假设 `entity.getDeltaMovement()` **已经含有船的携带速度**。
-若 Sable 是用"每 tick 直接改写实体位置"的方式携带实体（`getTrackingSubLevel` 这个 API 名字
-暗示实体是被跟踪/携带的），`deltaMovement` 可能仍是 0，于是 `v − srcFrame.at(p)` 变成
-`0 − 0.5 = −0.5`，玩家过门后以 0.5 格/tick **向反方向**射出。
+【已确认】本文上一版把这条列为【未验证】：`mapVelocity` 扣源侧速度时假设
+`entity.getDeltaMovement()` **已经含有船的携带速度**，而 Sable 可能靠"每 tick 直接改写实体位置"
+携带实体，于是 `deltaMovement` 仍是 0，`v − srcFrame.at(p)` 变成 `0 − 0.5 = −0.5`。
 
-判别方法：在 S3 场景里同时打印 `v_in`（过门前一 tick 的 `getDeltaMovement()`）与
-`v_src`。若 `v_in ≈ 0` 而 `v_src ≈ 0.5`，就命中了这条，处理方式是改扣
-`srcFrame.at(p)` 之前先把实体"相对参考系的速度"还原出来（或者干脆不扣，改为
-`v_out = R·(v_in − carry) + v_dst` 里显式给出 carry）。
+结论走向是：**这个担心是对的，Sable 确实不给 `deltaMovement` 写船速**，因此修法不是"先还原
+世界速度再扣"，而是**整项去掉参考系速度**——`d' = R·d`（`PortalTransform#mapRelativeVelocity`）。
+判决依据（都在仓库里可复核）：
+
+| 依据 | 位置 |
+| --- | --- |
+| 提交信息直接写明 | `git log b771d60`："deltaMovement never contains ship speed" |
+| 反编译结论：位置被改写、位移被抹平 | `PortalTransform#mapRelativeVelocity` javadoc 引用 `EntitySubLevelUtil#setOldPosNoMovement`（xOld/xo/yOld/yo/zOld/zo 全设成同一位置值）【仓库注释，本轮未重跑 javap】 |
+| 两种失败形态被真值钉住 | `PortalRelativeVelocityTest` 的 `legacy*` 五条（1.6.2 的表格逐行对应） |
+| 旧路径为何长期没被发现 | `#legacyIsAccidentallyCorrectForOpposedPairing`：面对面几何下同船场景**碰巧**给 0 |
+
+于是判别方法也跟着变了：**不再需要**同时打印 `v_in` 与 `v_src` 去猜 `carry`。
+现在要看的是"出射模长是否等于入射模长"（`R` 是刚体旋转）——
+一旦出射里多出约一倍船速，就是参考系速度又被加回来的信号。
+
+**这仍是【未验证】的部分**：没有在真装 Sable 的世界里做"船速 0.5 格/tick、玩家静止过门、
+读 `deltaMovement` 是否仍为 0"的实测；上述全部结论都来自代码注释、提交信息与纯数学单测。
 
 ---
 
@@ -598,45 +675,66 @@ if (access instanceof ServerSubLevel sub) {                    // 服务端分�
 
 按"知道错了会怎么表现"排序。
 
-1. **未验证编译、未跑测试、未跑构建。** 本轮只新增本文档；仓库约束是构建在远程机执行，
-   本机不运行 Gradle。文中引用的测试名是既有用例，用于定位行为约定，不是本轮的执行结果。
+1. **未验证编译、未跑测试、未跑构建。** 本次同步只改文档；仓库约束是构建在远程机执行，
+   本机不运行 Gradle。文中引用的测试名是既有用例，用于定位行为约定，不是本次的执行结果。
 2. **端到端从未验证。** 没有在装有 Sable/Create Aeronautics 的环境里跑过
-   "站在匀速船上过门 → 立刻读速度"。`PortalTeleportGameTest` 只覆盖**静止门**
-   （两侧 `FrameVelocity.ZERO`）的模长保持；`PoseDiffVelocityTrackerTest` 只覆盖纯数学。
-   **不要用"速度看起来对了"当作船载传送已跑通的证据。**
-3. **`getDeltaMovement()` 是否含携带速度未知**（5.5）。这条错了会让 S3 反向射出，
-   而 S2 可能仍然"看起来正常"。
-4. **直供的单位（格/秒 vs 格/tick）没有标定**（3.4 第 1 条）。`×20` 只出现在客户端分支，
-   服务端分支没有换算，1 格 = 1 m 是假设。
-5. **直供 `pos` 的坐标系（局部/plot vs 世界）是【推断】**（3.3 第 4 条）。猜错的后果是
-   `ω × r` 项荒谬——门离刚体原点远时速度会离谱到肉眼可见，门就在原点附近时则几乎看不出来。
+   "站在匀速船上过门 → 立刻读速度"。`PortalTeleportGameTest` 覆盖**静止门**的模长保持；
+   `LivingEntityTeleportGameTest` 用 Zombie 覆盖"活体走得通"；`PortalRelativeVelocityTest` 与
+   `VelocitySemanticsGameTest` 覆盖**纯数学**。**不要用"速度看起来对了"当作船载传送已跑通的证据。**
+   （`GameTestHelper` 没有造 `ServerPlayer` 的 API，真玩家过门无法用 GameTest 覆盖。）
+3. ~~**`getDeltaMovement()` 是否含携带速度未知**~~ → **已在 b771d60 定性：不含船速**（见 5.5）。
+   现行传送因此不再加减参考系速度。仍未实测的是"真装 Sable 时 `deltaMovement` 是否恒为 0"这一条。
+4. **直供的单位已被代码注释"标定"，但本次没有复核。** 3.4 第 1 条说的"服务端分支没有换算、
+   1 格 = 1 m 是假设"仍然成立；不过 `frame/SableVelocityUnits` 的类注释给出了**四条互相独立的
+   反编译证据**（`EntitySubLevelUtil` 拿到返回值后 `ldc2_w 0.05d` + `mul`；
+   `SubLevelPhysicsSystem#tickPipelinePhysics` 的 `dt = 0.05 / substepsPerTick`；
+   `updatePose` 把每 tick 位移 ×20；客户端分支同样 ×20），据此判定"格/秒"。
+   【仓库注释】这四条**本次没有重跑 javap 复核**，而且结论已经落在生产代码里
+   （`perSecondToPerTick`）——所以它不再是"未标定的假设"，而是"有证据但未独立验证"。
+5. **直供 `pos` 的坐标系（局部/plot vs 世界）已按"局部"实现**：`SableCompat#sampleVelocityAt`
+   先 `pose.transformPositionInverse(worldPos)` 再传。这条是 3.3 第 4 条的【推断】落地成代码，
+   仍**没有实测**验证；猜错的后果是 `ω × r` 项荒谬——门离刚体原点远时速度会离谱到肉眼可见。
 6. **刚体姿态原点 vs 质心**（3.4 第 2 条）。偏差是 `ω × (com − origin)`，只影响旋转中的船。
+   直供把 `center` 设成采样点、`angular` 置 0，所以这条误差现在体现为"非采样点的 `at(p')` 退化成平移"。
 7. **采样与读取的 tick 内顺序**（1.2）依赖事件注册顺序，没有用 `EventPriority` 固定，
-   也没有测试钉住。顺序反了的表现是"永远拿到上一 tick 的速度"，即 2.1 的滞后变成 1.5 tick。
+   也没有测试钉住。**但传送已经不读速度**，所以顺序反了不再影响过门结果；
+   它现在只影响"某次 `velocityOfSubLevel` 调用拿到的是本 tick 还是上一 tick 的差分值"。
 8. **`lastKnown` 无时间戳**（1.5）。当前没有任何机制能让调用方发现"这条速度是 5 tick 前的"；
-   5.1 建议的 `age` 字段是提案，未实现。
-9. **索引淘汰会重置成"首帧"**：`INDEX_TTL_GENERATIONS = 400` 代之后 `forget` 两侧，
-   下一次采样又是零速度。长时间运行的服务器上这是周期性出现的一次漏继承。
-10. **切换策略（第 4 节）是提案，没有实现**：没有配置键（`AeroPortalsConfig` 只有 5 个键，
-    没有速度相关项），也没有 `src=direct|diff` 的来源标记。
+   5.1 里说的 `age` 字段仍未实现，`VelocityDiagnostics` 也没有它（它记的是来源标记）。
+9. **索引淘汰会重置成"首帧"**：`INDEX_TTL_GENERATIONS = 400` 代之后 `evictStale` 对两侧调
+   `forget` 并删掉 `SERVER_ACCESS` 条目，下一次采样又是零速度。
+   长时间运行的服务器上这是周期性出现的一次"差分无历史"。同样地，传送已不消费速度，
+   所以它不再是"周期性漏继承"。
+10. **切换策略（第 4 节）已实现，但已无消费方**：`SableCompat#velocityOfSubLevel` 里
+    "直供优先、差分兜底"是真的（并有 `direct=/fallback=` 计数）；但传送路径在 `b771d60` 之后
+    不再读取参考系速度，所以这两条路径当前**只被单测与 F3 第 6 行使用**。
+    `AeroPortalsConfig` 仍是 5 个键、没有速度相关项。
 11. **Sable 版本的稳定性**：`javap` 针对 2.0.6 / companion 1.6.0 确认；
     `RigidBodyHandle`、`SubLevelPhysicsSystem` 属于 sable 本体 API，不是 companion 稳定面。
+12. **`VelocityDiagnostics` 未接线**（5.1）。格式与开关都有、也有 GameTest 覆盖格式，
+    但 `PortalTeleportService#teleport` 里没有调用点，所以 `-Daeroportal.velocityDebug=true`
+    目前**不会**产出 `[velocity] cross` 行。
+13. **骑乘过门没有测试**（1.7）。`stopRiding()` 只有代码与注释，没有 GameTest / 手测记录。
 
 ---
 
-## 7. 与既有文档的差异（供主代理统一同步，本文不修改它们）
+## 7. 与既有文档的差异（本次已同步 [FRAME-VELOCITY.md](FRAME-VELOCITY.md)）
 
-读代码核对后，[FRAME-VELOCITY.md](FRAME-VELOCITY.md) 有四处结论已过期或与本轮核对不符：
+读代码核对后，[FRAME-VELOCITY.md](FRAME-VELOCITY.md) 有四处结论已过期。**本次同步已按此清单
+逐条改掉那四处**，下表保留为"改了什么、依据在哪"的记录：
 
-| 位置 | 文档说法 | 代码现状 |
-| --- | --- | --- |
-| 2.2 现状注记、6.5 | 两侧共用同一个静态 tracker，是"已知风险、尚未修复" | 已修：`SableCompat` 有 `CLIENT`/`SERVER` 两份 `Side`，各持 tracker 与刷新策略 |
-| 3.1 | "`refresh` 每 tick 枚举一次子层级" | 现在是按需范围 + 10 tick 周期回扫 + miss 强制回扫，**不是每 tick** |
-| 5 末条 | "`forget` 当前接线没有调用" | `evictStale` 在淘汰索引条目时对两侧都调 `forget` |
-| 2.2 | 采样时刻用 `getGameTime()` 去重 | 服务端用 `getTickCount()`，去重键改为"侧 + tick"（每侧独立 policy） |
+| 位置（改前） | 文档说法 | 代码现状 | 依据 |
+| --- | --- | --- | --- |
+| 2.2 现状注记、6.5 | 两侧共用同一个静态 tracker，是"已知风险、尚未修复" | 已修：`SableCompat` 有 `CLIENT`/`SERVER` 两份 `Side`，各持 `InterestRanges` + `SubLevelRefreshPolicy` + `PoseDiffVelocityTracker` | `SableCompat.java` 的 `Side` record 与两个静态常量；类注释"两侧的计数器不能混用（这是本次顺手修掉的既有缺陷）" |
+| 3.1 | "`refresh` 每 tick 枚举一次子层级" | 现在是**按需范围 + 10 tick 周期回扫 + miss 触发的强制回扫**，同 tick 还会去重，**不是每 tick** | `SubLevelRefreshPolicy#decide`（`DEFAULT_FULL_SCAN_INTERVAL_TICKS = 10`、`DEFAULT_FORCED_SCAN_INTERVAL_TICKS = 20`）；`SableCompat#refresh` 的 `Mode.NONE` 早退 |
+| 5 末条 | "`forget` 当前接线没有调用" | `evictStale` 在淘汰索引条目时对**两侧**都调 `forget` | `SableCompat#evictStale`：`CLIENT.velocity().forget(id)` + `SERVER.velocity().forget(id)` |
+| 2.2 | 采样时刻用 `getGameTime()` 去重 | 服务端用 `getTickCount()`、客户端用 `level.getGameTime()`，**去重键是"侧 + tick"**（每侧一个 `SubLevelRefreshPolicy` 实例，`lastDecidedTick` 各记各的） | `AeroPortals#onServerTick`（`getTickCount()`）、`PortalRenderHook#onRenderLevel`（`getGameTime()`）、`SubLevelRefreshPolicy#decide` 首行 |
 
-另外，`PoseDiffVelocityTracker` 与 `SubLevelPoseSource` 的类注释里引用了
-`docs/FRAME-VELOCITY.md` / `docs/SABLE-INTEGRATION.md`，两份文档都存在，引用有效。
+另外两条在同步时顺带核对过、**不是**过期结论：
+
+- `PoseDiffVelocityTracker` 与 `SubLevelPoseSource` 的类注释里引用了
+  `docs/FRAME-VELOCITY.md` / `docs/SABLE-INTEGRATION.md`，两份文档都存在，引用有效。
+- FRAME-VELOCITY 5 节的"默认容量 256"仍然正确（`PoseDiffVelocityTracker#DEFAULT_MAX_ENTRIES`）。
 
 ---
 
@@ -645,12 +743,15 @@ if (access instanceof ServerSubLevel sub) {                    // 服务端分�
 | 文件 | 与"速度来源"的关系 |
 | --- | --- |
 | `frame/PoseDiffVelocityTracker` | 差分本体：`observe`/`forget`/`lastKnown`/`prune`，纯类无 Minecraft 依赖 |
-| `frame/SubLevelVelocitySource` | 速度来源接口（`Optional.empty()` = 零速度）；**当前无调用方**，传送路径直接走 `SableCompat` |
+| `frame/SableVelocityUnits` | 直供值"每秒 → 每 tick"（×0.05）与点速度 → `FrameVelocity` 的适配；纯类，无 MC/Sable 类型 |
+| `frame/SubLevelVelocitySource` | 速度来源接口（`Optional.empty()` = 零速度）；**当前无调用方**，传送路径也不经过它 |
 | `frame/SubLevelPoseSource` | 姿态来源接口，同样未接线；注释说明"语义未定前不固化" |
-| `frame/SubLevelRefreshPolicy` | 决定这一 tick 采不采样、采多大范围 |
+| `frame/SubLevelRefreshPolicy` | 决定这一 tick 采不采样、采多大范围（`FULL`/`RANGED`/`NONE`，每侧一份） |
 | `frame/InterestRanges` | 声明范围的合并/裁剪/硬上限 |
-| `compat/SableCompat` | 采样点（`index` → `observe`）与读取点（`velocityOfSubLevel` → `lastKnown`）；`CACHE` 里存着 `SubLevelAccess`，是接直供的现成入口 |
-| `teleport/PortalTeleportService` | 唯一消费点：`frameVelocity(space)` 两侧各一次，`teleport` 里写 `setDeltaMovement` |
-| `portal/PortalTransform` | `mapVelocity`：扣源侧 → 旋转 → 加目标侧（目标侧用映射后位置） |
+| `compat/SableCompat` | 采样点（`index` → `observe`）、读取点（`velocityOfSubLevel`/`velocityAt`，**当前无生产调用方**）、`SERVER_ACCESS` 与 `describe()` 计数 |
+| `teleport/PortalTeleportService` | 传送侧唯一动作：`teleport` 里 `stopRiding()` → `mapRelativeVelocity(getDeltaMovement())` → `setDeltaMovement` / `DimensionTransition` |
+| `portal/PortalTransform` | `mapRelativeVelocity`（`d' = R·d`，传送在用）；`mapVelocity`（扣源侧 → 旋转 → 加目标侧，**只剩测试调用**） |
 | `portal/FrameVelocity` | `linear + angular × (p − center)`，构造时防御性拷贝 |
+| `gametest/VelocityDiagnostics` | 可开关的 `[velocity] cross` 日志格式与开关（`aeroportal.velocityDebug`）；**存在但未接线** |
+| `client/PortalDebugOverlay` | F3 叠加层 6 行，第 6 行显示 `sable direct/fallback: n/m`，`direct==0 && fallback>0` 时追加 ` (fallback only!)` |
 | `portal/PortalCrossingDetector` | 与速度**互相独立**的另一条链：判定在门自己的参考系里做，不受速度新鲜度影响 |

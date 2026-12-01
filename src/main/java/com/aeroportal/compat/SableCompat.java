@@ -628,9 +628,12 @@ public final class SableCompat {
      *
      * <p><b>代价（务必读）：</b>这样构造出的速度场只在<b>采样点</b>精确。对另一个点 {@code p'}，
      * {@code FrameVelocity#at(p')} 会退化成纯平移，丢掉 {@code ω × (p' - p)}。
-     * 当前唯一的消费者 {@code PortalTeleportService#frameVelocity(FrameSpace)} 只拿得到
-     * {@code FrameSpace}、拿不到实体位置，所以只能在一个与实体无关的锚点上采样，
-     * 这个误差是<b>接口限制造成的，不是实现 bug</b>。
+     * <b>现状（2026-12-01 更新）：</b>传送侧已改为<b>相对语义</b>
+     * （{@code PortalTransform#mapRelativeVelocity}，{@code d' = R·d}），
+     * **不再消费参考系速度**——因为 {@code Entity#getDeltaMovement()} 在 Sable 载具上不含船速
+     * （Sable 靠每 tick 改写位置携带实体），拿它当世界速度再扣源侧速度会扣掉一个不存在的量。
+     * 所以本节的"点速度采样点"限制目前只影响将来若重新引入参考系速度的场景，
+     * 传送路径上已经不存在。原先提到的 {@code frameVelocity(FrameSpace)} 已删除。
      * 将来若能把实体位置传下来，改成 {@code velocityAt(level, id, entityPos)} 即可精确。
      *
      * <p><b>成本：</b>一次 {@code getVelocity} = 一次物理句柄查表 + 一次四元数变换 +
