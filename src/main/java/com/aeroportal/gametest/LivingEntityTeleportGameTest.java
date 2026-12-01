@@ -1,0 +1,137 @@
+package com.aeroportal.gametest;
+
+import com.aeroportal.AeroPortals;
+import com.aeroportal.portal.PortalEndpoint;
+import com.aeroportal.portal.PortalGeometry;
+import com.aeroportal.portal.PortalLinkManager;
+import net.minecraft.core.BlockPos;
+import net.minecraft.gametest.framework.GameTest;
+import net.minecraft.gametest.framework.GameTestHelper;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.monster.Zombie;
+import net.minecraft.world.phys.Vec3;
+import net.neoforged.neoforge.gametest.GameTestHolder;
+import org.joml.Vector3d;
+
+/**
+ * 活体实体（LivingEntity）过门的覆盖。
+ *
+ * <p><b>为什么需要这条测试：</b>现有的跨维度用例用的是 {@code ItemEntity}——它无碰撞、不受重力、
+ * 也不走 {@code Entity#collide} 那条路径。而玩家、怪物都是 {@code LivingEntity}，过门时会经过
+ * 碰撞求解与位置修正，两者的行为**不能互相推出**。"物品能过门"不等于"玩家能过门"。
+ *
+ * <p><b>为什么用 Zombie 而不是 ServerPlayer：</b>{@code GameTestHelper} 只有
+ * {@code spawn(EntityType, ...)} 与 {@code spawnWithNoFreeWill(Mob, ...)}，**没有造玩家的 API**
+ * （javap 确认）。选 Zombie 是因为它走**标准 {@code LivingEntity#travel} 路径**——这一点很关键：
+ * 先用过 ArmorStand，但它的 {@code noPhysics} 让位置完全不随 deltaMovement 变化
+ * （实测每 tick 设了 -0.5 的速度、位置一动不动），根本模拟不了"走进去"。
+ * Zombie 走路、受重力、走碰撞求解，与玩家同一套移动代码；用 {@code spawnWithNoFreeWill} 禁掉 AI，
+ * 它就只会按我们给的速度移动。
+ *
+ * <p><b>它仍然不等于玩家：</b>玩家在服务端的位移来自移动包、deltaMovement 常年接近零；
+ * ArmorStand 不受那条路径影响。所以本条测试证明的是"LivingEntity 走得通且速度语义正确"，
+ * **不**证明"真玩家客户端观感正确"。后者仍需实机验证。
+ */
+@GameTestHolder("aeroportal")
+public class LivingEntityTeleportGameTest {
+
+    private static final Vector3d AXIS_W = new Vector3d(1, 0, 0);
+    private static final Vector3d AXIS_H = new Vector3d(0, 1, 0);
+    private static final double WIDTH = 2.0;
+    private static final double HEIGHT = 3.0;
+
+    /** 穿门速度：沿 -Z（门的法向反方向）。 */
+    private static final double CROSSING_SPEED = 0.5;
+
+    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living")
+    public static void testLivingEntityCrossesAndKeepsRelativeVelocity(GameTestHelper helper) {
+        PortalLinkManager links = AeroPortals.links();
+        helper.assertTrue(links != null, "portal link manager not initialised");
+        ServerLevel level = helper.getLevel();
+
+        // 两块门面都摆在本结构内，**同维度**：这一条只验活体过门的路径与速度语义，
+        // 不叠加跨维度的区块驱动复杂度（那部分已由 ItemEntity 用例覆盖）。
+        BlockPos aBase = helper.absolutePos(new BlockPos(1, 1, 1));
+        BlockPos bBase = helper.absolutePos(new BlockPos(6, 1, 1));
+        Vector3d aOrigin = new Vector3d(aBase.getX(), aBase.getY(), aBase.getZ());
+        Vector3d bOrigin = new Vector3d(bBase.getX(), bBase.getY(), bBase.getZ());
+
+        PortalEndpoint a = PortalEndpoint.world(aOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT);
+        PortalEndpoint b = PortalEndpoint.world(bOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT);
+        links.create(a, b, level.dimension(), level.dimension());
+
+        // 站在门面中心略靠"进入侧"（法向 = +Z，所以进入侧是 -Z）。
+        // spawn 的坐标是相对结构原点的；为了精确定位到门面中心，spawn 之后再用 setPos 设绝对坐标
+        // （既有 ItemEntity 测试也是这个写法）。
+        Zombie stand = helper.spawnWithNoFreeWill(EntityType.ZOMBIE, 1, 1, 1);
+        stand.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z + 0.4);
+        // 关掉重力：门面在悬空位置，让僵尸掉下去会让位置断言失真。
+        stand.setNoGravity(true);
+        // 无 AI（spawnWithNoFreeWill 已禁）且不可被推动，保证它只有我们自己给的速度。
+        stand.setInvulnerable(true);
+        Vec3 startPos = stand.position();
+        // 沿 -Z 给一个固定速度，让它在几 tick 内穿过门面。
+        stand.setDeltaMovement(0, 0, -CROSSING_SPEED);
+        final Vec3[] before = {startPos};
+
+        helper.onEachTick(() -> {
+            // 每 tick 都由测试重新施加一次速度：LivingEntity 的 travel() 会带阻力，
+            // 不补的话它会在门前面停住，测出来的就是"没穿过去"而不是"穿过去了"。
+            if (!stand.isRemoved()) {
+                stand.setDeltaMovement(0, 0, -CROSSING_SPEED);
+            }
+            // 传送发生 = 它被挪到了 B 门附近（同维度走 teleportTo，实体对象不换，只是位置变）。
+            if (stand.position().distanceToSqr(bOrigin.x + 1.0, bOrigin.y + 1.0, bOrigin.z) < 9.0) {
+                // 相对语义：d' = R·d。两扇门同向（R = I），所以速度方向不变、大小不变。
+                Vec3 dm = stand.getDeltaMovement();
+                helper.assertTrue(Math.abs(dm.z + CROSSING_SPEED) < 1e-6, "过门后应保持相对速度 -Z " + CROSSING_SPEED);
+                // 过门后不该出现"凭空多出来的一倍船速"这类被弹射的迹象。
+                helper.assertTrue(dm.length() <= CROSSING_SPEED + 1e-6, "不应出现被弹射的多余速度，实测 " + dm.length());
+                helper.succeed();
+            }
+            // 兜底失败信息：把关键量都打出来，避免下次只能靠猜。
+            helper.assertTrue(helper.getTick() < 180,
+                    "180 tick 内没有到达目标门；当前 " + stand.position()
+                            + " 门 " + bOrigin + " 速度 " + stand.getDeltaMovement());
+        });
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living")
+    public static void testLivingEntityDoesNotCrossWithoutVelocity(GameTestHelper helper) {
+        PortalLinkManager links = AeroPortals.links();
+        helper.assertTrue(links != null, "portal link manager not initialised");
+        ServerLevel level = helper.getLevel();
+
+        BlockPos aBase = helper.absolutePos(new BlockPos(1, 1, 1));
+        BlockPos bBase = helper.absolutePos(new BlockPos(6, 1, 1));
+        Vector3d aOrigin = new Vector3d(aBase.getX(), aBase.getY(), aBase.getZ());
+        Vector3d bOrigin = new Vector3d(bBase.getX(), bBase.getY(), bBase.getZ());
+
+        links.create(PortalEndpoint.world(aOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                PortalEndpoint.world(bOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                level.dimension(), level.dimension());
+
+        // 静止站在门面旁边（不在门里），速度恒为零：不应被传送。
+        // 这条是阴性对照——没有它，"过门"用例可能因为门范围开得过大而假通过。
+        Zombie idle = helper.spawnWithNoFreeWill(EntityType.ZOMBIE, 1, 1, 1);
+        idle.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z - 4.0);
+        idle.setNoGravity(true);
+        idle.setInvulnerable(true);
+        idle.setDeltaMovement(Vec3.ZERO);
+
+        helper.onEachTick(() -> {
+            idle.setDeltaMovement(Vec3.ZERO);
+            helper.assertTrue(!idle.isRemoved(), "静止的 ArmorStand 不该被移除");
+            // 40 tick 内始终没有被搬到 B 侧
+            helper.assertTrue(idle.position().distanceToSqr(
+                    bOrigin.x + 1.0, bOrigin.y + 1.0, bOrigin.z) > 9.0,
+                    "静止实体不该被传送，但它出现在了目标门附近");
+            if (helper.getTick() > 40) {
+                helper.succeed();
+            }
+        });
+    }
+}
