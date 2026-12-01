@@ -30,6 +30,37 @@ dependencies {
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
+// 把 Sable 本体放进 run/mods。只有传 -PsableMod 才做。
+//
+// 为什么不用依赖配置：ModDevGradle 2.x 没有 ForgeGradle 的 modRuntimeOnly，
+// 而且把 jar 放进 run/mods 正好复现玩家的真实加载路径——验的就是这条路径。
+// Sable 自带 jarJar 的 Rapier / companion / Veil，create 与 flywheel 都是 optional，
+// 所以单独一个 jar 就能启动，不需要整个 Create 生态。
+def sableJar = layout.buildDirectory.file('sable/sable-neoforge-1.21.1-2.0.6.jar')
+tasks.register('fetchSable') {
+    outputs.file(sableJar)
+    doLast {
+        def target = sableJar.get().asFile
+        target.parentFile.mkdirs()
+        if (!target.exists()) {
+            new URL('https://maven.ryanhcode.dev/releases/dev/ryanhcode/sable/sable-neoforge-1.21.1/2.0.6/sable-neoforge-1.21.1-2.0.6.jar')
+                    .withInputStream { input -> target.withOutputStream { it << input } }
+        }
+    }
+}
+
+tasks.register('installSableMod', Copy) {
+    dependsOn 'fetchSable'
+    from sableJar
+    into layout.projectDirectory.dir('run/mods')
+}
+
+if (project.hasProperty('sableMod')) {
+    tasks.matching { it.name in ['runClient', 'runServer', 'runGameTestServer'] }.configureEach {
+        dependsOn 'installSableMod'
+    }
+}
+
 tasks.named('test') {
     useJUnitPlatform()
     testLogging { events 'passed', 'failed', 'skipped' }

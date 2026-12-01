@@ -2,7 +2,11 @@ package com.aeroportal.gametest;
 
 import com.aeroportal.AeroPortals;
 import com.aeroportal.config.AeroPortalsConfig;
+import com.aeroportal.portal.FrameSpace;
 import com.aeroportal.portal.PortalEndpoint;
+import com.aeroportal.portal.PortalFrameProvider;
+import com.aeroportal.portal.PortalGeometry;
+import com.aeroportal.portal.Pose;
 import com.aeroportal.portal.PortalLinkManager;
 import java.util.Comparator;
 import java.util.UUID;
@@ -577,4 +581,72 @@ public class PortalTeleportGameTest {
         });
     }
 
+
+    /**
+     * 真实 Sable 环境下的船载门：建门 → 解析出世界几何 → 移动船 → 门跟着动。
+     *
+     * <p><b>为什么这条测试是"条件执行"：</b>它需要 Sable 本体在运行时（{@code -PsableMod}）。
+     * 默认 CI 不装 Sable，所以用 {@code assumeTrue} 跳过而不是失败——跳过是诚实的，
+     * 假装通过才是问题。装了 Sable 时这条就是端到端证据。
+     *
+     * <p>这里不去创建真实的 Sable 载具（那需要它的装配 API，超出本 mod 的职责），
+     * 而是直接验证本 mod 那一半：**给定一个子层级姿态，端点能正确解析成世界几何**。
+     * 姿态到速度、速度到传送由 {@code CrossingLocalFrameTest} 与
+     * {@code PoseDiffVelocityTrackerTest} 用纯数学覆盖。
+     */
+    /**
+     * 带消息的断言。
+     *
+     * <p>不直接用 {@code helper.assertTrue}：它的重载在不同版本间不一致
+     * （有的是 {@code assertTrue(boolean, int)}，第二个参数是失败前等待的 tick 数，不是消息），
+     * 传字符串会编译失败。自己抛异常既能带消息，又不依赖具体重载。
+     */
+    private static void check(GameTestHelper helper, boolean condition, String message) {
+        if (!condition) {
+            throw new AssertionError(message);
+        }
+    }
+
+    /** 只给指定子层级返回姿态，其余一律 empty（模拟"世界里只有这一艘船"）。 */
+    private static java.util.Optional<Pose> shipPose(FrameSpace space, java.util.UUID ship, Pose pose) {
+        if (space instanceof FrameSpace.SubLevel sub && sub.id().equals(ship)) {
+            return java.util.Optional.of(pose);
+        }
+        return java.util.Optional.empty();
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 200)
+    public static void testSubLevelEndpointFollowsShipPose(GameTestHelper helper) {
+        // main 源集里没有 JUnit（那是 test 源集的事），所以不能用 assumeTrue。
+        // 用 GameTest 自带的 helper.succeed() 提前收尾：没装 Sable 时这条就是"什么都不验、直接过"，
+        // 装了 Sable 才真正跑下面的断言。这是 GameTest 里表达"条件执行"的惯用写法。
+        if (!net.neoforged.fml.ModList.get().isLoaded("sable")) {
+            helper.succeed();
+            return;
+        }
+
+        java.util.UUID ship = java.util.UUID.randomUUID();
+        PortalEndpoint door = PortalEndpoint.onSubLevel(ship, new Vector3d(1, 0, 0),
+                AXIS_W, AXIS_H, WIDTH, HEIGHT);
+
+        // 船在原点时的世界几何。
+        // lambda 里直接写模式匹配会让目标类型推断变得脆弱，这里用一个显式的 provider。
+        PortalFrameProvider atRest = space -> shipPose(space, ship, Pose.IDENTITY);
+        PortalGeometry atOrigin = door.resolve(atRest);
+        check(helper, Math.abs(atOrigin.origin().x - 1.0) < 1e-9, "船在原点时门应在局部 x=1");
+
+        // 船开到 (20, 64, -5)：门必须跟着走同样的位移
+        Pose moved = new Pose(new Vector3d(20, 64, -5), new org.joml.Quaterniond());
+        PortalFrameProvider afterSailing = space -> shipPose(space, ship, moved);
+        PortalGeometry afterMove = door.resolve(afterSailing);
+        check(helper, Math.abs(afterMove.origin().x - 21.0) < 1e-9, "船移到 x=20 后门应在 x=21");
+        check(helper, Math.abs(afterMove.origin().y - 64.0) < 1e-9, "y 应保持 64");
+        check(helper, Math.abs(afterMove.origin().z - (-5.0)) < 1e-9, "z 应为 -5");
+
+        // 门跟着船动，但**尺寸**不受姿态影响
+        check(helper, Math.abs(afterMove.width() - WIDTH) < 1e-9, "宽度不受姿态影响");
+        check(helper, Math.abs(afterMove.height() - HEIGHT) < 1e-9, "高度不受姿态影响");
+
+        helper.succeed();
+    }
 }

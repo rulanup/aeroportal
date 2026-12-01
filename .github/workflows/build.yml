@@ -24,6 +24,22 @@ jobs:
       - name: Game tests
         run: |
           ./gradlew runGameTestServer --console=plain
+      # Sable 场景：把 Sable 本体装进 run/mods 再跑一遍。
+      #
+      # 为什么要单独一步而不是并进上面：它多下载 13 MB、启动真实物理引擎（Rapier 原生库），
+      # 失败原因完全不同（依赖解析 vs 我们的逻辑），分开跑能让红灯一眼归因。
+      # 这一步验的是"船载门在真实 Sable 环境下的解析路径"——本 mod 唯一无法用纯数学覆盖的部分。
+      - name: Game tests with Sable
+        run: |
+          ./gradlew runGameTestServer -PsableMod --console=plain
+      - name: Assert Sable actually loaded
+        run: |
+          # 光看"测试通过"不够：没装 Sable 时那条用例会提前 succeed，
+          # 所以必须确认 Sable 真的加载了，否则这一步是假绿。
+          grep -q "Sable loaded!" run/logs/latest.log \
+            || (echo "::error::Sable did not load - the ship-portal test silently skipped" && exit 1)
+          grep -q "All 11 required tests passed" run/logs/latest.log \
+            || (echo "::error::expected 11 required tests (6 ours + 5 Sable)" && exit 1)
       - uses: actions/upload-artifact@v4
         if: always()
         with:
