@@ -752,6 +752,116 @@ sable direct/fallback: <direct>/<fallback>
 | `teleport/PortalTeleportService` | 传送侧唯一动作：`teleport` 里 `stopRiding()` → `mapRelativeVelocity(getDeltaMovement())` → `setDeltaMovement` / `DimensionTransition` |
 | `portal/PortalTransform` | `mapRelativeVelocity`（`d' = R·d`，传送在用）；`mapVelocity`（扣源侧 → 旋转 → 加目标侧，**只剩测试调用**） |
 | `portal/FrameVelocity` | `linear + angular × (p − center)`，构造时防御性拷贝 |
-| `gametest/VelocityDiagnostics` | 可开关的 `[velocity] cross` 日志格式与开关（`aeroportal.velocityDebug`）；**存在但未接线** |
+| `gametest/VelocityDiagnostics` | 可开关的 `[velocity] cross` 日志格式与开关（`aeroportal.velocityDebug`）；**已接线**，见 9.6（本节原先写的"存在但未接线"已过期） |
 | `client/PortalDebugOverlay` | F3 叠加层 6 行，第 6 行显示 `sable direct/fallback: n/m`，`direct==0 && fallback>0` 时追加 ` (fallback only!)` |
 | `portal/PortalCrossingDetector` | 与速度**互相独立**的另一条链：判定在门自己的参考系里做，不受速度新鲜度影响 |
+
+---
+
+## 9. 传送后清除 Sable 记在实体上的 plot 状态
+
+> **本节是一条按反编译推理补的防御，没有任何实测证据。** 证据边界写在 9.5，别把这里的结论
+> 当成"复现过的 bug 已修好"。验收点见 [MANUAL-ACCEPTANCE.md](MANUAL-ACCEPTANCE.md) 验收项 E。
+
+### 9.1 机制：Sable 每 tick 拿缓存的 plot 坐标重新查一次子层级
+
+【反编译】Sable 2.0.6 的 `entities_stick_sublevels/EntityMixin#sable$updateSubLevelPosition`
+在实体 tick 里执行：
+
+```java
+if (plotPosition != null) {
+    sub = getContaining(level, plotPosition);
+    if (sub == null) setTrackingSubLevel(null);
+    else setPos(sub.logicalPose().transformPosition(plotPosition));   // ← 把实体摆回船
+}
+```
+
+**关键点：它每次都用缓存的 `plotPosition` 重新查子层级，不是缓存引用。**
+"这条坐标现在还落在哪艘船上"每 tick 重新回答一次，"实体该在哪"由答案反算。
+判定依据是 plot 网格（`SubLevelContainer#getPlot` 的 O(1) 查表），
+不是实体的当前世界坐标——所以实体已经被搬到别处，这个判断照样成立。
+
+### 9.2 两条后果：跨维度天然安全，同维度闪回
+
+| 传送类型 | `plotPosition` 指向 | 下一 tick 发生什么 | 观察到的现象 |
+| --- | --- | --- | --- |
+| 跨维度 | 旧维度里那条船 | 新维度里 `getContaining(level, plotPosition)` 查不到 → `setTrackingSubLevel(null)` | 自动清空，**天然安全** |
+| 同维度 | 旧的那条船（还在同一个 `level` 里） | 查到 → `setPos(船姿态 · plot)` | **过门后闪回**：人刚落到目标门，下一 tick 被摆回旧船 |
+
+【反编译】**谁设置 `plotPosition`：只有 `sable$plotLerpTo`**（内部调 `sable$setPlotPosition`）。
+普通实体（掉落物、僵尸、矿车）一般是 `null`，所以既有的同维度用例一直绿——它们身上从来没有这条状态可被重放。
+**真正会撞上的是玩家**：客户端移动包会给他设 `plotPosition`。
+
+### 9.3 修法：`SableCompat#clearPlotPosition`
+
+【代码】`compat/SableCompat#clearPlotPosition`（`SableCompat.java:782-797`）：
+
+```java
+Class<?> extension = Class.forName(
+        "dev.ryanhcode.sable.mixinterface.entity.entities_stick_sublevels.EntityStickExtension");
+if (!extension.isInstance(entity)) return;                        // 不是这个接口的实现就什么都不做
+extension.getMethod("sable$setPlotPosition", Vec3.class).invoke(entity, new Object[]{null});
+```
+
+四条实现约束，每条都有具体理由：
+
+- **为什么必须反射**：`EntityStickExtension` 在 **Sable 主 jar** 里，
+  而我们的编译期依赖只有 companion（`build.gradle`：`jarJar(api('dev.ryanhcode.sable-companion:...'))`）。
+  对着它直接编译等于把主 jar 也变成编译期依赖——而那正是项目刻意不要的耦合。
+- **取不到就静默降级**：类名 / 方法名 / 包名都随 Sable 版本变（这是 Sable 的 mixin 接口，不是稳定面）。
+  `catch (Throwable)` 之后什么都不做：**"清不掉"必须比"抛异常打断传送"好**，
+  这条约束与整个 `SableCompat` 一致（兼容层不许因为另一个 mod 的类加载问题把主 mod 带崩）。
+- **先 `isInstance` 再 `invoke`**：没装 Sable 时 `Class.forName` 直接抛并被吞；
+  装了别的版本时类可能在那儿但不是这个实体的接口，此时 `invoke` 会抛 `IllegalArgumentException`。
+  提前判断省一次异常构造，也让"这个实体没有该扩展"这条路径没有任何反射开销之外的成本。
+- **成本**：一次 `Class.forName` + 一次 `getMethod` 发生在**每次传送**（不是每 tick）。
+  【推断】类加载只发生一次、方法查找也有 JVM 缓存，真实开销可忽略；**本轮没有测过**。
+
+【代码】两个调用点都在 `PortalTeleportService#teleport`：
+
+| 分支 | 行 | 时机与理由 |
+| --- | --- | --- |
+| 同维度 | 269-271 | `teleportTo` / `setDeltaMovement` / 朝向都设完之后、`samples.put(...)` 之前。落点已定，采样立刻刷新，避免下一 tick 的线段横跨两扇门 |
+| 跨维度 | 290-295 | `changeDimension(...)` **返回非 null 之后**。注释写明"新维度查不到旧船的 plot，天然安全，清一下更稳"：万一 `changeDimension` 把实体的 Sable 扩展状态一起带过去，也不会被拉回 |
+
+`changeDimension` 返回 null（实体无法迁移）时**不清**——那种情况实体还在原地，
+清掉 plot 状态反而会让一个仍站在船上的实体失去携带。
+
+### 9.4 为什么写在"传送之后"而不是"传送之前"
+
+【推断】传送之前清，会让实体在**同一 tick 的剩余部分**就失去携带；而 `teleportTo` 只是离散地改坐标，
+没有"传输中"的中间态。对同维度分支两者等价（落点已经算好），差别只在失败路径：
+`changeDimension` 可能返回 null（实体被移除 / 维度拒绝），此时传送前清把一个仍在船上的实体
+从携带里摘了出来，而传送并没有发生。两个调用点都放在"确认已经搬过去"之后，语义上更保守。
+
+### 9.5 证据状态（本节最重要）
+
+- 【反编译】9.1 的实现形状与"每 tick 重查 `getContaining`"来自**主代理对 Sable 2.0.6 的反编译**；
+  **本轮没有重跑 `javap` 复核**。
+- 【代码】`clearPlotPosition` 的类名、方法名、参数类型、两个调用点与它们的相对顺序，
+  已回读源码逐条核对（`SableCompat.java:782-797`、`PortalTeleportService.java:260-297`）。
+- 【未验证】以下**全部没有实测证据**：
+  1. 真玩家同维度过门后是否真的发生过闪回——**这是推理出来的风险，不是复现出来的 bug**；
+  2. 反射在当前 Sable 版本上是否真的命中（成功与否完全静默，没有日志）——本机只有 companion jar，
+     无法对着主 jar 验证签名；
+  3. 清掉之后、客户端移动包重新设上 plot 之前，玩家是否会短暂脱离甲板携带（8.x 节在
+     [FRAME-VELOCITY.md](FRAME-VELOCITY.md) 第 8 节讨论了这个风险）；
+  4. 反射失败时会不会有其他副作用（预期没有：失败路径只有 `catch` + return）。
+- 因此这条改动**不能**表述成"修好了实测到的 bug"，只能说"按反编译推理补了一处防御"。
+
+### 9.6 顺手核到的一处已过期结论（只在此记录，未改正文）
+
+【代码】本文 5.1 节与第 6 节第 12 条都写着"`VelocityDiagnostics` 存在但未接线 /
+`-Daeroportal.velocityDebug=true` 目前不会产出日志"。**这条已经过期**：
+`PortalTeleportService#teleport` 现在有一段 `if (VelocityDiagnostics.enabled())`
+（`PortalTeleportService.java:238-253`），会打一行
+
+```
+[velocity] cross entity=<uuid> src=<dim> dst=<dim> p_in=(...) p_out=(...) v_in=(...) v_src=(...) v_dst=(...) v_out=(...) src_v=world dst_v=world
+```
+
+注意 `src_v`/`dst_v` **恒为 `world`**：传送已改成相对语义、不再读参考系速度，
+那是**定义上的零**，不是降级（代码注释也是这么写的）。另外 `build.gradle` 里**没有**
+`-PvelocityDebug` 这类开关，这个属性只能作为 **JVM 参数**给到客户端进程——见
+[MANUAL-ACCEPTANCE.md](MANUAL-ACCEPTANCE.md) 第 0.2 节。
+

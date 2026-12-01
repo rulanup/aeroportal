@@ -117,9 +117,12 @@ public final class PortalRenderHook {
         // 视野里可能有多扇门：每扇都要能看穿，不能只渲染第一扇
         List<PortalGeometry> viewPortals = new java.util.ArrayList<>();
         List<PortalGeometry> viewMirrors = new java.util.ArrayList<>();
-        PortalLink crossDimLink = null;
-        PortalGeometry crossDimA = null;
-        PortalGeometry crossDimB = null;
+        // 跨维度门也可能是多扇。之前这里用三个单变量，循环里被反复覆盖，
+        // 结果只有**最后遍历到的那一扇**会画出线框地形——同一屏两扇跨维度门时另一扇是空的。
+        // 和"每扇同维度门都要看穿"是同一类错误：缓存了"最后一个"而不是"所有"。
+        List<PortalLink> crossDimLinks = new java.util.ArrayList<>();
+        List<PortalGeometry> crossDimAs = new java.util.ArrayList<>();
+        List<PortalGeometry> crossDimBs = new java.util.ArrayList<>();
         int maxPortals = maxVisiblePortals();
         int drawn = 0;
         for (PortalLink link : links) {
@@ -153,9 +156,9 @@ public final class PortalRenderHook {
 
             // 跨维度地形不在这里画：它必须落在门框内，需要一个独立的 scissor 批次
             if (!link.dimB().equals(minecraft.level.dimension())) {
-                crossDimLink = link;
-                crossDimA = geometry;
-                crossDimB = mirror;
+                crossDimLinks.add(link);
+                crossDimAs.add(geometry);
+                crossDimBs.add(mirror);
                 // 但也不能把它交给重入 renderLevel：那会用**当前世界**的 LevelRenderer
                 // 去渲染一扇通往下界的门，画出的是主世界的内容，还会覆盖掉地形渲染器的结果。
                 // 跨维度门的透视只由 drawRemoteTerrainClipped 提供。
@@ -174,8 +177,8 @@ public final class PortalRenderHook {
 
         // 跨维度地形单独成批：线框只应该出现在门框矩形内，
         // 混在描边批次里画会铺满整屏（那是"看得见但不真实"的假象）。
-        if (crossDimLink != null && crossDimA != null) {
-            drawRemoteTerrainClipped(minecraft, event, crossDimA, crossDimB, crossDimLink);
+        for (int i = 0; i < crossDimLinks.size(); i++) {
+            drawRemoteTerrainClipped(minecraft, event, crossDimAs.get(i), crossDimBs.get(i), crossDimLinks.get(i));
         }
 
         if (!viewPortals.isEmpty() && reentrancySupported && PORTAL_VIEW_ENABLED) {

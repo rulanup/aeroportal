@@ -425,3 +425,68 @@ return mapped.add(dstFrame.at(mapPosition(src, dst, p)));
 | `teleport/PortalTeleportService` | **不再读参考系速度**：`stopRiding()` → `mapRelativeVelocity(getDeltaMovement())` → `setDeltaMovement` / `DimensionTransition` |
 | `portal/PortalTransform` | `mapRelativeVelocity`（`d' = R·d`，传送在用）；`mapVelocity`（扣源侧 → 旋转 → 加目标侧，只剩测试调用） |
 | `portal/FrameVelocity` | 速度场值对象：`linear + angular × (p − center)`，构造时防御性拷贝 |
+
+---
+
+## 8. 传送后清除 plot 状态：它和"甲板携带"是同一件事的两半
+
+> 机制细节（反编译出来的实现形状、反射实现、两个调用点）在 [VELOCITY.md](VELOCITY.md) 第 9 节，
+> 本节不重复。一句话版本：Sable 每 tick 用缓存里的 plot 坐标 `getContaining(level, plotPosition)`
+> 重新查一次船，查到就把实体 `setPos` 回去；同维度传送后那条坐标仍指向旧船，于是"过门后闪回"。
+
+### 8.1 与第 6 节第 3 条互为两半
+
+第 6 节第 3 条说的是：相对语义下 `setDeltaMovement(0)` 只是"相对甲板静止"的**声明**，
+真正让玩家跟着甲板走的是 Sable 的**携带**（每 tick 改写位置）。
+[VELOCITY.md](VELOCITY.md) 9.1 那条反编译就是这个携带的实现——入口是 `plotPosition`，出口是 `setPos`。
+
+于是两类"过门后不对劲"被区分开：
+
+| 现象 | 归因 | 该改哪里 |
+| --- | --- | --- |
+| 过门后站住不动，船开走，1 秒后离甲板约 10 格 | 缺**携带/挂载**（第 6 节第 3 条）。传送侧给的是 `d' = R·d`，本来就不负责世界动量 | 不是速度公式的问题；要看目标侧能否重新被船携带 |
+| 过门后 1 tick 内被"吸"回原来那条船 | plot 状态残留（[VELOCITY.md](VELOCITY.md) 9.2） | `SableCompat#clearPlotPosition`（8.2） |
+
+两者都**不是**"速度没继承"。所以不要再拿"调 `mapVelocity` 的两项"去修它们——
+那样只会把第 3.3 节记的"反向射出 / 速度翻倍"重新引回来。
+
+### 8.2 清的理由与代价
+
+- **理由**：同维度传送后，"我在哪艘船"这条状态仍指向旧船，而实体已经在门另一侧。
+  两条事实在下一次 `updateSubLevelPosition` 相遇时，Sable 会按**旧事实**执行（`setPos`）。
+  清掉 `plotPosition` 等于告诉 Sable"这条实体当前不挂在任何船上"，下一 tick 它什么都不做。
+- **代价（【推断】，未实测）**：清掉之后、客户端移动包把 plot 重新设上之前，实体有 **1 tick 左右**
+  不在携带里。若实体此刻**仍然真的站在那条船上**（例如同船两门、同维度），这一 tick 的船体位移
+  不会传给实体——表现为"过门时轻轻一顿"。当前实现里这个场景**构造不出来**（见 8.3），
+  所以它只是放开"同维度船载门"时需要重新评估的风险，不是现在的缺陷。
+- **为什么写在传送之后**：`changeDimension` 可能返回 null（实体被移除 / 维度拒绝），
+  传送前清会把一个仍站在船上的实体从携带里摘掉，而传送并没有发生。见
+  [VELOCITY.md](VELOCITY.md) 9.4。
+
+### 8.3 当前实现里"同维度 × 船载"构造不出来
+
+【代码】两条建门入口都不支持这个组合：
+
+- **门框方块**：同一维度里完成第二扇门会被当作"重选"——覆盖 `awaiting` 并作废 `fresh`
+  （`PortalFrameBlock#selectCorner`），所以**配对的两扇门必须分属两个不同维度**；
+- **`/aeroportal create`**：两侧固定 `PortalEndpoint.world(...)`（`AeroPortalsCommand#create`），
+  根本没有子层级端点。
+
+结论：**船载门在当前实现里必然是跨维度门；同维度传送必然发生在两扇世界门之间。**
+这条直接影响验收怎么做：要验"同维度不闪回"，动作是
+"玩家先站上船（拿到 plot 状态）→ 走进一扇**世界门**"，而不是"过船上的那扇门"。
+见 [MANUAL-ACCEPTANCE.md](MANUAL-ACCEPTANCE.md) 验收项 E。
+
+### 8.4 与 `stopRiding()` 的关系
+
+两者都在 `PortalTeleportService#teleport` 里，都在防"Sable 的最后一次干预把实体摆回去"，
+但打的是两条不同的链：
+
+| 动作 | 目标 | 漏了的表现 |
+| --- | --- | --- |
+| `stopRiding()`（3.2 节） | Sable 对 `ServerGamePacketListenerImpl.teleport(DDDFF)` 的 `@WrapOperation` 改写（按**源船** pose 换算坐标包） | 骑载具过门后被拉回原船 / 位置瞬移 |
+| `clearPlotPosition()`（8.2） | Sable 每 tick 的 `updateSubLevelPosition` 重投影 | 过门后闪回（**不骑载具也会发生**） |
+
+两条都**没有实测证据**：`stopRiding` 只有代码与注释（3.2 节已注明），
+`clearPlotPosition` 只有反编译推理（[VELOCITY.md](VELOCITY.md) 9.5）。
+

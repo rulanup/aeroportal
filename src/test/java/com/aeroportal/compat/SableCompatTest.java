@@ -51,4 +51,14 @@ class SableCompatTest {
                 "null id 必须安全返回 empty");
         assertTrue(pose.isEmpty());
     }
+
+    @Test
+    void clearPlotPositionIsSilentWhenSableIsAbsent() {
+        // 契约：没有 Sable 时它必须什么都不做、也不抛。
+        // 为什么值得单独钉：这个方法在**每条传送路径**上被调两次，
+        // 一旦它在降级环境里抛异常，整个传送就崩了——而单测环境正好没有 Sable，
+        // 正好就是"降级环境"本身。
+        assertDoesNotThrow(() -> SableCompat.clearPlotPosition(null),
+                "null 实体必须安全返回");
+    }
 }
