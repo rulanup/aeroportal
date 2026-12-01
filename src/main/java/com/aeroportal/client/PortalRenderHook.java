@@ -104,8 +104,9 @@ public final class PortalRenderHook {
         poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
         Matrix4f matrix = poseStack.last().pose();
 
-        PortalGeometry first = null;
-        PortalGeometry firstMirror = null;
+        // 视野里可能有多扇门：每扇都要能看穿，不能只渲染第一扇
+        List<PortalGeometry> viewPortals = new java.util.ArrayList<>();
+        List<PortalGeometry> viewMirrors = new java.util.ArrayList<>();
         PortalLink crossDimLink = null;
         PortalGeometry crossDimA = null;
         PortalGeometry crossDimB = null;
@@ -145,10 +146,12 @@ public final class PortalRenderHook {
                 crossDimLink = link;
                 crossDimA = geometry;
                 crossDimB = mirror;
-            }
-            if (first == null) {
-                first = geometry;
-                firstMirror = mirror;
+                // 但也不能把它交给重入 renderLevel：那会用**当前世界**的 LevelRenderer
+                // 去渲染一扇通往下界的门，画出的是主世界的内容，还会覆盖掉地形渲染器的结果。
+                // 跨维度门的透视只由 drawRemoteTerrainClipped 提供。
+            } else {
+                viewPortals.add(geometry);
+                viewMirrors.add(mirror);
             }
             drawn++;
         }
@@ -165,8 +168,12 @@ public final class PortalRenderHook {
             drawRemoteTerrainClipped(minecraft, event, crossDimA, crossDimB, crossDimLink);
         }
 
-        if (first != null && reentrancySupported && PORTAL_VIEW_ENABLED) {
-            renderPortalView(minecraft, event, first, firstMirror);
+        if (!viewPortals.isEmpty() && reentrancySupported && PORTAL_VIEW_ENABLED) {
+            // 逐扇渲染透视内容。每扇都是一次完整的重入 renderLevel，代价与门数成正比，
+            // 所以上限由 maxVisiblePortals 控制（默认 4）。
+            for (int i = 0; i < viewPortals.size(); i++) {
+                renderPortalView(minecraft, event, viewPortals.get(i), viewMirrors.get(i));
+            }
         }
     }
 
