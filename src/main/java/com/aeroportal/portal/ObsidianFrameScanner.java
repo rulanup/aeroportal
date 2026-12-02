@@ -20,8 +20,8 @@ import org.joml.Vector3d;
  * <ul>
  *   <li>内部空腔满足整数矩形且可通行（空气/可替换方块）；</li>
  *   <li>四条内孔边缘紧贴黑曜石方块；</li>
- *   <li>生成严格居中于 1 格厚黑曜石方框中心（法向坐标 {@code +0.5}）、宽高对齐整数内孔边界的
- *       {@link PortalDoorGeometry}，彻底消除边缘错位与天空细缝。</li>
+ *   <li>生成严格贴合观察者侧门洞前沿（1 格厚黑曜石层的观察者侧面：{@code nCoord + 1.0} 或 {@code nCoord}）、
+ *       宽高对齐整数内孔边界的 {@link PortalDoorGeometry}，消除 1 格厚内壁遮挡与边缘错位。</li>
  * </ul>
  */
 public final class ObsidianFrameScanner {
@@ -238,7 +238,7 @@ public final class ObsidianFrameScanner {
             }
         }
 
-        PortalDoorGeometry door = buildCenteredGeometry(
+        PortalDoorGeometry door = buildObserverAlignedGeometry(
                 dimension, normalAxis, nCoord, uAxis, minU, maxU, vAxis, minV, maxV, playerPos);
         int minX = Math.min(at(normalAxis, nCoord, uAxis, minU, vAxis, minV).getX(),
                 at(normalAxis, nCoord, uAxis, maxU, vAxis, maxV).getX());
@@ -295,14 +295,22 @@ public final class ObsidianFrameScanner {
         return new BlockPos(x, y, z);
     }
 
-    private static PortalDoorGeometry buildCenteredGeometry(ResourceKey<Level> dimension,
-                                                            Direction.Axis normalAxis, int nCoord,
-                                                            Direction.Axis uAxis, int minU, int maxU,
-                                                            Direction.Axis vAxis, int minV, int maxV,
-                                                            Vector3d playerPos) {
+    private static PortalDoorGeometry buildObserverAlignedGeometry(ResourceKey<Level> dimension,
+                                                                     Direction.Axis normalAxis, int nCoord,
+                                                                     Direction.Axis uAxis, int minU, int maxU,
+                                                                     Direction.Axis vAxis, int minV, int maxV,
+                                                                     Vector3d playerPos) {
         double width = (double) (maxU - minU + 1);
         double height = (double) (maxV - minV + 1);
-        double planeCoord = nCoord + 0.5;
+        double planeCenter = nCoord + 0.5;
+        boolean playerOnPositiveSide = playerPos == null || switch (normalAxis) {
+            case X -> playerPos.x >= planeCenter;
+            case Y -> playerPos.y >= planeCenter;
+            case Z -> playerPos.z >= planeCenter;
+        };
+        // 将门面严格对齐到 1 格厚黑曜石门框靠近观察者那一侧的前沿平面（[nCoord, nCoord + 1] 的前表面），
+        // 让门框方块整体落在背面 d ∈ [-1, 0]，消除 0.5 格厚黑曜石内壁的门洞遮挡感。
+        double planeCoord = playerOnPositiveSide ? (nCoord + 1.0) : (double) nCoord;
 
         Vector3d origin;
         Vector3d axisW;
@@ -326,9 +334,7 @@ public final class ObsidianFrameScanner {
             default -> throw new IllegalStateException("Unexpected axis: " + normalAxis);
         }
 
-        Vector3d normal = new Vector3d(axisW).cross(axisH).normalize();
-        Vector3d center = new Vector3d(origin).fma(width * 0.5, axisW).fma(height * 0.5, axisH);
-        if (playerPos != null && normal.dot(new Vector3d(playerPos).sub(center)) < 0.0) {
+        if (!playerOnPositiveSide) {
             origin = new Vector3d(origin).fma(width, axisW);
             axisW.negate();
         }

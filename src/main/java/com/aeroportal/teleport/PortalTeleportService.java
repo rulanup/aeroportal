@@ -21,7 +21,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -57,10 +56,6 @@ public final class PortalTeleportService {
      */
     private static final float FEEDBACK_VOLUME = 0.5F;
     private static final float FEEDBACK_PITCH = 1.0F;
-
-    /** 粒子数量与三轴散布（格）。32 个在 1 格见方的范围里刚好能被看成"一团"，再多就糊成一片。 */
-    private static final int FEEDBACK_PARTICLE_COUNT = 32;
-    private static final double FEEDBACK_PARTICLE_SPREAD = 0.5;
 
     /**
      * 跨维度被拒只记一次日志。
@@ -491,15 +486,11 @@ public final class PortalTeleportService {
     private static void playTeleportFeedback(ServerLevel level, Vector3d at) {
         // 默认**不播**传送音效：无缝传送门追求的是"走过去就过去了"，
         // 原版 PORTAL_TRAVEL 那声"嗡"会把空间穿越直接打回"用了传送道具"的观感。
-        // 粒子保留——它只在传送那一 tick 闪一次，是"确实过门了"的视觉确认，不破坏沉浸感。
+        // 门框/过门紫色粒子已彻底移除，保持门洞与边框周围完全清澈无残留粒子。
         if (playTeleportSoundEnabled()) {
             level.playSound(null, at.x, at.y, at.z, SoundEvents.PORTAL_TRAVEL, SoundSource.PLAYERS,
                     FEEDBACK_VOLUME, FEEDBACK_PITCH);
         }
-        level.sendParticles(ParticleTypes.PORTAL, at.x, at.y, at.z,
-                FEEDBACK_PARTICLE_COUNT,
-                FEEDBACK_PARTICLE_SPREAD, FEEDBACK_PARTICLE_SPREAD, FEEDBACK_PARTICLE_SPREAD,
-                0.0);
     }
 
     /**

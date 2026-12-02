@@ -80,9 +80,13 @@ public final class ClientPortalTeleportPrediction {
      * {@code camera.setup} 之前触发，在这里把位置/插值端点/朝向/速度一次性写完，
      * 同一帧渲染的就是门后的新视角，不再有 1 tick 的视觉跳变。
      *
-     * <p><b>为什么不在这里发确认包：</b>包序是防拉回的前提（见类注释）——本 tick 的移动包
-     * 必须先到服务端，确认包才能在后。渲染阶段发包会打乱这个顺序。所以这里只做本地原子更新，
-     * 把确认包<b>排队</b>到下一次 {@code ClientTickEvent.Post} 再发。
+     * <p><b>为什么确认包在 {@code RenderFrameEvent.Pre} 当帧直发（并在 {@link ClientTickEvent.Pre} 兜底补发）：</b>
+     * {@code Minecraft#runTick} 的真实顺序是 {@code tick() → RenderFrameEvent.Pre → gameRenderer.render()}。
+     * 本 tick 的 {@code LocalPlayer#tick} 已经先于 {@code RenderFrameEvent.Pre} 发出了旧位置移动包；
+     * 若把确认包延后到下一次 {@code ClientTickEvent.Post}，下一次 {@code LocalPlayer#tick} 会抢先发出
+     * 新位置移动包导致服务端先收到跨门瞬移而拉回。在 {@code RenderFrameEvent.Pre} 原子改写后立即发送
+     * （或在 {@code ClientTickEvent.Pre} 先于下一次 {@code LocalPlayer#tick} 补发），包序恒为：
+     * 旧位置移动包 → 预测确认包 → 下 tick 新位置移动包。
      */
     @SubscribeEvent
     public static void onRenderFramePre(RenderFrameEvent.Pre event) {
@@ -90,9 +94,13 @@ public final class ClientPortalTeleportPrediction {
     }
 
     @SubscribeEvent
+    public static void onClientTickPre(ClientTickEvent.Pre event) {
+        flushPendingConfirmation();
+    }
+
+    @SubscribeEvent
     public static void onClientTick(ClientTickEvent.Post event) {
         tickCounter++;
-        flushPendingConfirmation();
     }
 
     /**
@@ -205,9 +213,15 @@ public final class ClientPortalTeleportPrediction {
 
         apply(player, newFeet, newPreviousFeet, velocity, newLook);
 
-        // 上报的是"穿门前的脚位"：落点由服务端自己算，保证两侧逐位一致。
-        // 只排队，不在这里发——渲染阶段发包会打乱"移动包 → 确认包"的顺序（见 flushPendingConfirmation）。
-        pendingConfirmation = new Pending(link.id(), feet);
+        // 本 tick 的 LocalPlayer#tick 已先于 RenderFrameEvent.Pre 发出了旧位置移动包；
+        // 当帧直发确认包（连接未就绪时排队到下一次 ClientTickEvent.Pre 先于移动包补发），
+        // 确保服务端按「旧移动包 → 确认包 → 新移动包」顺序对齐，零拉回、零 1-tick 滞后。
+        if (Minecraft.getInstance().getConnection() != null) {
+            pendingConfirmation = null;
+            AeroPortalsNetwork.sendPrediction(link.id(), true, feet);
+        } else {
+            pendingConfirmation = new Pending(link.id(), feet);
+        }
 
         cooldownUntil = tickCounter + COOLDOWN_TICKS;
         // 穿门后插值端点必须立刻换成映射后的位置，否则下一 tick 会从旧位置再判一次
@@ -241,6 +255,8 @@ public final class ClientPortalTeleportPrediction {
         player.yRotO = yaw;
         player.xRotO = pitch;
         player.setYHeadRot(yaw);
+        player.yHeadRotO = yaw;
         player.setYBodyRot(yaw);
+        player.yBodyRotO = yaw;
     }
 }

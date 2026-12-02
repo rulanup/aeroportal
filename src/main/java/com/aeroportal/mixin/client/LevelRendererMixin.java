@@ -8,6 +8,7 @@ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.util.ArrayList;
 import java.util.Locale;
 import javax.annotation.Nullable;
+import net.minecraft.client.Camera;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ViewArea;
@@ -95,20 +96,60 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
     @Shadow
     private int culledEntities;
 
+    private static final RenderType[] AEROPORTAL_TERRAIN_LAYERS = {
+            RenderType.solid(),
+            RenderType.cutoutMipped(),
+            RenderType.cutout(),
+            RenderType.translucent()
+    };
+
     @Override
     public int aeroportal$collectPortalSections() {
         if (this.viewArea == null || this.viewArea.sections == null || this.cullingFrustum == null) {
             return -1;
         }
         this.visibleSections.clear();
+        int total = 0;
         int count = 0;
+        int compiled = 0;
+        int drawableSolid = 0;
+        int drawableAny = 0;
         for (SectionRenderDispatcher.RenderSection section : this.viewArea.sections) {
-            if (section != null && this.cullingFrustum.isVisible(section.getBoundingBox())) {
+            if (section == null) {
+                continue;
+            }
+            total++;
+            if (this.cullingFrustum.isVisible(section.getBoundingBox())) {
                 this.visibleSections.add(section);
                 count++;
+                if (!section.isDirty()) {
+                    compiled++;
+                }
+                if (aeroportal$hasAnyTerrainLayer(section)) {
+                    drawableAny++;
+                }
+                if (!section.getCompiled().isEmpty(RenderType.solid())) {
+                    drawableSolid++;
+                }
             }
         }
+        if (PortalRenderHook.isRenderingPortalView()) {
+            PortalRenderHook.probeViewAreaSections = total;
+            PortalRenderHook.probeSectionsInFrustum = count;
+            int depth = PortalRenderHook.currentRenderDepth();
+            PortalSectionProbe.recordCollection(depth, count, compiled, drawableSolid, drawableAny);
+            SectionListLock.captureSnapshot(true, depth, this.visibleSections);
+        }
         return count;
+    }
+
+    private static boolean aeroportal$hasAnyTerrainLayer(SectionRenderDispatcher.RenderSection section) {
+        for (RenderType layer : AEROPORTAL_TERRAIN_LAYERS) {
+            if (!section.getCompiled().isEmpty(layer)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -156,6 +197,32 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
     }
 
     /**
+     * {@code setupRender} 结束后立即强制还原离屏区段快照：
+     * 避免原版不经过 {@code applyFrustum} 的路径或兼容模组在准备阶段替换 {@code visibleSections}。
+     */
+    @Inject(method = "setupRender", at = @At("RETURN"))
+    private void aeroportal$restoreVisibleSectionsAfterSetup(Camera camera, Frustum frustum,
+                                                             boolean hasCapturedFrustum, boolean spectator,
+                                                             CallbackInfo ci) {
+        if (PortalRenderHook.isRenderingPortalView()) {
+            SectionListLock.restoreSnapshot(true, PortalRenderHook.currentRenderDepth(), this.visibleSections);
+        }
+    }
+
+    /**
+     * {@code renderSectionLayer} 入口（HEAD）强制用缓存快照还原 {@code visibleSections}，
+     * 确保无论中间哪条管线动过列表，进入 GPU 提交时 {@code visibleAtDraw == inFrustum}。
+     */
+    @Inject(method = "renderSectionLayer", at = @At("HEAD"))
+    private void aeroportal$restoreVisibleSectionsBeforeDraw(RenderType type, double camX, double camY, double camZ,
+                                                            Matrix4f frustumMatrix, Matrix4f projectionMatrix,
+                                                            CallbackInfo ci) {
+        if (PortalRenderHook.isRenderingPortalView()) {
+            SectionListLock.restoreSnapshot(true, PortalRenderHook.currentRenderDepth(), this.visibleSections);
+        }
+    }
+
+    /**
      * 绘制期采样：离屏通道把实体层真正提交给 GPU 的那一刻，数一次"到底画了几个区段"。
      *
      * <p><b>为什么必须在这里数，而不是在收集区段时数：</b>收集期能拿到的只有
@@ -166,7 +233,8 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
      *
      * <p>只采样 {@code RenderType.solid()}：{@code renderSectionLayer} 每帧被调用多次
      * （solid / cutoutMipped / cutout / translucent / tripwire），而"地形画了几个区段"这个
-     * 问题在实体层就已经回答完；按层累加反而会让读数依赖渲染顺序。
+     * 问题在实体层就已经回答完；按层累加反而会让读数依赖渲染顺序。这里按任一地形层有网格计数，
+     * 与收集期的 {@code drawableAny} 保持同口径（{@code drawn == drawableAny}）。
      */
     @Inject(method = "renderSectionLayer", at = @At("RETURN"))
     private void aeroportal$probeSectionLayerDraw(RenderType type, double camX, double camY, double camZ,
@@ -175,10 +243,11 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
         if (!PortalRenderHook.isRenderingPortalView() || type != RenderType.solid()) {
             return;
         }
-        // 兜底：锁之外若还有别的路径动过列表（原版新增分支、别的模组 mixin），
-        // 这里按虚拟视锥重填，保证 visibleAtDraw == inFrustum 这条不变式。
-        if (SectionListLock.needsRefill(PortalRenderHook.isRenderingPortalView(),
-                PortalRenderHook.probeSectionsInFrustum, this.visibleSections.size())) {
+        int depth = PortalRenderHook.currentRenderDepth();
+        // 兜底：若快照未命中且长度仍与收集数不一致，按虚拟视锥重填
+        if (!SectionListLock.restoreSnapshot(true, depth, this.visibleSections)
+                && SectionListLock.needsRefill(true, PortalRenderHook.probeSectionsInFrustum,
+                        this.visibleSections.size())) {
             aeroportal$collectPortalSections();
         }
         PortalRenderHook.probeVisibleAtDraw = this.visibleSections.size();
@@ -187,7 +256,7 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
         double sumY = 0.0;
         double sumZ = 0.0;
         for (SectionRenderDispatcher.RenderSection section : this.visibleSections) {
-            if (section == null || section.getCompiled().isEmpty(type)) {
+            if (section == null || !aeroportal$hasAnyTerrainLayer(section)) {
                 continue;
             }
             drawable++;
@@ -202,7 +271,7 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
                 : String.format(Locale.ROOT, "(%.1f,%.1f,%.1f)", sumX / drawable, sumY / drawable, sumZ / drawable);
         // 按递归深度隔离写入：每个离屏通道（含嵌套）各占一个槽位。
         // 这是"857 → 13"那对假读数的根治点——两个数从此不可能再来自不同通道。
-        PortalSectionProbe.recordDraw(PortalRenderHook.currentRenderDepth(),
+        PortalSectionProbe.recordDraw(depth,
                 this.visibleSections.size(), drawable, PortalRenderHook.probeDrawnCenter);
     }
 

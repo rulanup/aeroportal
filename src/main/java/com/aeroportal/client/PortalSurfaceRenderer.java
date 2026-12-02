@@ -130,7 +130,7 @@ public final class PortalSurfaceRenderer {
         }
         GlStateManager._colorMask(true, true, true, true);
         GlStateManager._enableDepthTest();
-        RenderSystem.depthFunc(GL11.GL_LEQUAL);
+        RenderSystem.depthFunc(GL11.GL_LESS);
         GlStateManager._depthMask(true);
         RenderSystem.disableBlend();
         GlStateManager._enableCull();

@@ -1,30 +1,22 @@
 package com.aeroportal.client;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
- * 离屏通道对 {@code LevelRenderer.visibleSections} 的"锁"判据（纯函数，供单测直接打真值表）。
+ * 离屏通道对 {@code LevelRenderer.visibleSections} 的"锁"判据与按递归深度隔离的列表快照缓存。
  *
- * <h2>为什么需要锁</h2>
- * <p>离屏通道用虚拟相机视锥收集完 {@code visibleSections} 之后，原版
- * {@code LevelRenderer#setupRender} 里还有一条分支会在**同一帧内**把它清空重填：
- *
- * <pre>
- * if (sectionOcclusionGraph.consumeFrustumUpdate() || 旋转档位变化) {
- *     applyFrustum(offsetFrustum(cullingFrustum));   // 内部 visibleSections.clear()
- * }
- * </pre>
- *
- * <p>旋转档位比较的是<b>虚拟相机</b>与上一帧缓存的档位：主画面刚写过缓存，
- * 离屏通道的虚拟相机朝向必然不同，于是这条分支在离屏通道里<b>每帧都会触发</b>。
- * 实测（真机 dump）：收集到 1590 个区段，绘制期只剩 16 个，门内只剩孤岛。
- *
- * <p>锁的语义：离屏通道自己收集过区段（{@code collectedSections > 0}）时，
- * 不允许原版这条路径再动它——收集用的视锥就是这一帧要画的那个视锥，
- * 重填既无必要，又会用另一个视锥把列表换成另一个结果。
- *
- * <p>收集数为 0 时<b>不锁</b>：那说明我们自己没填成功（例如 ViewArea 尚未就绪），
- * 此时让原版逻辑照常运行比锁死一个空列表更有用。
+ * <h2>为什么不能只靠拦 {@code applyFrustum}</h2>
+ * <p>实机日志（{@code 19:53:24, frame=4}）证明：即使同一 {@code depth=1} 槽位内已收集到
+ * {@code inFrustum=351}，在 {@code applyFrustumBlocked=false} 的情况下进入
+ * {@code renderSectionLayer} 时列表仍被原版或兼容模组路径清空替换成了仅剩 4 个区段。
+ * 因此必须在收集完成时按递归深度缓存完整区段列表快照，并在 {@code setupRender} 结束与
+ * {@code renderSectionLayer} 入口（HEAD）强制还原，保证 {@code visibleAtDraw == inFrustum}。
  */
 public final class SectionListLock {
+
+    private static final List<?>[] SNAPSHOTS = new List<?>[PortalSectionProbe.MAX_DEPTH];
+    private static final Object LOCK = new Object();
 
     private SectionListLock() {
     }
@@ -40,12 +32,91 @@ public final class SectionListLock {
     }
 
     /**
-     * 绘制前是否需要按虚拟视锥重填一次。
-     *
-     * <p>这是锁之外的**兜底**：万一还有别的路径改动了列表（原版新增分支、别的模组 mixin），
-     * 这里按"当前长度与收集数不等"直接重填，保证 {@code visibleAtDraw == inFrustum} 这条不变式。
+     * 绘制前是否需要按虚拟视锥重填一次（无快照时的兜底判据）。
      */
     public static boolean needsRefill(boolean renderingPortalView, int collectedSections, int currentSize) {
         return renderingPortalView && collectedSections > 0 && currentSize != collectedSections;
+    }
+
+    /**
+     * 缓存当前递归深度收集到的完整可见区段列表。
+     *
+     * <p>收集列表为空时不覆盖已有快照，避免 ViewArea 尚未就绪时把有效列表抹成空。
+     */
+    public static <T> void captureSnapshot(boolean renderingPortalView, int depth, List<T> sections) {
+        if (!renderingPortalView || sections == null || sections.isEmpty()) {
+            return;
+        }
+        int slot = PortalSectionProbe.indexOf(depth);
+        List<T> copy = new ArrayList<>(sections);
+        synchronized (LOCK) {
+            SNAPSHOTS[slot] = copy;
+        }
+    }
+
+    /**
+     * 在 {@code setupRender} 结束或 {@code renderSectionLayer} HEAD 强制用缓存快照还原
+     * {@code visibleSections}，防止中途任何原版或第三方管线路径篡改列表。
+     *
+     * @return {@code true} 表示确实检测到偏移并执行了还原；{@code false} 表示本来一致或无快照
+     */
+    @SuppressWarnings("unchecked")
+    public static <T> boolean restoreSnapshot(boolean renderingPortalView, int depth, List<T> target) {
+        if (!renderingPortalView || target == null) {
+            return false;
+        }
+        int slot = PortalSectionProbe.indexOf(depth);
+        List<T> cached;
+        synchronized (LOCK) {
+            cached = (List<T>) SNAPSHOTS[slot];
+        }
+        if (cached == null || cached.isEmpty()) {
+            return false;
+        }
+        if (sameElements(target, cached)) {
+            return false;
+        }
+        target.clear();
+        target.addAll(cached);
+        return true;
+    }
+
+    /** 当前深度缓存的区段数（未缓存返回 -1）。 */
+    public static int snapshotSize(int depth) {
+        int slot = PortalSectionProbe.indexOf(depth);
+        synchronized (LOCK) {
+            List<?> cached = SNAPSHOTS[slot];
+            return cached == null ? -1 : cached.size();
+        }
+    }
+
+    /** 退出某一层离屏通道时释放该层缓存，避免跨通道/跨帧持有过期的区段引用。 */
+    public static void clearDepth(int depth) {
+        int slot = PortalSectionProbe.indexOf(depth);
+        synchronized (LOCK) {
+            SNAPSHOTS[slot] = null;
+        }
+    }
+
+    /** 每帧主画面通道开始前清空所有深度缓存。 */
+    public static void resetAll() {
+        synchronized (LOCK) {
+            for (int i = 0; i < SNAPSHOTS.length; i++) {
+                SNAPSHOTS[i] = null;
+            }
+        }
+    }
+
+    private static <T> boolean sameElements(List<T> a, List<T> b) {
+        int size = a.size();
+        if (size != b.size()) {
+            return false;
+        }
+        for (int i = 0; i < size; i++) {
+            if (a.get(i) != b.get(i)) {
+                return false;
+            }
+        }
+        return true;
     }
 }

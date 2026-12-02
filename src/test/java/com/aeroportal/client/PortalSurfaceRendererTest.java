@@ -265,4 +265,26 @@ class PortalSurfaceRendererTest {
             assertEquals(offset, g.signedDistance(corner), EPS);
         }
     }
+
+    @Test
+    void multiSizePortalsKeepQuadCornersWithinInteriorOpeningAndCoplanar() {
+        double margin = PortalSurfaceRenderer.PORTAL_QUAD_EDGE_MARGIN;
+        for (double[] dim : new double[][]{{2.0, 2.0}, {4.0, 4.0}, {5.0, 3.0}}) {
+            PortalGeometry g = new PortalGeometry(
+                    new Vector3d(-5.0, -60.0, -11.0),
+                    new Vector3d(1.0, 0.0, 0.0),
+                    new Vector3d(0.0, 1.0, 0.0),
+                    dim[0], dim[1]);
+            Vector3d[] corners = PortalSurfaceRenderer.quadCornersWithMarginAndOffset(
+                    g, margin, PortalSurfaceRenderer.apertureCapOffset(g));
+            for (Vector3d corner : corners) {
+                assertEquals(0.0, g.signedDistance(corner), EPS,
+                        "多尺寸门面四角必须严格落在门框平面上，禁止斜视角悬空出框");
+                Vector3d local = g.toLocal(corner);
+                assertTrue(local.x >= -margin - EPS && local.x <= dim[0] + margin + EPS);
+                assertTrue(local.y >= -margin - EPS && local.y <= dim[1] + margin + EPS);
+                assertEquals(0.0, local.z, EPS);
+            }
+        }
+    }
 }

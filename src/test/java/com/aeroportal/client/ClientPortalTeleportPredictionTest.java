@@ -43,4 +43,12 @@ class ClientPortalTeleportPredictionTest {
         // 第一帧只有采样、没有上一位置，无从判定
         assertFalse(ClientPortalTeleportPrediction.shouldDetectNow(false, false, false, false));
     }
+
+    @Test
+    void testResetClearsPendingConfirmationState() {
+        ClientPortalTeleportPrediction.reset();
+        // 连续调用 reset 必须幂等且不抛异常
+        ClientPortalTeleportPrediction.reset();
+        assertTrue(ClientPortalTeleportPrediction.shouldDetectNow(false, false, false, true));
+    }
 }

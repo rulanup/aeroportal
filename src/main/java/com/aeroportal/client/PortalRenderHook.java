@@ -225,8 +225,8 @@ public final class PortalRenderHook {
         // 纯黑矩形（FBO 未写入的区域）。改为用目标维度的天空/雾色填一块不透明底面。
         boolean depthLimit = renderDepth >= nestedRenderDepth();
         if (renderDepth == 0) {
-            // 每帧（主画面通道）清空一次分层探针：上一帧的读数不许冒充本帧。
-            PortalSectionProbe.reset();
+            // 每帧（主画面通道）清空一次分层探针与单帧字段：上一帧的读数不许冒充本帧。
+            resetFrameProbes();
         }
         List<PortalLink> links = ClientPortalCache.links();
         lastLinkCount = links.size();
@@ -325,13 +325,11 @@ public final class PortalRenderHook {
         }
 
         // 先用离屏 FBO + 深度测试 3D 门面渲染同维度透视画面，前景黑曜石柱与玩家实体自然遮挡门面
-        probeRenderedPortals = 0;
-        probeNestedSkipped = 0;
-        probeNestedFallback = "none";
         if (!viewPortals.isEmpty() && fbPipelineReady) {
             for (int i = 0; i < viewPortals.size(); i++) {
-                renderPortalView(minecraft, event, viewPortals.get(i), viewMirrors.get(i), fbShader);
-                probeRenderedPortals++;
+                if (renderPortalView(minecraft, event, viewPortals.get(i), viewMirrors.get(i), fbShader)) {
+                    probeRenderedPortals++;
+                }
             }
         }
 
@@ -560,10 +558,41 @@ public final class PortalRenderHook {
         }
     }
 
+    static void resetFrameProbes() {
+        PortalSectionProbe.reset();
+        SectionListLock.resetAll();
+        probeRenderedPortals = 0;
+        probeNestedSkipped = 0;
+        probeNestedFallback = "none";
+        probeSource = null;
+        probeDestination = null;
+        probeVirtualCamera = "none";
+        probeVirtualCameraPos = null;
+        probeFrustumOrigin = "none";
+        probeClipPlane = "none";
+        probeClipOffset = 0.0;
+        probeViewAreaSections = 0;
+        probeSectionsInFrustum = 0;
+        probeSectionsCompiled = 0;
+        probeSectionsDrawable = 0;
+        probeCollectedSections = -1;
+        probeSectionUpdateCalled = false;
+        probeFrustumApplied = false;
+        probeApplyFrustumBlocked = false;
+        probeVisibleAtDraw = -1;
+        probeDrawableSections = -1;
+        probeDrawnCenter = "none";
+        probeFarScale = 1.0;
+        probeZndc20 = Double.NaN;
+        probeZndc65 = Double.NaN;
+        lastPoseExact = false;
+        lastObliqueApplied = false;
+    }
+
     /** 探针 B：摆虚拟相机 + 离屏 FBO 重入 renderLevel + 3D 门面深度采样合成。 */
-    private static void renderPortalView(Minecraft minecraft, RenderLevelStageEvent event,
-                                         PortalGeometry portal, PortalGeometry mirrorTarget,
-                                         ShaderInstance fbShader) {
+    private static boolean renderPortalView(Minecraft minecraft, RenderLevelStageEvent event,
+                                            PortalGeometry portal, PortalGeometry mirrorTarget,
+                                            ShaderInstance fbShader) {
         renderDepth++;
         try {
             int screenW = minecraft.getWindow().getWidth();
@@ -578,7 +607,7 @@ public final class PortalRenderHook {
             // 近距离（< 0.5 格）不做视锥外剔除，防止贴近穿门时被边缘裁剪造成闪断。
             if (distanceToPlane >= 0.5 && event.getFrustum() != null
                     && !event.getFrustum().isVisible(portalBoundingBox(portal).inflate(0.25))) {
-                return;
+                return false;
             }
 
             Optional<PortalScreenBounds.Bounds> computed = PortalScreenBounds.compute(
@@ -601,7 +630,7 @@ public final class PortalRenderHook {
                             .fma(3.0, portal.normal()), new org.joml.Quaterniond(camera.rotation()))
                     : PortalCameraMath.virtualCamera(portal, mirrorTarget, real);
             if (virtual == null) {
-                return;
+                return false;
             }
             // 重入 renderLevel 会覆盖主相机的 cullingFrustum，退出时必须还原。
             // 注意要在动相机**之前**取：event.getCamera() 就是下面要改的那个对象。
@@ -655,7 +684,7 @@ public final class PortalRenderHook {
             boolean viewRendered = false;
             try {
                 if (!isFinite(camera.getPosition()) || !Float.isFinite(camera.rotation().x)) {
-                    return;
+                    return false;
                 }
                 // 视图矩阵与斜裁剪面必须用**同一个**旋转，且都取完整四元数：
                 // 反射失败时相机对象只剩 yaw/pitch，但画面本身不该跟着歪。
@@ -663,7 +692,7 @@ public final class PortalRenderHook {
                 Matrix4f view = PortalCameraOrientation.viewMatrix(virtualRotation);
                 Matrix4f baseProjection = new Matrix4f(savedProjection);
                 if (!PortalFrustumGuard.isFiniteMatrix(view) || !PortalFrustumGuard.isFiniteMatrix(baseProjection)) {
-                    return;
+                    return false;
                 }
                 // 视锥与斜裁剪面的原点取**实际**写进相机的位置：三者不一致就会裁错。
                 Vec3 eye = camera.getPosition();
@@ -714,20 +743,16 @@ public final class PortalRenderHook {
                 GlStateManager._clear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX);
 
                 minecraft.levelRenderer.prepareCullFrustum(eye, view, baseProjection);
+                PortalRenderContext.push(portal, mirrorTarget, eye);
                 // 显式按虚拟视锥重建离屏区段列表：不依赖 SectionOcclusionGraph 的连通扩散。
                 // 两扇门相距较远时，目标侧区段不在主相机的扩散链上，靠原版那张图一个都收不到。
-                // 这一步即便随后 setupRender 里的 update 又收一遍也无害（幂等、同一视锥）。
+                // 收集后立即将完整列表快照存入 SectionListLock，确保 setupRender/renderSectionLayer 期间不被篡改。
                 if (levelRendererState != null) {
                     probeCollectedSections = levelRendererState.aeroportal$collectPortalSections();
-                    // 诊断语义修正：frustumApplied 表达的是"离屏通道用虚拟相机视锥驱动了区段列表"，
-                    // 而不是"原版那处按旋转变化触发的 applyFrustum 分支跑了"。后者受
-                    // consumeFrustumUpdate 与旋转阈值门控，平视站立时天然为 false，
-                    // 被误读成"视锥没生效"已经浪费过一轮排查。这里以显式收集为准。
                     if (probeCollectedSections >= 0) {
                         probeFrustumApplied = true;
                     }
                 }
-                PortalRenderContext.push(portal, mirrorTarget, eye);
 
                 try {
                     minecraft.levelRenderer.renderLevel(
@@ -742,6 +767,7 @@ public final class PortalRenderHook {
                     cameraMovedRenders++;
                     viewRendered = true;
                 } finally {
+                    SectionListLock.clearDepth(renderDepth);
                     PortalRenderContext.pop();
                     minecraftAccess.aeroportal$setMainRenderTarget(oldMainTarget);
                     oldMainTarget.bindWrite(true);
@@ -769,10 +795,12 @@ public final class PortalRenderHook {
                 PortalSurfaceRenderer.renderFramebufferQuad(
                         portal, savedCameraPos, portalFb, fbShader, savedView, savedProjection);
             }
+            return viewRendered;
         } catch (Throwable t) {
             reentrancySupported = false;
             lastFailure = t.toString();
             LOGGER.error("portal view render failed, disabling portal pass", t);
+            return false;
         } finally {
             renderDepth--;
         }

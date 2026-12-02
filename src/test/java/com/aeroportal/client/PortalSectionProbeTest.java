@@ -93,4 +93,28 @@ class PortalSectionProbeTest {
         assertEquals("", PortalSectionProbe.describeInner(1),
                 "只记录了最外层时汇总应为空");
     }
+
+    @Test
+    void testFirstFrameProbeResetClearsStaleCollectedCountAndRecordsNonMinusOneSlot() {
+        // 模拟上一帧残留的收集计数，首帧主通道重置后不得留给跳过的帧冒充
+        PortalRenderHook.probeCollectedSections = 953;
+        PortalRenderHook.probeSectionsInFrustum = 953;
+        PortalRenderHook.resetFrameProbes();
+
+        assertEquals(-1, PortalRenderHook.probeCollectedSections,
+                "主帧重置必须清空上一帧残留的 probeCollectedSections");
+        assertEquals(0, PortalRenderHook.probeSectionsInFrustum);
+        assertFalse(PortalSectionProbe.slot(1).recorded(),
+                "首帧重置后 depth=1 槽位在收集前应为空，不得残留上一帧读数");
+
+        // 首帧实际跑完收集与绘制后，槽位所有关键字段均非 -1 且满足 visibleAtDraw == inFrustum, drawn == drawableAny
+        PortalSectionProbe.recordCollection(1, 351, 299, 171, 210);
+        PortalSectionProbe.recordDraw(1, 351, 210, "(-4.0,-56.0,12.0)");
+        PortalSectionProbe.Slot firstFrame = PortalSectionProbe.slot(1);
+        assertTrue(firstFrame.recorded());
+        assertEquals(351, firstFrame.inFrustum());
+        assertEquals(351, firstFrame.visibleAtDraw());
+        assertEquals(210, firstFrame.drawableAny());
+        assertEquals(210, firstFrame.drawn());
+    }
 }

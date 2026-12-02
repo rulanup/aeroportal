@@ -2,6 +2,7 @@ package com.aeroportal.mixin.client;
 
 import com.aeroportal.client.PortalRenderHook;
 import com.aeroportal.client.PortalSectionProbe;
+import com.aeroportal.client.SectionListLock;
 import java.util.List;
 import javax.annotation.Nullable;
 import net.minecraft.client.Camera;
@@ -80,6 +81,7 @@ public abstract class SectionOcclusionGraphMixin {
         visibleSections.clear();
         if (this.viewArea == null || this.viewArea.sections == null || frustum == null) {
             PortalRenderHook.probeViewAreaSections = 0;
+            PortalRenderHook.probeSectionsInFrustum = 0;
             PortalSectionProbe.recordCollection(PortalRenderHook.currentRenderDepth(), 0, 0, 0, 0);
             return;
         }
@@ -126,6 +128,7 @@ public abstract class SectionOcclusionGraphMixin {
             }
         }
         PortalRenderHook.probeViewAreaSections = total;
+        PortalRenderHook.probeSectionsInFrustum = visibleSections.size();
         // 按递归深度隔离写入：最外层（depth=1）与嵌套子通道各占一个槽位，
         // 不会再出现"最外层的 inFrustum 配最内层的 visibleAtDraw"这种假读数。
         PortalSectionProbe.recordCollection(PortalRenderHook.currentRenderDepth(),
@@ -146,5 +149,7 @@ public abstract class SectionOcclusionGraphMixin {
                 return Double.compare(dxa * dxa + dya * dya + dza * dza, dxb * dxb + dyb * dyb + dzb * dzb);
             });
         }
+        SectionListLock.captureSnapshot(PortalRenderHook.isRenderingPortalView(),
+                PortalRenderHook.currentRenderDepth(), visibleSections);
     }
 }
