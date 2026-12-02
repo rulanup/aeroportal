@@ -7,6 +7,7 @@ import org.joml.Vector3d;
 import org.joml.Vector4f;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -107,5 +108,29 @@ class ObliqueProjectionNearRangeTest {
         double ndc = clip.z / clip.w;
         assertTrue(ndc < -1.0,
                 "门平面上的几何仍必须被斜近平面裁掉，实际 z_ndc=" + ndc);
+    }
+
+    @Test
+    void closeUpForwardOffsetClampsBelowThresholdWithoutCuttingWorldEmpty() {
+        assertEquals(0.56, ObliqueProjection.safeForwardOffset(0.56, 1.0), 1e-9);
+        assertEquals(0.56, ObliqueProjection.safeForwardOffset(0.56, 0.56), 1e-9);
+        assertEquals(0.20, ObliqueProjection.safeForwardOffset(0.56, 0.40), 1e-9);
+        assertEquals(0.05, ObliqueProjection.safeForwardOffset(0.56, 0.10), 1e-9);
+        assertEquals(0.0, ObliqueProjection.safeForwardOffset(0.56, 0.0), 1e-9);
+
+        // 贴脸距离 0.10 (< 0.56) 时，收紧后的斜裁剪平面必须保留出口前方 0.5 格及更远的世界，绝不切空
+        PortalGeometry dst = destination();
+        Vector3d eye = new Vector3d(1.0, 1.5, -0.10);
+        Quaternionf cameraRotation = new Quaternionf().rotationY((float) Math.PI);
+        Quaternionf viewRotation = new Quaternionf(cameraRotation).conjugate();
+        double safeOffset = ObliqueProjection.safeForwardOffset(0.56, Math.abs(dst.signedDistance(eye)));
+        Vector4f plane = ObliqueProjection.destinationClipPlane(dst, eye, viewRotation, safeOffset);
+        assertNotNull(plane);
+        Matrix4f projection = new Matrix4f(perspective());
+        assertTrue(ObliqueProjection.applyIfPossible(projection, plane));
+
+        double ndcAhead = ndcAlongRay(projection, viewRotation, eye, new Vector3d(0, 0, 1), 0.5);
+        assertTrue(ndcAhead >= -1.0 && ndcAhead <= 1.0 + 1e-3,
+                "贴脸距离 < 0.56 时收紧 forwardOffset 必须保留前方世界，实测 z_ndc=" + ndcAhead);
     }
 }

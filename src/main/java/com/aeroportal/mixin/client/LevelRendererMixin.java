@@ -1,6 +1,7 @@
 package com.aeroportal.mixin.client;
 
 import com.aeroportal.client.PortalLevelRendererState;
+import com.aeroportal.client.PortalRenderContext;
 import com.aeroportal.client.PortalRenderHook;
 import com.aeroportal.client.PortalSectionProbe;
 import com.aeroportal.client.SectionListLock;
@@ -15,6 +16,7 @@ import net.minecraft.client.renderer.ViewArea;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector3d;
 import org.joml.Vector4f;
@@ -105,7 +107,9 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
 
     @Override
     public int aeroportal$collectPortalSections() {
-        if (this.viewArea == null || this.viewArea.sections == null || this.cullingFrustum == null) {
+        Frustum standardFrustum = PortalRenderContext.standardFrustum();
+        Frustum activeFrustum = standardFrustum != null ? standardFrustum : this.cullingFrustum;
+        if (this.viewArea == null || this.viewArea.sections == null || activeFrustum == null) {
             return -1;
         }
         this.visibleSections.clear();
@@ -119,7 +123,7 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
                 continue;
             }
             total++;
-            if (this.cullingFrustum.isVisible(section.getBoundingBox())) {
+            if (activeFrustum.isVisible(section.getBoundingBox())) {
                 this.visibleSections.add(section);
                 count++;
                 if (!section.isDirty()) {
@@ -133,10 +137,29 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
                 }
             }
         }
+        Vec3 camPos = PortalRenderContext.virtualCameraPos();
+        if (camPos != null && this.visibleSections.size() > 1) {
+            final double cx = camPos.x;
+            final double cy = camPos.y;
+            final double cz = camPos.z;
+            this.visibleSections.sort((a, b) -> {
+                BlockPos oa = a.getOrigin();
+                BlockPos ob = b.getOrigin();
+                double dxa = oa.getX() + 8.0 - cx;
+                double dya = oa.getY() + 8.0 - cy;
+                double dza = oa.getZ() + 8.0 - cz;
+                double dxb = ob.getX() + 8.0 - cx;
+                double dyb = ob.getY() + 8.0 - cy;
+                double dzb = ob.getZ() + 8.0 - cz;
+                return Double.compare(dxa * dxa + dya * dya + dza * dza, dxb * dxb + dyb * dyb + dzb * dzb);
+            });
+        }
         if (PortalRenderHook.isRenderingPortalView()) {
-            PortalRenderHook.probeViewAreaSections = total;
-            PortalRenderHook.probeSectionsInFrustum = count;
             int depth = PortalRenderHook.currentRenderDepth();
+            if (depth == 1) {
+                PortalRenderHook.probeViewAreaSections = total;
+                PortalRenderHook.probeSectionsInFrustum = count;
+            }
             PortalSectionProbe.recordCollection(depth, count, compiled, drawableSolid, drawableAny);
             SectionListLock.captureSnapshot(true, depth, this.visibleSections);
         }
@@ -189,9 +212,14 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
      */
     @Inject(method = "applyFrustum", at = @At("HEAD"), cancellable = true)
     private void aeroportal$lockVisibleSections(Frustum frustum, CallbackInfo ci) {
-        if (SectionListLock.shouldSkipApplyFrustum(
-                PortalRenderHook.isRenderingPortalView(), PortalRenderHook.probeSectionsInFrustum)) {
-            PortalRenderHook.probeApplyFrustumBlocked = true;
+        int depth = PortalRenderHook.currentRenderDepth();
+        int collected = SectionListLock.snapshotSize(depth) > 0
+                ? SectionListLock.snapshotSize(depth)
+                : PortalRenderHook.probeSectionsInFrustum;
+        if (SectionListLock.shouldSkipApplyFrustum(PortalRenderHook.isRenderingPortalView(), collected)) {
+            if (depth == 1) {
+                PortalRenderHook.probeApplyFrustumBlocked = true;
+            }
             ci.cancel();
         }
     }
@@ -245,12 +273,16 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
         }
         int depth = PortalRenderHook.currentRenderDepth();
         // 兜底：若快照未命中且长度仍与收集数不一致，按虚拟视锥重填
+        int expected = SectionListLock.snapshotSize(depth) > 0
+                ? SectionListLock.snapshotSize(depth)
+                : PortalRenderHook.probeSectionsInFrustum;
         if (!SectionListLock.restoreSnapshot(true, depth, this.visibleSections)
-                && SectionListLock.needsRefill(true, PortalRenderHook.probeSectionsInFrustum,
-                        this.visibleSections.size())) {
+                && SectionListLock.needsRefill(true, expected, this.visibleSections.size())) {
             aeroportal$collectPortalSections();
         }
-        PortalRenderHook.probeVisibleAtDraw = this.visibleSections.size();
+        if (depth == 1) {
+            PortalRenderHook.probeVisibleAtDraw = this.visibleSections.size();
+        }
         int drawable = 0;
         double sumX = 0.0;
         double sumY = 0.0;
@@ -265,14 +297,16 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
             sumY += origin.getY() + 8.0;
             sumZ += origin.getZ() + 8.0;
         }
-        PortalRenderHook.probeDrawableSections = drawable;
-        PortalRenderHook.probeDrawnCenter = drawable == 0
+        String center = drawable == 0
                 ? "none"
                 : String.format(Locale.ROOT, "(%.1f,%.1f,%.1f)", sumX / drawable, sumY / drawable, sumZ / drawable);
+        if (depth == 1) {
+            PortalRenderHook.probeDrawableSections = drawable;
+            PortalRenderHook.probeDrawnCenter = center;
+        }
         // 按递归深度隔离写入：每个离屏通道（含嵌套）各占一个槽位。
         // 这是"857 → 13"那对假读数的根治点——两个数从此不可能再来自不同通道。
-        PortalSectionProbe.recordDraw(depth,
-                this.visibleSections.size(), drawable, PortalRenderHook.probeDrawnCenter);
+        PortalSectionProbe.recordDraw(depth, this.visibleSections.size(), drawable, center);
     }
 
     @Override

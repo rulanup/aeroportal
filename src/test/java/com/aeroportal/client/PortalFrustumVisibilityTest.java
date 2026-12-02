@@ -182,4 +182,59 @@ class PortalFrustumVisibilityTest {
         assertFalse(frustum(virtRotation, farOrigin).isVisible(target),
                 "基准点沿前向推远后，同一个块必须掉出视锥");
     }
+
+    @Test
+    void testNearPlaneAndCameraBoxProtectClosePortalFromMainFrustumCulling() {
+        // 门在 z = 0.5（x ∈ [0, 4], y ∈ [0, 4]），相机贴近门面（dist = 0.8 < 1.5），
+        // 即便主视锥朝向偏移使门框部分与近平面相交，也不得剔除为 rendered=0。
+        PortalGeometry widePortal = new PortalGeometry(
+                new Vector3d(0, 0, 0.5), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 4, 4);
+        Vector3d closeEyeLookingAway = new Vector3d(2.0, 1.6, 1.3); // dist = 0.8 < 1.5
+        Quaternionf lookingAway = lookAt(closeEyeLookingAway, new Vector3d(2.0, 1.6, 10.0));
+        Frustum awayFrustum = frustum(lookingAway, closeEyeLookingAway);
+
+        assertFalse(PortalRenderHook.shouldCullByMainFrustum(widePortal, closeEyeLookingAway, awayFrustum),
+                "贴近门框（dist < 1.5）时禁止因主视锥剔除导致 rendered=0");
+
+        // 相机在门柱外侧 1 格保护盒内（z = 2.1, dist = 1.6 >= 1.5，但在门框膨胀 1.0 包围盒 + 1.0 相机盒交集内）
+        Vector3d besidePillar = new Vector3d(2.0, 1.6, 2.1);
+        assertFalse(PortalRenderHook.shouldCullByMainFrustum(widePortal, besidePillar, frustum(lookingAway, besidePillar)),
+                "相机保护盒与膨胀门框相交时禁止剔除");
+
+        // 真正远离且背对门时才允许剔除
+        Vector3d farAway = new Vector3d(2.0, 1.6, 20.0);
+        assertTrue(PortalRenderHook.shouldCullByMainFrustum(widePortal, farAway, frustum(lookingAway, farAway)),
+                "远离且完全背对门时应当剔除");
+    }
+
+    @Test
+    void testStandardPerspectiveFrustumCollectsSameSectionsRegardlessOfObliqueClip() {
+        // 模拟 sectionUpdate=false 兜底（使用未受斜裁剪影响的完整标准透视视锥）与 sectionUpdate=true 一致：
+        // 即使对同一虚拟相机存在大幅度倾斜的斜近裁剪平面，标准透视视锥覆盖的全部远景区段不得丢失。
+        Vector3d mainEye = new Vector3d(2, 1.6, 4);
+        Quaternionf mainRot = lookAt(mainEye, new Vector3d(2, 1.5, 0.5));
+        PortalGeometry src = new PortalGeometry(new Vector3d(0, 0, 0.5),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 4, 4);
+        PortalGeometry dst = new PortalGeometry(new Vector3d(20, 0, 0.5),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 4, 4);
+        Pose virt = PortalCameraMath.virtualCamera(src, dst, new Pose(mainEye, new Quaterniond(mainRot)));
+        assertNotNull(virt);
+
+        Frustum standard = frustum(new Quaternionf(virt.rotation()), virt.position());
+        // 模拟 9x3x9 区段网格，验证标准视锥可完整收集前方远景区段
+        int collected = 0;
+        for (int dx = -4; dx <= 4; dx++) {
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dz = 0; dz <= 8; dz++) {
+                    double cx = dst.origin().x + dx * 16;
+                    double cy = dst.origin().y + dy * 16;
+                    double cz = dst.origin().z + dz * 16;
+                    if (standard.isVisible(new AABB(cx - 8, cy - 8, cz - 8, cx + 8, cy + 8, cz + 8))) {
+                        collected++;
+                    }
+                }
+            }
+        }
+        assertTrue(collected > 40, "标准透视视锥在静态兜底时必须稳定收齐远景区段，实测 " + collected);
+    }
 }

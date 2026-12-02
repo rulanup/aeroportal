@@ -70,4 +70,27 @@ public record PortalGeometry(Vector3d origin, Vector3d axisW, Vector3d axisH, do
         return u >= -BOUNDS_EPSILON && u <= width + BOUNDS_EPSILON
                 && v >= -BOUNDS_EPSILON && v <= height + BOUNDS_EPSILON;
     }
+
+    /**
+     * 返回同一物理矩形但法向翻转 180°（指向原背面）的等效门面几何，
+     * 供双面自适应渲染在背面观察时保持正面绕序与正确的进入侧朝向。
+     */
+    public PortalGeometry flipped() {
+        return new PortalGeometry(
+                new Vector3d(origin).fma(width, axisW),
+                new Vector3d(axisW).negate(),
+                axisH,
+                width,
+                height);
+    }
+
+    /**
+     * 双面自适应：根据观察者位置处于门面的正侧还是背侧，返回法向朝向观察者的等效门面。
+     */
+    public PortalGeometry facing(Vector3d observerPos) {
+        if (observerPos == null || signedDistance(observerPos) >= 0.0) {
+            return this;
+        }
+        return flipped();
+    }
 }

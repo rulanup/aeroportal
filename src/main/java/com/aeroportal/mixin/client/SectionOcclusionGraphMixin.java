@@ -1,5 +1,6 @@
 package com.aeroportal.mixin.client;
 
+import com.aeroportal.client.PortalRenderContext;
 import com.aeroportal.client.PortalRenderHook;
 import com.aeroportal.client.PortalSectionProbe;
 import com.aeroportal.client.SectionListLock;
@@ -60,7 +61,9 @@ public abstract class SectionOcclusionGraphMixin {
         if (!PortalRenderHook.isRenderingPortalView()) {
             return;
         }
-        PortalRenderHook.probeSectionUpdateCalled = true;
+        if (PortalRenderHook.currentRenderDepth() == 1) {
+            PortalRenderHook.probeSectionUpdateCalled = true;
+        }
         aeroportal$collectFromViewArea(frustum, camera != null ? camera.getPosition() : null, visibleSections);
         ci.cancel();
     }
@@ -71,7 +74,9 @@ public abstract class SectionOcclusionGraphMixin {
         if (!PortalRenderHook.isRenderingPortalView()) {
             return;
         }
-        PortalRenderHook.probeFrustumApplied = true;
+        if (PortalRenderHook.currentRenderDepth() == 1) {
+            PortalRenderHook.probeFrustumApplied = true;
+        }
         aeroportal$collectFromViewArea(frustum, null, visibleSections);
         ci.cancel();
     }
@@ -79,9 +84,15 @@ public abstract class SectionOcclusionGraphMixin {
     private void aeroportal$collectFromViewArea(Frustum frustum, @Nullable Vec3 camPos,
                                                 List<SectionRenderDispatcher.RenderSection> visibleSections) {
         visibleSections.clear();
-        if (this.viewArea == null || this.viewArea.sections == null || frustum == null) {
-            PortalRenderHook.probeViewAreaSections = 0;
-            PortalRenderHook.probeSectionsInFrustum = 0;
+        Frustum standardFrustum = PortalRenderContext.standardFrustum();
+        Frustum effectiveFrustum = standardFrustum != null ? standardFrustum : frustum;
+        Vec3 effectiveCamPos = camPos != null ? camPos : PortalRenderContext.virtualCameraPos();
+        boolean outerDepth = PortalRenderHook.currentRenderDepth() == 1;
+        if (this.viewArea == null || this.viewArea.sections == null || effectiveFrustum == null) {
+            if (outerDepth) {
+                PortalRenderHook.probeViewAreaSections = 0;
+                PortalRenderHook.probeSectionsInFrustum = 0;
+            }
             PortalSectionProbe.recordCollection(PortalRenderHook.currentRenderDepth(), 0, 0, 0, 0);
             return;
         }
@@ -94,7 +105,7 @@ public abstract class SectionOcclusionGraphMixin {
                 continue;
             }
             total++;
-            if (frustum.isVisible(section.getBoundingBox())) {
+            if (effectiveFrustum.isVisible(section.getBoundingBox())) {
                 visibleSections.add(section);
                 // compiled = 非脏；drawable = 真有实体层网格。
                 //
@@ -127,16 +138,18 @@ public abstract class SectionOcclusionGraphMixin {
                 }
             }
         }
-        PortalRenderHook.probeViewAreaSections = total;
-        PortalRenderHook.probeSectionsInFrustum = visibleSections.size();
+        if (outerDepth) {
+            PortalRenderHook.probeViewAreaSections = total;
+            PortalRenderHook.probeSectionsInFrustum = visibleSections.size();
+        }
         // 按递归深度隔离写入：最外层（depth=1）与嵌套子通道各占一个槽位，
         // 不会再出现"最外层的 inFrustum 配最内层的 visibleAtDraw"这种假读数。
         PortalSectionProbe.recordCollection(PortalRenderHook.currentRenderDepth(),
                 visibleSections.size(), compiled, drawableSolid, drawableAny);
-        if (camPos != null && visibleSections.size() > 1) {
-            final double cx = camPos.x;
-            final double cy = camPos.y;
-            final double cz = camPos.z;
+        if (effectiveCamPos != null && visibleSections.size() > 1) {
+            final double cx = effectiveCamPos.x;
+            final double cy = effectiveCamPos.y;
+            final double cz = effectiveCamPos.z;
             visibleSections.sort((a, b) -> {
                 BlockPos oa = a.getOrigin();
                 BlockPos ob = b.getOrigin();

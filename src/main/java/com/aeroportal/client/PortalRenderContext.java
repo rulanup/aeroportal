@@ -5,9 +5,11 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import org.joml.Matrix4f;
 import org.joml.Vector3d;
 
 /**
@@ -30,7 +32,8 @@ public final class PortalRenderContext {
     /** 目的地门面背侧实体裁剪容差（格），仅完全落在平面后方超过该值时才剔除，防止贴面实体闪烁。 */
     public static final double BACKSIDE_ENTITY_CULL_EPSILON = 0.05;
 
-    public record Layer(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos) {
+    public record Layer(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos,
+                        Frustum standardFrustum, Matrix4f standardProjection) {
     }
 
     private static final Deque<Layer> STACK = new ArrayDeque<>();
@@ -48,7 +51,31 @@ public final class PortalRenderContext {
     }
 
     public static void push(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos) {
-        STACK.push(new Layer(source, destination, virtualCameraPos));
+        push(source, destination, virtualCameraPos, null, null);
+    }
+
+    public static void push(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos,
+                            Frustum standardFrustum, Matrix4f standardProjection) {
+        STACK.push(new Layer(source, destination, virtualCameraPos, standardFrustum,
+                standardProjection == null ? null : new Matrix4f(standardProjection)));
+    }
+
+    /** 当前离屏通道未经斜裁剪收窄的标准透视视锥（缺失时返回 {@code null}）。 */
+    public static Frustum standardFrustum() {
+        Layer layer = current();
+        return layer == null ? null : layer.standardFrustum();
+    }
+
+    /** 当前离屏通道的虚拟相机眼位（缺失时返回 {@code null}）。 */
+    public static Vec3 virtualCameraPos() {
+        Layer layer = current();
+        return layer == null ? null : layer.virtualCameraPos();
+    }
+
+    /** 当前离屏通道的标准对称投影矩阵（嵌套通道复用，避免把斜裁剪投影再传进视锥构造）。 */
+    public static Matrix4f standardProjection() {
+        Layer layer = current();
+        return layer == null || layer.standardProjection() == null ? null : new Matrix4f(layer.standardProjection());
     }
 
     public static void pop() {

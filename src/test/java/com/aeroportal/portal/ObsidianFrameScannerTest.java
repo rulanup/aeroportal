@@ -53,7 +53,7 @@ class ObsidianFrameScannerTest {
     }
 
     @Test
-    void scansVerticalFrameAlignedToObserverSideFrontEdgeAndIntegerHole() {
+    void scansVerticalFrameCenteredOnBlockThicknessAndAlignedToIntegerHole() {
         // 门框内孔: x ∈ [1..2] (width=2 -> [1.0, 3.0]), y ∈ [65..67] (height=3 -> [65.0, 68.0]), 方块在 z=10
         Set<BlockPos> obsidian = verticalFrameXY(1, 2, 65, 67, 10, false);
         BlockPos clicked = new BlockPos(1, 64, 10); // 下门槛无角黑曜石块
@@ -67,8 +67,8 @@ class ObsidianFrameScannerTest {
         PortalDoorGeometry door = result.get().door();
         assertEquals(2.0, door.width(), 1e-9);
         assertEquals(3.0, door.height(), 1e-9);
-        // 平面紧贴观察者 (+Z) 侧前沿 z = 11.0，门框整体落在背面 d ∈ [-1, 0]
-        assertEquals(11.0, door.origin().z, 1e-9);
+        // 平面严格居中在黑曜石中心 z = 10.5
+        assertEquals(10.5, door.origin().z, 1e-9);
         assertEquals(1.0, door.origin().x, 1e-9);
         assertEquals(65.0, door.origin().y, 1e-9);
         Vector3d normal = new Vector3d(door.axisW()).cross(door.axisH()).normalize();
@@ -97,8 +97,8 @@ class ObsidianFrameScannerTest {
         PortalDoorGeometry door = result.get().door();
         assertEquals(3.0, door.width(), 1e-9);
         assertEquals(3.0, door.height(), 1e-9);
-        // 站在 -X 侧时紧贴 -X 前表面 x = 5.0
-        assertEquals(5.0, door.origin().x, 1e-9);
+        // 平面严格居中在黑曜石中心 x = 5.5
+        assertEquals(5.5, door.origin().x, 1e-9);
         assertEquals(70.0, door.origin().y, 1e-9);
         Vector3d normal = new Vector3d(door.axisW()).cross(door.axisH()).normalize();
         assertEquals(-1.0, normal.x, 1e-9);
@@ -126,18 +126,18 @@ class ObsidianFrameScannerTest {
         PortalDoorGeometry door = result.get().door();
         assertEquals(2.0, door.width(), 1e-9);
         assertEquals(2.0, door.height(), 1e-9);
-        // 站在 +Y 侧时紧贴上表面 y = 61.0
-        assertEquals(61.0, door.origin().y, 1e-9);
+        // 平面严格居中在黑曜石中心 y = 60.5
+        assertEquals(60.5, door.origin().y, 1e-9);
         Vector3d normal = new Vector3d(door.axisW()).cross(door.axisH()).normalize();
         assertEquals(1.0, normal.y, 1e-9);
     }
 
     @Test
-    void multiSizeFramesStayStrictlyInsideInteriorOpeningOnObserverFrontPlane() {
-        // 复现实机 (-4, -59, -12) 附近的 2x2 与 4x4 多尺寸黑曜石框，两端正反视角均验证：
-        // 1. 门面 4 角点精确落在门框内腔开口平面上，零悬空出框体；
-        // 2. 门框所有黑曜石方块整体落在门面背面 d ∈ [-1, 0]，消除 1 格厚内壁遮挡；
-        // 3. frameHalfThickness == 0（门面与门框前沿平齐）。
+    void multiSizeFramesStayStrictlyInsideInteriorOpeningOnCenteredPlane() {
+        // 验证多尺寸（2x2 / 4x4 / 5x3）黑曜石框居中落面（.500）与双面自适应朝向：
+        // 1. 门面四角严格落在门框内腔中心平面 z = nCoord + 0.5 上，绝不偏置到整数边界；
+        // 2. frameHalfThickness == 0.5；
+        // 3. 无论从正侧还是背侧观察，PortalGeometry#facing(eye) 都给出朝向观察者的法向。
         int[][] sizes = {{2, 2}, {4, 4}, {5, 3}};
         int zPlane = -12;
         for (int[] size : sizes) {
@@ -160,16 +160,16 @@ class ObsidianFrameScannerTest {
                 PortalDoorGeometry door = match.get().door();
                 PortalGeometry geom = new PortalGeometry(
                         door.origin(), door.axisW(), door.axisH(), door.width(), door.height());
-                double expectedPlaneZ = playerZ > zPlane ? (zPlane + 1.0) : zPlane;
-                assertEquals(0.0, PortalRenderDebug.frameHalfThickness(geom), 1e-9,
-                        "门面应贴齐观察者侧门框前沿，不再居中留半格内壁");
+                double expectedPlaneZ = zPlane + 0.5;
+                assertEquals(0.5, PortalRenderDebug.frameHalfThickness(geom), 1e-9,
+                        "门面必须严格落在 1 格厚黑曜石框体正中心（.500）");
 
                 Vector3d[] corners = PortalSurfaceRenderer.quadCornersWithMarginAndOffset(
                         geom, 0.0, PortalSurfaceRenderer.apertureCapOffset(geom));
                 double minCornerX = Double.POSITIVE_INFINITY, maxCornerX = Double.NEGATIVE_INFINITY;
                 double minCornerY = Double.POSITIVE_INFINITY, maxCornerY = Double.NEGATIVE_INFINITY;
                 for (Vector3d corner : corners) {
-                    assertEquals(expectedPlaneZ, corner.z, 1e-9, "门面角点 Z 必须精确落在观察者侧前沿");
+                    assertEquals(expectedPlaneZ, corner.z, 1e-9, "门面角点 Z 必须精确落在 .500 中心平面");
                     assertEquals(0.0, geom.signedDistance(corner), 1e-9, "角点必须与门平面共面");
                     minCornerX = Math.min(minCornerX, corner.x);
                     maxCornerX = Math.max(maxCornerX, corner.x);
@@ -181,11 +181,19 @@ class ObsidianFrameScannerTest {
                 assertEquals((double) minY, minCornerY, 1e-9);
                 assertEquals((double) (maxY + 1), maxCornerY, 1e-9);
 
-                // 每个黑曜石方块中心都应在门面背面 d = -0.5（整体 d ∈ [-1, 0]）
+                // 每个黑曜石方块中心都应在中心平面 d = 0.0 上（框体跨 d ∈ [-0.5, +0.5]）
                 for (BlockPos block : obsidian) {
                     double d = geom.signedDistance(new Vector3d(block.getX() + 0.5, block.getY() + 0.5, block.getZ() + 0.5));
-                    assertEquals(-0.5, d, 1e-9, "黑曜石门框必须整体位于门面背面 [-1, 0]");
+                    assertEquals(0.0, d, 1e-9, "黑曜石门框方块中心必须落在 .500 门平面上");
                 }
+
+                // 双面自适应验证：从另一侧观察时 facing(oppositeEye) 必须自动翻转法向
+                Vector3d oppositeEye = new Vector3d(minX + w * 0.5, minY + h * 0.5,
+                        playerZ > zPlane ? zPlane - 4.0 : zPlane + 4.0);
+                PortalGeometry backFacing = geom.facing(oppositeEye);
+                assertTrue(backFacing.signedDistance(oppositeEye) > 0.0,
+                        "背面观察时双面自适应几何必须使观察者位于正侧");
+                assertEquals(-geom.normal().z, backFacing.normal().z, 1e-9);
             }
         }
     }

@@ -109,4 +109,30 @@ class PortalCameraMathTest {
         // 虚拟相机在 B 的负侧（背面）——这是构造出来的，不是 bug
         assertTrue(b().signedDistance(virt.position()) < 0.0);
     }
+
+    @Test
+    void testDoubleSidedOrientationRendersAndMirrorsFromBackSide() {
+        // 观察者站在门 A 的背面（z = -2, signedDistance = -2.0）：
+        // 通过 PortalGeometry.facing(eye) 与 dst.flipped()，门法向翻转朝向观察者，
+        // 虚拟相机也能从背面正常镜像到目标门前方且保持不为空。
+        PortalGeometry src = new PortalGeometry(new Vector3d(0, 0, 0.5),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        PortalGeometry dst = new PortalGeometry(new Vector3d(10, 0, 0.5),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+
+        Vector3d backEye = new Vector3d(1, 1.5, -2.0);
+        assertTrue(src.signedDistance(backEye) < 0.0);
+
+        PortalGeometry backSrc = src.facing(backEye);
+        PortalGeometry backDst = dst.flipped();
+        assertTrue(backSrc.signedDistance(backEye) > 0.0);
+        assertEquals(-1.0, backSrc.normal().z, 1e-9);
+
+        Pose backCam = new Pose(backEye, new Quaterniond());
+        Pose virt = PortalCameraMath.virtualCamera(backSrc, backDst, backCam);
+        assertNotNull(virt, "背面观察经双面翻转后必须正常生成虚拟相机");
+        assertTrue(backDst.signedDistance(virt.position()) < 0.0,
+                "虚拟相机必须落在翻转后目标门背面，面向 -Z 出口前方");
+        assertEquals(3.0, virt.position().z, 1e-9);
+    }
 }

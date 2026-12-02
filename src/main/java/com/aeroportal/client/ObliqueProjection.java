@@ -171,6 +171,21 @@ public final class ObliqueProjection {
     }
 
     /**
+     * 近距离保护：当观察眼位到门平面的垂直距离 {@code dist} 小于 {@code forwardOffset}（如 {@code 0.56}）时，
+     * 动态收紧前推量至 {@code Math.min(forwardOffset, dist * 0.5)}，防止贴脸穿门前一瞬间
+     * 斜近裁剪面越过眼位导致门内画面被整块切空。
+     */
+    public static double safeForwardOffset(double forwardOffset, double perpendicularDistance) {
+        if (!(forwardOffset > 0.0) || !(perpendicularDistance > 0.0)
+                || !Double.isFinite(forwardOffset) || !Double.isFinite(perpendicularDistance)) {
+            return 0.0;
+        }
+        return perpendicularDistance < forwardOffset
+                ? Math.min(forwardOffset, perpendicularDistance * 0.5)
+                : forwardOffset;
+    }
+
+    /**
      * 计算目标侧出口门在视图空间下的斜裁剪平面方程 {@code n·p + d = 0}，
      * 并沿出口外法线前推 {@code forwardOffset} 格，彻底裁掉与出口平面共面或微突出
      * 门框内缘的黑曜石/门框方块（消除门内画面顶部的死黑边）。

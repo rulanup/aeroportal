@@ -22,6 +22,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ShaderInstance;
+import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
@@ -166,8 +167,8 @@ public final class PortalRenderHook {
     private static boolean reentrancySupported = true;
     /** 离屏传送门渲染帧缓冲（同视口大小，带深度缓冲）。 */
     private static final PortalRenderFrameBuffer PORTAL_FRAME_BUFFER = new PortalRenderFrameBuffer();
-    /** 门到相机的最小/最大渲染距离（方块）。下限贴近平面 0.02 配合深度钳制避免近距离闪断。 */
-    private static final double MIN_RENDER_DISTANCE = 0.02;
+    /** 门到相机的最小/最大渲染距离（方块）。极近平面（5mm）内才跳过，贴近穿门前后配合近距离偏移收紧照常渲染。 */
+    private static final double MIN_RENDER_DISTANCE = 0.005;
     private static final double MAX_RENDER_DISTANCE = 128.0;
     /**
      * 出口斜裁剪平面沿外法线前推的距离（格）。
@@ -271,6 +272,7 @@ public final class PortalRenderHook {
                 && minecraft.getDebugOverlay().showDebugScreen();
         int maxPortals = maxVisiblePortals();
         int drawn = 0;
+        Vector3d camVec = new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z);
         for (PortalLink link : links) {
             if (drawn >= maxPortals) {
                 break;
@@ -278,18 +280,23 @@ public final class PortalRenderHook {
             if (!link.dimA().equals(minecraft.level.dimension())) {
                 continue;
             }
-            PortalGeometry geometry = link.a().resolve(frames);
-            double signedDistance = geometry.signedDistance(
-                    new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z));
-            // 仅在背面或紧贴平面（< 0.02 格）时跳过；近距离（< 0.25 格）配合深度钳制照常渲染
-            if (signedDistance < MIN_RENDER_DISTANCE) {
+            PortalGeometry rawGeometry = link.a().resolve(frames);
+            double signedDistance = rawGeometry.signedDistance(camVec);
+            // 双面自适应：正反两侧均可渲染；仅当眼位几乎精确落在零厚度平面内（< 5mm）时跳过
+            if (Math.abs(signedDistance) < MIN_RENDER_DISTANCE) {
                 continue;
             }
+            Vector3d center = new Vector3d(rawGeometry.origin())
+                    .fma(rawGeometry.width() * 0.5, rawGeometry.axisW())
+                    .fma(rawGeometry.height() * 0.5, rawGeometry.axisH());
             // 距离过远的门不渲染：虚拟相机坐标会爆掉，软光栅会挂死
-            if (geometry.origin().distance(cameraPos.x, cameraPos.y, cameraPos.z) > MAX_RENDER_DISTANCE) {
+            if (center.distance(cameraPos.x, cameraPos.y, cameraPos.z) > MAX_RENDER_DISTANCE) {
                 continue;
             }
-            PortalGeometry mirror = link.b().resolve(frames);
+            boolean backSide = signedDistance < 0.0;
+            PortalGeometry geometry = backSide ? rawGeometry.flipped() : rawGeometry;
+            PortalGeometry rawMirror = link.b().resolve(frames);
+            PortalGeometry mirror = (rawMirror != null && backSide) ? rawMirror.flipped() : rawMirror;
             boolean sameDim = link.dimB().equals(minecraft.level.dimension());
             boolean useFbPortal = sameDim && fbPipelineReady;
 
@@ -603,10 +610,8 @@ public final class PortalRenderHook {
                     event.getCamera().getPosition().z);
             double distanceToPlane = Math.abs(portal.signedDistance(cameraPos));
 
-            // 较远时若门面完全落在主视锥外，直接跳过昂贵的离屏重入渲染；
-            // 近距离（< 0.5 格）不做视锥外剔除，防止贴近穿门时被边缘裁剪造成闪断。
-            if (distanceToPlane >= 0.5 && event.getFrustum() != null
-                    && !event.getFrustum().isVisible(portalBoundingBox(portal).inflate(0.25))) {
+            // 近平面边界与贴脸保护：距门较近或相机保护盒与门框相交时禁止主视锥提前剔除，防止 rendered=0
+            if (shouldCullByMainFrustum(portal, cameraPos, event.getFrustum())) {
                 return false;
             }
 
@@ -647,18 +652,21 @@ public final class PortalRenderHook {
                     PortalCameraOrientation.yawPitchFromForward(virtualRotation);
             Vector3d forward = virtual.rotate(new Vector3d(0, 0, -1));
 
-            lastCamera = String.format(
-                    "pos=(%.2f,%.2f,%.2f) yaw=%.2f pitch=%.2f roll=%.2f fwd=(%.2f,%.2f,%.2f)",
-                    virtual.position().x, virtual.position().y, virtual.position().z,
-                    angles.yaw(), angles.pitch(), angles.roll(),
-                    forward.x, forward.y, forward.z);
-            // 诊断快照：源门/目标门几何 + 虚拟相机完整姿态（含 fov，用主投影反解）
-            probeSource = portal;
-            probeDestination = mirrorTarget;
-            // 离屏通道真正使用的虚拟相机坐标：网格归属判定必须用它，不能用主相机
-            probeVirtualCameraPos = new Vector3d(virtual.position());
-            probeVirtualCamera = PortalRenderDebug.camera(virtual.position(),
-                    angles.yaw(), angles.pitch(), angles.roll(), fovDegrees(savedProjection));
+            boolean isOuterDepth = renderDepth == 1;
+            if (isOuterDepth) {
+                lastCamera = String.format(
+                        "pos=(%.2f,%.2f,%.2f) yaw=%.2f pitch=%.2f roll=%.2f fwd=(%.2f,%.2f,%.2f)",
+                        virtual.position().x, virtual.position().y, virtual.position().z,
+                        angles.yaw(), angles.pitch(), angles.roll(),
+                        forward.x, forward.y, forward.z);
+                // 诊断快照：源门/目标门几何 + 虚拟相机完整姿态（含 fov，用主投影反解）
+                probeSource = portal;
+                probeDestination = mirrorTarget;
+                // 离屏通道真正使用的虚拟相机坐标：网格归属判定必须用它，不能用主相机
+                probeVirtualCameraPos = new Vector3d(virtual.position());
+                probeVirtualCamera = PortalRenderDebug.camera(virtual.position(),
+                        angles.yaw(), angles.pitch(), angles.roll(), fovDegrees(savedProjection));
+            }
 
             // ghost entity：Camera 的 setPosition/setRotation 是 protected，setup() 是唯一公开入口。
             // 它负责把 level/entity/initialized 等字段按原版语义建起来；姿态随后由
@@ -690,35 +698,36 @@ public final class PortalRenderHook {
                 // 反射失败时相机对象只剩 yaw/pitch，但画面本身不该跟着歪。
                 Quaternionf viewRotation = new Quaternionf(virtualRotation).conjugate();
                 Matrix4f view = PortalCameraOrientation.viewMatrix(virtualRotation);
-                Matrix4f baseProjection = new Matrix4f(savedProjection);
+                // 嵌套门（renderDepth > 1）继承最外层的未斜裁剪标准对称投影矩阵，防止把外层的斜裁剪投影传进内层视锥构造
+                Matrix4f inheritedBase = PortalRenderContext.standardProjection();
+                Matrix4f baseProjection = inheritedBase != null ? inheritedBase : new Matrix4f(savedProjection);
                 if (!PortalFrustumGuard.isFiniteMatrix(view) || !PortalFrustumGuard.isFiniteMatrix(baseProjection)) {
                     return false;
                 }
                 // 视锥与斜裁剪面的原点取**实际**写进相机的位置：三者不一致就会裁错。
                 Vec3 eye = camera.getPosition();
                 Vector3d renderEye = new Vector3d(eye.x, eye.y, eye.z);
-                // 诊断快照：离屏通道视锥的真实基准点（prepareCullFrustum 用的就是这个点）
-                probeFrustumOrigin = String.format(java.util.Locale.ROOT, "(%.3f,%.3f,%.3f)",
-                        eye.x, eye.y, eye.z);
-                probeSectionUpdateCalled = false;
-                probeFrustumApplied = false;
-                probeApplyFrustumBlocked = false;
+                if (isOuterDepth) {
+                    // 诊断快照：离屏通道视锥的真实基准点（prepareCullFrustum 用的就是这个点）
+                    probeFrustumOrigin = String.format(java.util.Locale.ROOT, "(%.3f,%.3f,%.3f)",
+                            eye.x, eye.y, eye.z);
+                    probeSectionUpdateCalled = false;
+                    probeFrustumApplied = false;
+                    probeApplyFrustumBlocked = false;
+                }
                 // 单变量验证：系统属性 -Daeroportal.oblique=false 时关闭斜裁剪
                 boolean useOblique = !"false".equals(System.getProperty("aeroportal.oblique"));
                 Matrix4f projection = useOblique
-                        ? obliqueProjection(savedProjection, mirrorTarget, renderEye, viewRotation)
+                        ? obliqueProjection(baseProjection, mirrorTarget, renderEye, viewRotation, isOuterDepth)
                         : new Matrix4f(baseProjection);
                 if (!PortalFrustumGuard.isFiniteMatrix(projection)) {
                     projection = new Matrix4f(baseProjection);
                 }
-                // 远平面诊断：farScale 是"斜裁剪把远平面推远了多少"的直接量，
-                // z_ndc 是"沿视线多远开始被裁"的直接量。两者配合能把"远景缺口"
-                // 归因到具体环节，而不是继续猜是视锥还是编译。
-                // 未启用斜裁剪时不能读 lastFarScale：它是"上一次调用"的残留值，
-                // 会让读数看起来像"缩放了"，而实际根本没改投影矩阵。
-                probeFarScale = useOblique ? ObliqueProjection.lastFarScale : 1.0;
-                probeZndc20 = clipZ(projection, view, renderEye, forward, 20.0);
-                probeZndc65 = clipZ(projection, view, renderEye, forward, 65.0);
+                if (isOuterDepth) {
+                    probeFarScale = useOblique ? ObliqueProjection.lastFarScale : 1.0;
+                    probeZndc20 = clipZ(projection, view, renderEye, forward, 20.0);
+                    probeZndc65 = clipZ(projection, view, renderEye, forward, 65.0);
+                }
 
                 PortalMinecraftAccess minecraftAccess = (PortalMinecraftAccess) minecraft;
                 RenderTarget oldMainTarget = minecraftAccess.aeroportal$getMainRenderTarget();
@@ -742,15 +751,20 @@ public final class PortalRenderHook {
                 GlStateManager._clearDepth(1.0);
                 GlStateManager._clear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX);
 
+                Frustum standardFrustum = new Frustum(view, baseProjection);
+                standardFrustum.prepare(eye.x, eye.y, eye.z);
                 minecraft.levelRenderer.prepareCullFrustum(eye, view, baseProjection);
-                PortalRenderContext.push(portal, mirrorTarget, eye);
+                PortalRenderContext.push(portal, mirrorTarget, eye, standardFrustum, baseProjection);
                 // 显式按虚拟视锥重建离屏区段列表：不依赖 SectionOcclusionGraph 的连通扩散。
                 // 两扇门相距较远时，目标侧区段不在主相机的扩散链上，靠原版那张图一个都收不到。
                 // 收集后立即将完整列表快照存入 SectionListLock，确保 setupRender/renderSectionLayer 期间不被篡改。
                 if (levelRendererState != null) {
-                    probeCollectedSections = levelRendererState.aeroportal$collectPortalSections();
-                    if (probeCollectedSections >= 0) {
-                        probeFrustumApplied = true;
+                    int collected = levelRendererState.aeroportal$collectPortalSections();
+                    if (isOuterDepth) {
+                        probeCollectedSections = collected;
+                        if (collected >= 0) {
+                            probeFrustumApplied = true;
+                        }
                     }
                 }
 
@@ -883,11 +897,36 @@ public final class PortalRenderHook {
     }
 
     /**
-     * 斜近裁剪面：把近平面换成目标门的平面，并沿出口外法线略微前推 {@link #OBLIQUE_CLIP_FORWARD_OFFSET}，
+     * 主视锥门框剔除判据（供单测与渲染主路径共用）。
+     *
+     * <p>贴近门平面（&lt; 1.5 格）或相机 1 格保护盒与膨胀门框相交时禁止剔除，
+     * 避免近平面相交或大斜视角下把整扇门错判为不可见（{@code rendered=0}）。
+     */
+    static boolean shouldCullByMainFrustum(PortalGeometry portal, Vector3d cameraPos, Frustum frustum) {
+        if (portal == null || cameraPos == null || frustum == null) {
+            return false;
+        }
+        double distanceToPlane = Math.abs(portal.signedDistance(cameraPos));
+        if (distanceToPlane < 1.5) {
+            return false;
+        }
+        AABB portalBox = portalBoundingBox(portal).inflate(1.0);
+        AABB cameraBox = new AABB(
+                cameraPos.x - 1.0, cameraPos.y - 1.0, cameraPos.z - 1.0,
+                cameraPos.x + 1.0, cameraPos.y + 1.0, cameraPos.z + 1.0);
+        if (portalBox.intersects(cameraBox)) {
+            return false;
+        }
+        return !frustum.isVisible(portalBox);
+    }
+
+    /**
+     * 斜近裁剪面：把近平面换成目标门的平面，并沿出口外法线略微前推（受近距离保护约束），
      * 只保留门"前方"那一侧（彻底裁掉目的地门框自身的黑曜石方块）。
      */
     private static Matrix4f obliqueProjection(Matrix4f baseProjection, PortalGeometry destination,
-                                              Vector3d cameraEye, Quaternionf viewRotation) {
+                                              Vector3d cameraEye, Quaternionf viewRotation,
+                                              boolean recordProbe) {
         Matrix4f projection = new Matrix4f(baseProjection);
         lastObliqueApplied = false;
         // 提前复位：下面有几条 return 分支根本不调用 applyIfPossible，
@@ -896,11 +935,15 @@ public final class PortalRenderHook {
         if (destination == null) {
             return projection;
         }
+        double dist = Math.abs(destination.signedDistance(cameraEye));
+        double effectiveOffset = ObliqueProjection.safeForwardOffset(OBLIQUE_CLIP_FORWARD_OFFSET, dist);
         Vector4f plane = ObliqueProjection.destinationClipPlane(
-                destination, cameraEye, viewRotation, OBLIQUE_CLIP_FORWARD_OFFSET);
-        // 诊断快照：内裁剪平面方程与前推量（即便后面 apply 失败，也要能看到"本来要用的平面"）
-        probeClipPlane = PortalRenderDebug.plane(plane);
-        probeClipOffset = OBLIQUE_CLIP_FORWARD_OFFSET;
+                destination, cameraEye, viewRotation, effectiveOffset);
+        // 诊断快照：内裁剪平面方程与实际前推量（即便后面 apply 失败，也要能看到"本来要用的平面"）
+        if (recordProbe) {
+            probeClipPlane = PortalRenderDebug.plane(plane);
+            probeClipOffset = effectiveOffset;
+        }
         if (plane == null) {
             return projection;
         }
