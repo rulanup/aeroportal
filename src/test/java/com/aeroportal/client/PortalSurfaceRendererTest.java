@@ -197,4 +197,51 @@ class PortalSurfaceRendererTest {
             assertVectorEquals(new Vector3d(g.width() + margin, g.height() + margin, 0.0), g.toLocal(expanded[2]));
         }
     }
+
+    /**
+     * 源侧门框外框裁剪：门面必须沿法向朝观察者前移到门框前表面内侧。
+     *
+     * <p>两条建门路径给出两种平面位置，判据必须分别成立：
+     * <ul>
+     *   <li>黑曜石门框扫描器：门面在 1 格厚方块层正中心（半整数坐标）→ 前移 0.5 - ε；</li>
+     *   <li>两角点门框路径：门面在方块边界（整数坐标）→ 不前移（前移会让门洞看起来变大）。</li>
+     * </ul>
+     */
+    @Test
+    void testApertureCapOffsetDependsOnWhereTheFrameSits() {
+        PortalGeometry centered = new PortalGeometry(new Vector3d(0, 0, 5.5),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        assertEquals(0.5 - PortalSurfaceRenderer.APERTURE_CAP_EPSILON,
+                PortalSurfaceRenderer.apertureCapOffset(centered), EPS,
+                "门框跨平面 ±0.5 时，门面要前移到门框前表面内侧");
+
+        PortalGeometry boundary = new PortalGeometry(new Vector3d(0, 0, 5.0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        assertEquals(0.0, PortalSurfaceRenderer.apertureCapOffset(boundary), EPS,
+                "门框整体在背面时不需要前移");
+    }
+
+    /** 前移只改深度与覆盖，不改画面内容：四角必须整体平移同样的量，形状与面积不变。 */
+    @Test
+    void testOffsetQuadIsAPureTranslationAlongTheNormal() {
+        PortalGeometry g = new PortalGeometry(new Vector3d(0, 0, 5.5),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        double offset = PortalSurfaceRenderer.apertureCapOffset(g);
+        assertTrue(offset > 0.4, "前提：这一扇门属于居中门框，前移量应当接近 0.5");
+
+        Vector3d[] flat = PortalSurfaceRenderer.quadCornersWithMargin(g, 0.0);
+        Vector3d[] lifted = PortalSurfaceRenderer.quadCornersWithMarginAndOffset(g, 0.0, offset);
+
+        assertEquals(flat.length, lifted.length);
+        for (int i = 0; i < flat.length; i++) {
+            assertVectorEquals(new Vector3d(flat[i]).fma(offset, g.normal()), lifted[i]);
+        }
+        // 形状不变：面积与绕序法向都必须与未前移时一致
+        assertEquals(quadArea(flat), quadArea(lifted), EPS);
+        assertVectorEquals(windingNormal(flat), windingNormal(lifted));
+        // 前移后每个角点到门平面的有符号距离都等于 offset
+        for (Vector3d corner : lifted) {
+            assertEquals(offset, g.signedDistance(corner), EPS);
+        }
+    }
 }

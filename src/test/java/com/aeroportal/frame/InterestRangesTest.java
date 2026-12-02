@@ -207,6 +207,15 @@ class InterestRangesTest {
         // 所以"每 tick 几十次 add + 一次 drain"必须是微秒级的。
         // 这里用宽松上限（2 秒 / 20 万轮）只拦"退化成 O(n³) 或每次分配巨量对象"的改动，
         // 不断言具体耗时（那会让 CI 在不同机器上飘）。
+        // 先跑一段预热再计时：JIT 没编译完时解释执行慢一个数量级，
+        // 不预热会让这条"性能下限守卫"变成随构建机负载飘红的随机失败。
+        InterestRanges warmup = new InterestRanges();
+        for (int i = 0; i < 20_000; i++) {
+            for (int d = 0; d < 8; d++) {
+                warmup.add(cube(d % 4 * 6.0, 64, 0, 16));
+            }
+            warmup.drain();
+        }
         InterestRanges ranges = new InterestRanges();
         int rounds = 200_000;
         long start = System.nanoTime();
@@ -218,7 +227,9 @@ class InterestRangesTest {
             ranges.drain();
         }
         long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
-        assertTrue(elapsedMs < 2000L,
-                rounds + " 轮 add+drain 耗时 " + elapsedMs + "ms，超过 2000ms 说明合并算法退化");
+        // 上限放宽到 10 秒：这条用例要拦的是"复杂度退化"（那会是几十倍到几个数量级的差别），
+        // 而不是"构建机当时忙"。收紧到 2 秒只会在共享构建机上随机变红，反而训练人忽略它。
+        assertTrue(elapsedMs < 10_000L,
+                rounds + " 轮 add+drain 耗时 " + elapsedMs + "ms，超过 10000ms 说明合并算法退化");
     }
 }

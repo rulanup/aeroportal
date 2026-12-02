@@ -51,6 +51,15 @@ public final class PortalSurfaceRenderer {
     /** 3D FBO 门面四边向门框实心内缘外扩 0.002 格，配合深度测试消除左右/上下漏天缝。 */
     public static final double PORTAL_QUAD_EDGE_MARGIN = 0.002;
 
+    /**
+     * 门面四边形沿法向朝观察者前移后，与门框前表面保留的深度余量（格）。
+     *
+     * <p>前移到门框前表面时两者共面，深度比较由光栅化误差决定，表现为门洞边缘闪烁的细线。
+     * 留 0.01 格（远小于一个方块像素）让门框稳赢那一条缝，同时把"门框前半格遮挡门面"
+     * 从 0.5 格压到 0.01 格——实机上就是从"阶梯状锯齿"变成看不见。
+     */
+    public static final double APERTURE_CAP_EPSILON = 0.01;
+
     /** 中线颜色：偏暖的黄色，与门面填充的冷色调错开，肉眼一眼能分出哪条是中线。 */
     private static final int CENTER_LINE_RGB = 0xFFD24A;
     private static final float CENTER_LINE_ALPHA = 0.85F;
@@ -144,7 +153,12 @@ public final class PortalSurfaceRenderer {
             }
             shader.apply();
 
-            Vector3d[] corners = quadCornersWithMargin(geometry, PORTAL_QUAD_EDGE_MARGIN);
+            // 源侧门框外框裁剪（对照 IP 的 FrontClipping#setupOuterClipping 思路）：
+            // 门面沿法向朝观察者前移到门框前表面内侧 0.01 格，让"越过门平面"的源侧框体
+            // 不再靠深度测试压住门面边缘。因为 FBO 按 gl_FragCoord 采样，前移只改变覆盖与
+            // 深度，不改变画面内容——所以这一改不会让门内景象错位。
+            Vector3d[] corners = quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN,
+                    apertureCapOffset(geometry));
             Tesselator tesselator = RenderSystem.renderThreadTesselator();
             BufferBuilder builder = tesselator.begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
             addRelativeVertex(builder, corners[0], cameraPos);
@@ -192,19 +206,74 @@ public final class PortalSurfaceRenderer {
      * 靠主帧缓冲深度测试遮住多余边缘，彻底消除光栅化子像素误差导致的左右漏天细缝。
      */
     public static Vector3d[] quadCornersWithMargin(PortalGeometry geometry, double margin) {
+        return quadCornersWithMarginAndOffset(geometry, margin, 0.0);
+    }
+
+    /**
+     * 同 {@link #quadCornersWithMargin}，但把整个四边形沿法向平移 {@code normalOffset} 格。
+     *
+     * <p>只用于 3D FBO 门面：把四边形挪到门框朝观察者那一侧的表面上（见 {@link #apertureCapOffset}）。
+     * 描边与中线路径必须保持 {@code normalOffset = 0}，否则线框会和门框脱开。
+     */
+    public static Vector3d[] quadCornersWithMarginAndOffset(PortalGeometry geometry, double margin,
+                                                            double normalOffset) {
         Vector3d origin = geometry.origin();
         Vector3d w = geometry.axisW();
         Vector3d h = geometry.axisH();
+        Vector3d lift = new Vector3d(geometry.normal()).mul(normalOffset);
         double u0 = -margin;
         double v0 = -margin;
         double u1 = geometry.width() + margin;
         double v1 = geometry.height() + margin;
         return new Vector3d[]{
-                new Vector3d(origin).fma(u0, w).fma(v0, h),
-                new Vector3d(origin).fma(u1, w).fma(v0, h),
-                new Vector3d(origin).fma(u1, w).fma(v1, h),
-                new Vector3d(origin).fma(u0, w).fma(v1, h)
+                new Vector3d(origin).fma(u0, w).fma(v0, h).add(lift),
+                new Vector3d(origin).fma(u1, w).fma(v0, h).add(lift),
+                new Vector3d(origin).fma(u1, w).fma(v1, h).add(lift),
+                new Vector3d(origin).fma(u0, w).fma(v1, h).add(lift)
         };
+    }
+
+    /**
+     * 门面四边形朝观察者一侧的平移量（格）。
+     *
+     * <p>取值来自门框方块与门平面的相对位置，不是调出来的：
+     * <ul>
+     *   <li>{@code ObsidianFrameScanner} 把门面放在 1 格厚黑曜石层的<b>正中心</b>，
+     *       门框方块跨平面两侧各 0.5 格 —— 朝观察者的那半格就是"阶梯锯齿"的遮挡来源。
+     *       此时前移到 {@code 0.5 - APERTURE_CAP_EPSILON}；</li>
+     *   <li>{@code PortalFrameBlock} 把门面放在方块<b>边界</b>，门框整体在背面，
+     *       门面本来就贴着门框表面，不需要前移（前移反而会让门洞看起来变大）。</li>
+     * </ul>
+     * 判定用 {@link PortalRenderDebug#frameHalfThickness}：它只看门面坐标沿法向轴是
+     * 半整数还是整数，是纯函数、可单测。
+     */
+    public static double apertureCapOffset(PortalGeometry geometry) {
+        double half = PortalRenderDebug.frameHalfThickness(geometry);
+        if (half <= 0.0) {
+            return 0.0;
+        }
+        return half - APERTURE_CAP_EPSILON;
+    }
+
+    /**
+     * 画一块**不透明**门面（无中线、无半透明色调）。
+     *
+     * <p>给"递归到顶不再重入"的嵌套门做天空/雾色底面用：那时没有离屏画面可采样，
+     * 又不能让门洞里留一个纯黑矩形。用 {@link RenderType#debugQuads()} 是因为它不需要
+     * 纹理与光照，颜色完全由顶点给出——正是"用雾色填一块面"需要的东西。
+     */
+    public static void renderOpaque(MultiBufferSource.BufferSource buffers, PoseStack poseStack,
+                                    PortalGeometry geometry, int argb) {
+        if (geometry == null) {
+            return;
+        }
+        Matrix4f matrix = poseStack.last().pose();
+        VertexConsumer consumer = buffers.getBuffer(RenderType.debugQuads());
+        int opaque = withAlpha(argb, 1.0F);
+        drawQuad(consumer, matrix,
+                quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN, apertureCapOffset(geometry)),
+                geometry.normal(), opaque);
+        buffers.endBatch(RenderType.debugQuads());
     }
 
     /** 中线四角：沿门面中心竖着一条细长四边形，绕序与 {@link #quadCorners} 相同（便于共用同一份法向）。 */

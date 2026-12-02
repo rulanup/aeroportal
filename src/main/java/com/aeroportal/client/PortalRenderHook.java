@@ -85,6 +85,36 @@ public final class PortalRenderHook {
 
     /** 当前重入深度：nestedRenderDepth 控制「门里看门」能画几层。 */
     private static int renderDepth;
+
+    // ------------------------------------------------------------------
+    // 单帧诊断探针状态（只读消费方是 PortalRenderDebugLogger）
+    // ------------------------------------------------------------------
+    /** 帧序号：快照里用来对齐"连续走动采样"的多次输出。 */
+    private static long frameCounter;
+    /** 本帧真正做了离屏透视的门数量。 */
+    private static int probeRenderedPortals;
+    /** 本帧因达到递归上限而跳过重入的嵌套门数量。 */
+    private static int probeNestedSkipped;
+    /** 嵌套回退填充模式（none / fog）。 */
+    private static String probeNestedFallback = "none";
+    private static PortalGeometry probeSource;
+    private static PortalGeometry probeDestination;
+    private static String probeVirtualCamera = "none";
+    private static String probeFrustumOrigin = "none";
+    private static String probeClipPlane = "none";
+    private static double probeClipOffset;
+    /**
+     * 区块可见性计数，由 {@code SectionOcclusionGraphMixin} 在离屏通道里写入。
+     *
+     * <p>这三个数是判断"门内孤岛蓝天"的关键证据：若 {@code inFrustum} 远小于
+     * {@code viewAreaSections}，说明虚拟视锥确实把目标世界剔掉了；若两者都正常却仍看不见，
+     * 说明问题在"区块没有被编译"或"目标区块根本没加载"，而不是视锥。
+     */
+    public static volatile int probeViewAreaSections;
+    public static volatile int probeSectionsInFrustum;
+    public static volatile int probeSectionsCompiled;
+    public static volatile boolean probeSectionUpdateCalled;
+    public static volatile boolean probeFrustumApplied;
     private static boolean reentrancySupported = true;
     /** 离屏传送门渲染帧缓冲（同视口大小，带深度缓冲）。 */
     private static final PortalRenderFrameBuffer PORTAL_FRAME_BUFFER = new PortalRenderFrameBuffer();
@@ -129,10 +159,10 @@ public final class PortalRenderHook {
         if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
             return;
         }
-        // 重入守卫：默认 nestedRenderDepth=1，只画一层；调大后门里能看见门
-        if (renderDepth >= nestedRenderDepth()) {
-            return;
-        }
+        // 重入守卫：默认 nestedRenderDepth=1，只画一层；调大后门里能看见门。
+        // 达到上限时**不再直接 return**：那样内层门面什么都不画，门洞里会留下一个
+        // 纯黑矩形（FBO 未写入的区域）。改为用目标维度的天空/雾色填一块不透明底面。
+        boolean depthLimit = renderDepth >= nestedRenderDepth();
         List<PortalLink> links = ClientPortalCache.links();
         lastLinkCount = links.size();
         if (links.isEmpty()) {
@@ -220,10 +250,23 @@ public final class PortalRenderHook {
             framesWithPortals++;
         }
 
+        if (depthLimit) {
+            // 递归到顶：门面不重入，改用天空/雾色底面，避免远处出现纯黑矩形
+            probeNestedSkipped = viewPortals.size();
+            probeNestedFallback = viewPortals.isEmpty() ? "none" : "fog";
+            drawNestedFallback(minecraft, event, viewPortals, cameraPos);
+            publishProbe(minecraft, event, cameraPos);
+            return;
+        }
+
         // 先用离屏 FBO + 深度测试 3D 门面渲染同维度透视画面，前景黑曜石柱与玩家实体自然遮挡门面
+        probeRenderedPortals = 0;
+        probeNestedSkipped = 0;
+        probeNestedFallback = "none";
         if (!viewPortals.isEmpty() && fbPipelineReady) {
             for (int i = 0; i < viewPortals.size(); i++) {
                 renderPortalView(minecraft, event, viewPortals.get(i), viewMirrors.get(i), fbShader);
+                probeRenderedPortals++;
             }
         }
 
@@ -251,6 +294,107 @@ public final class PortalRenderHook {
         for (int i = 0; i < crossDimLinks.size(); i++) {
             drawRemoteTerrainClipped(minecraft, event, crossDimAs.get(i), crossDimBs.get(i), crossDimLinks.get(i));
         }
+
+        publishProbe(minecraft, event, cameraPos);
+    }
+
+    /**
+     * 嵌套到顶时的门面底面：用目标维度的天空/雾色填一块不透明四边形。
+     *
+     * <p><b>为什么需要：</b>达到 {@code nestedRenderDepth} 之后不再重入离屏渲染，内层门面
+     * 就什么都不画——而它背后可能是未加载区块或 FBO 未写入的区域，远处看起来就是一个
+     * 纯黑矩形。填成雾色之后它读起来是"门通向很远的地方"，而不是"一个坏掉的洞"。
+     *
+     * <p>雾色取自 {@code RenderSystem.getShaderFogColor()}，也就是这一帧雾真正用的颜色，
+     * 所以底面与门内远处的地形自然过渡，不需要再猜一个常量。
+     */
+    private static void drawNestedFallback(Minecraft minecraft, RenderLevelStageEvent event,
+                                           List<PortalGeometry> portals, Vec3 cameraPos) {
+        if (portals.isEmpty()) {
+            return;
+        }
+        float[] fog = RenderSystem.getShaderFogColor();
+        int argb = 0xFF000000
+                | (Math.round(fog[0] * 255.0F) << 16)
+                | (Math.round(fog[1] * 255.0F) << 8)
+                | Math.round(fog[2] * 255.0F);
+        PoseStack poseStack = event.getPoseStack();
+        MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
+        poseStack.pushPose();
+        poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
+        for (PortalGeometry geometry : portals) {
+            PortalSurfaceRenderer.renderOpaque(buffers, poseStack, geometry, argb);
+        }
+        poseStack.popPose();
+    }
+
+    /**
+     * 组装并提交本帧诊断快照。
+     *
+     * <p>只有 {@link PortalRenderDebugLogger} 决定"写不写"（dump 请求 / 配置开关 + 1 秒限频），
+     * 这里无条件组装——组装本身是几次字符串格式化，代价可以忽略，而把它放在
+     * {@code publish} 里判断会让"本帧有没有门"这个前提条件散落到两处。
+     */
+    private static void publishProbe(Minecraft minecraft, RenderLevelStageEvent event, Vec3 cameraPos) {
+        // 只在最外层（主画面）提交快照：离屏通道是重入的，一帧会进来好几次，
+        // 每次都写就会让"帧"这个字段变成"通道数"，而且真正想看的
+        // "这一帧最终生效的那次离屏渲染"会被后一次覆盖。
+        // 区块可见性计数由 mixin 在离屏通道里写入，主画面通道不碰它们，
+        // 所以这里读到的是本帧最后一次离屏渲染的结果。
+        if (renderDepth != 0) {
+            return;
+        }
+        frameCounter++;
+        Camera main = event.getCamera();
+        double mainFov = fovDegrees(event.getProjectionMatrix());
+        String mainCamera = PortalRenderDebug.camera(
+                new Vector3d(main.getPosition().x, main.getPosition().y, main.getPosition().z),
+                main.getYRot(), main.getXRot(), main.getRoll(), mainFov);
+
+        int loadedChunks = 0;
+        int viewAreaSections = probeViewAreaSections;
+        try {
+            if (minecraft.level != null) {
+                loadedChunks = minecraft.level.getChunkSource().getLoadedChunksCount();
+            }
+        } catch (Throwable ignored) {
+            // 某些实现不提供该计数；诊断字段缺失不影响主流程
+        }
+
+        double occluders = probeSource == null ? 0.0 : PortalRenderDebug.frameHalfThickness(probeSource);
+        PortalRenderDebug snapshot = new PortalRenderDebug(
+                frameCounter,
+                renderDepth,
+                probeRenderedPortals,
+                probeNestedSkipped,
+                probeNestedFallback,
+                PortalRenderDebug.geometry(probeSource),
+                PortalRenderDebug.geometry(probeDestination),
+                mainCamera,
+                probeVirtualCamera,
+                lastPoseExact,
+                probeFrustumOrigin,
+                loadedChunks,
+                viewAreaSections,
+                probeSectionsInFrustum,
+                probeSectionsCompiled,
+                probeSectionUpdateCalled,
+                probeFrustumApplied,
+                lastObliqueApplied,
+                probeClipPlane,
+                probeClipOffset,
+                occluders > 0.0,
+                (int) Math.round(occluders * 2.0),
+                lastFailure == null ? "" : "lastFailure=" + lastFailure);
+        PortalRenderDebugLogger.publish(snapshot);
+    }
+
+    /** 从投影矩阵反解垂直视场角（度）。矩阵里可能含 bob/hurt 变换，作为诊断量足够。 */
+    static double fovDegrees(Matrix4f projection) {
+        if (projection == null || Math.abs(projection.m11()) < 1e-9f) {
+            return 0.0;
+        }
+        return Math.toDegrees(2.0 * Math.atan(1.0 / Math.abs(projection.m11())));
     }
 
     /**
@@ -385,6 +529,11 @@ public final class PortalRenderHook {
                     virtual.position().x, virtual.position().y, virtual.position().z,
                     angles.yaw(), angles.pitch(), angles.roll(),
                     forward.x, forward.y, forward.z);
+            // 诊断快照：源门/目标门几何 + 虚拟相机完整姿态（含 fov，用主投影反解）
+            probeSource = portal;
+            probeDestination = mirrorTarget;
+            probeVirtualCamera = PortalRenderDebug.camera(virtual.position(),
+                    angles.yaw(), angles.pitch(), angles.roll(), fovDegrees(savedProjection));
 
             // ghost entity：Camera 的 setPosition/setRotation 是 protected，setup() 是唯一公开入口。
             // 它负责把 level/entity/initialized 等字段按原版语义建起来；姿态随后由
@@ -423,6 +572,11 @@ public final class PortalRenderHook {
                 // 视锥与斜裁剪面的原点取**实际**写进相机的位置：三者不一致就会裁错。
                 Vec3 eye = camera.getPosition();
                 Vector3d renderEye = new Vector3d(eye.x, eye.y, eye.z);
+                // 诊断快照：离屏通道视锥的真实基准点（prepareCullFrustum 用的就是这个点）
+                probeFrustumOrigin = String.format(java.util.Locale.ROOT, "(%.3f,%.3f,%.3f)",
+                        eye.x, eye.y, eye.z);
+                probeSectionUpdateCalled = false;
+                probeFrustumApplied = false;
                 // 单变量验证：系统属性 -Daeroportal.oblique=false 时关闭斜裁剪
                 boolean useOblique = !"false".equals(System.getProperty("aeroportal.oblique"));
                 Matrix4f projection = useOblique
@@ -532,6 +686,9 @@ public final class PortalRenderHook {
         }
         Vector4f plane = ObliqueProjection.destinationClipPlane(
                 destination, cameraEye, viewRotation, OBLIQUE_CLIP_FORWARD_OFFSET);
+        // 诊断快照：内裁剪平面方程与前推量（即便后面 apply 失败，也要能看到"本来要用的平面"）
+        probeClipPlane = PortalRenderDebug.plane(plane);
+        probeClipOffset = OBLIQUE_CLIP_FORWARD_OFFSET;
         if (plane == null) {
             return projection;
         }

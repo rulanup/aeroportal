@@ -17,6 +17,7 @@ public final class AeroPortalsConfig {
     public static final ModConfigSpec.IntValue NESTED_RENDER_DEPTH;
     public static final ModConfigSpec.IntValue TELEPORT_COOLDOWN_TICKS;
     public static final ModConfigSpec.BooleanValue PORTAL_FACE_PARTICLES;
+    public static final ModConfigSpec.BooleanValue DEBUG_RENDER_LOG;
 
     static {
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
@@ -56,6 +57,13 @@ public final class AeroPortalsConfig {
                         "门面里不该有紫红色粒子遮挡透视画面。",
                         "打开后每 2 tick 按门面积在门面上撒 ParticleTypes.PORTAL，会明显挡住门内视野。")
                 .define("portalFaceParticles", false);
+        DEBUG_RENDER_LOG = builder
+                .comment("Write one render diagnostic snapshot per second to logs/aeroportal-render-debug.log.",
+                        "读取方：客户端 PortalRenderDebugLogger#autoLogEnabled。服务端零引用。",
+                        "默认 false：诊断日志是排查工具，不是常开功能——它会持续写盘。",
+                        "打开后最多 1 次/秒（限频常量 AUTO_INTERVAL_MS）；",
+                        "单次抓帧请用 /aeroportal debug dump，它只写下一帧。")
+                .define("debugRenderLog", false);
         builder.pop();
         SPEC = builder.build();
     }

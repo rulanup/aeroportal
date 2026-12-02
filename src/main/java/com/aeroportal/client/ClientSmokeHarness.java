@@ -220,6 +220,12 @@ public final class ClientSmokeHarness {
             return;
         }
         if (poseCaptureTick < POSE_CAPTURE_SETTLE_TICKS) {
+            // 留证阶段顺手抓一份渲染诊断快照：CI 会把 run/logs/** 上传成 artifact，
+            // 于是"这一帧的离屏视锥剔掉了多少区段、有多少区段已编译、斜裁剪/外框裁剪是否生效"
+            // 都变成了可读的数字，而不是只能靠看截图猜。
+            if (poseCaptureTick == POSE_CAPTURE_SETTLE_TICKS - 1) {
+                PortalRenderDebugLogger.requestDump();
+            }
             return;
         }
         try {

@@ -50,6 +50,7 @@ public abstract class SectionOcclusionGraphMixin {
         if (!PortalRenderHook.isRenderingPortalView()) {
             return;
         }
+        PortalRenderHook.probeSectionUpdateCalled = true;
         aeroportal$collectFromViewArea(frustum, camera != null ? camera.getPosition() : null, visibleSections);
         ci.cancel();
     }
@@ -60,6 +61,7 @@ public abstract class SectionOcclusionGraphMixin {
         if (!PortalRenderHook.isRenderingPortalView()) {
             return;
         }
+        PortalRenderHook.probeFrustumApplied = true;
         aeroportal$collectFromViewArea(frustum, null, visibleSections);
         ci.cancel();
     }
@@ -68,13 +70,31 @@ public abstract class SectionOcclusionGraphMixin {
                                                 List<SectionRenderDispatcher.RenderSection> visibleSections) {
         visibleSections.clear();
         if (this.viewArea == null || this.viewArea.sections == null || frustum == null) {
+            PortalRenderHook.probeViewAreaSections = 0;
+            PortalRenderHook.probeSectionsInFrustum = 0;
+            PortalRenderHook.probeSectionsCompiled = 0;
             return;
         }
+        int total = 0;
+        int compiled = 0;
         for (SectionRenderDispatcher.RenderSection section : this.viewArea.sections) {
-            if (section != null && frustum.isVisible(section.getBoundingBox())) {
+            if (section == null) {
+                continue;
+            }
+            total++;
+            if (frustum.isVisible(section.getBoundingBox())) {
                 visibleSections.add(section);
+                // 已经编译过网格的区段才会真的出现在画面上；未编译的会被
+                // LevelRenderer#renderSectionLayer 按 getCompiled().isEmpty(layer) 跳过。
+                // 这个计数是区分"被视锥剔掉"与"从来没编译过"的唯一直接证据。
+                if (!section.isDirty()) {
+                    compiled++;
+                }
             }
         }
+        PortalRenderHook.probeViewAreaSections = total;
+        PortalRenderHook.probeSectionsInFrustum = visibleSections.size();
+        PortalRenderHook.probeSectionsCompiled = compiled;
         if (camPos != null && visibleSections.size() > 1) {
             final double cx = camPos.x;
             final double cy = camPos.y;
