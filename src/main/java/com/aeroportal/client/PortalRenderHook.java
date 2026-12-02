@@ -161,6 +161,8 @@ public final class PortalRenderHook {
     public static volatile int probeDrawableSections = -1;
     /** 绘制期采样：可绘制区段的包围盒中心（世界坐标；无可绘制区段时为 none）。 */
     public static volatile String probeDrawnCenter = "none";
+    /** 本次离屏通道是否拦住了原版 {@code applyFrustum} 的清空（{@link SectionListLock}）。 */
+    public static volatile boolean probeApplyFrustumBlocked;
     private static boolean reentrancySupported = true;
     /** 离屏传送门渲染帧缓冲（同视口大小，带深度缓冲）。 */
     private static final PortalRenderFrameBuffer PORTAL_FRAME_BUFFER = new PortalRenderFrameBuffer();
@@ -452,6 +454,7 @@ public final class PortalRenderHook {
                 probeVisibleAtDraw,
                 probeDrawableSections,
                 probeDrawnCenter,
+                probeApplyFrustumBlocked,
                 "collected=" + probeCollectedSections
                         + (lastFailure == null ? "" : " lastFailure=" + lastFailure));
         PortalRenderDebugLogger.publish(snapshot);
@@ -648,6 +651,7 @@ public final class PortalRenderHook {
                         eye.x, eye.y, eye.z);
                 probeSectionUpdateCalled = false;
                 probeFrustumApplied = false;
+                probeApplyFrustumBlocked = false;
                 // 单变量验证：系统属性 -Daeroportal.oblique=false 时关闭斜裁剪
                 boolean useOblique = !"false".equals(System.getProperty("aeroportal.oblique"));
                 Matrix4f projection = useOblique

@@ -78,6 +78,8 @@ public record PortalRenderDebug(
         int drawnSections,
         /** 绘制期：可绘制区段的包围盒中心（世界坐标；无则 none）。 */
         String drawnCenter,
+        /** 本次离屏通道是否拦住了原版 {@code applyFrustum} 对 visibleSections 的清空重填。 */
+        boolean applyFrustumBlocked,
         String note) {
 
     private static final double EPS = 1e-9;
@@ -164,7 +166,8 @@ public record PortalRenderDebug(
                 .append(" drawable=").append(sectionsDrawable).append('\n');
         sb.append("  draw:        visibleAtDraw=").append(visibleAtDraw)
                 .append(" drawn=").append(drawnSections)
-                .append(" center=").append(drawnCenter).append('\n');
+                .append(" center=").append(drawnCenter)
+                .append(" applyFrustumBlocked=").append(applyFrustumBlocked).append('\n');
         sb.append("  oblique:     applied=").append(obliqueApplied)
                 .append(" plane(").append(clipPlane).append(')')
                 .append(" forwardOffset=").append(String.format(Locale.ROOT, "%.2f", clipForwardOffset))

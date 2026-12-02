@@ -2,6 +2,7 @@ package com.aeroportal.mixin.client;
 
 import com.aeroportal.client.PortalLevelRendererState;
 import com.aeroportal.client.PortalRenderHook;
+import com.aeroportal.client.SectionListLock;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.util.ArrayList;
 import java.util.Locale;
@@ -132,6 +133,28 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
     }
 
     /**
+     * 锁住离屏通道已收集的 {@code visibleSections}，禁止原版 {@code applyFrustum} 清空重填。
+     *
+     * <p><b>为什么必须拦：</b>{@code setupRender} 里那条分支是
+     * {@code consumeFrustumUpdate() || 旋转档位变化}。我们把 {@code consumeFrustumUpdate} 强制成
+     * false，但旋转档位比较的是<b>虚拟相机</b>与上一帧缓存的档位——主画面刚写过缓存，
+     * 虚拟相机朝向必然不同，于是这条分支在离屏通道里<b>每帧都触发</b>：
+     * {@code applyFrustum} 先 {@code visibleSections.clear()}，再用 {@code offsetFrustum(...)}
+     * 这份**拷贝**视锥重填。真机实测：收集到 1590 个区段，绘制期只剩 16 个，门内只剩孤岛。
+     *
+     * <p>收集用的视锥就是这一帧要画的那个视锥，重填既无必要，又会用另一个视锥把列表换成另一个
+     * 结果。收集数为 0 时不拦（让原版逻辑兜底），判据见 {@link SectionListLock}。
+     */
+    @Inject(method = "applyFrustum", at = @At("HEAD"), cancellable = true)
+    private void aeroportal$lockVisibleSections(Frustum frustum, CallbackInfo ci) {
+        if (SectionListLock.shouldSkipApplyFrustum(
+                PortalRenderHook.isRenderingPortalView(), PortalRenderHook.probeSectionsInFrustum)) {
+            PortalRenderHook.probeApplyFrustumBlocked = true;
+            ci.cancel();
+        }
+    }
+
+    /**
      * 绘制期采样：离屏通道把实体层真正提交给 GPU 的那一刻，数一次"到底画了几个区段"。
      *
      * <p><b>为什么必须在这里数，而不是在收集区段时数：</b>收集期能拿到的只有
@@ -150,6 +173,12 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
                                                   CallbackInfo ci) {
         if (!PortalRenderHook.isRenderingPortalView() || type != RenderType.solid()) {
             return;
+        }
+        // 兜底：锁之外若还有别的路径动过列表（原版新增分支、别的模组 mixin），
+        // 这里按虚拟视锥重填，保证 visibleAtDraw == inFrustum 这条不变式。
+        if (SectionListLock.needsRefill(PortalRenderHook.isRenderingPortalView(),
+                PortalRenderHook.probeSectionsInFrustum, this.visibleSections.size())) {
+            aeroportal$collectPortalSections();
         }
         PortalRenderHook.probeVisibleAtDraw = this.visibleSections.size();
         int drawable = 0;

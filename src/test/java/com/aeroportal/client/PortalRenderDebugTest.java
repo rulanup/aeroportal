@@ -38,6 +38,7 @@ class PortalRenderDebugTest {
                 true, 0.42, 0.9134, 1.0027,
                 "sodium=absent embeddium=absent",
                 168, 180, 12, "(120.0,70.0,-340.0)",
+                true,
                 "lastFailure=null");
     }
 
@@ -50,7 +51,7 @@ class PortalRenderDebugTest {
                 "source:", "destination:", "mainCamera:", "virtualCam:", "poseExact=",
                 "frustum:", "origin=", "loadedChunks=", "viewAreaSections=", "inFrustum=",
                 "compiled=", "drawable=", "sectionUpdate=", "frustumApplied=", "virtualCamInside=",
-                "draw:", "visibleAtDraw=", "drawn=", "center=",
+                "draw:", "visibleAtDraw=", "drawn=", "center=", "applyFrustumBlocked=",
                 "oblique:", "applied=", "plane(", "forwardOffset=", "farScale=", "zNdc20=", "zNdc65=",
                 "env:", "sodium=", "embeddium=",
                 "outerClip:", "enabled=", "occluders="}) {
@@ -92,6 +93,7 @@ class PortalRenderDebugTest {
                 false, 0,
                 false, 1.0, Double.NaN, Double.NaN, "sodium=absent",
                 0, -1, -1, "none",
+                false,
                 "");
         String text = outside.format();
         assertTrue(text.contains("virtualCamInside=false"), "虚拟相机在网格外必须能如实表达: " + text);

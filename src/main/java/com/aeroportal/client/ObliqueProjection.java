@@ -135,14 +135,31 @@ public final class ObliqueProjection {
         if (!Float.isFinite(far) || far <= 0.0f) {
             return 1.0f;
         }
+        // 沿 4 条角射线在**多个距离**上采样，而不是只看远平面。
+        //
+        // 为什么只采远平面不够：沿一条射线（视图空间 eye 在原点，p = t·d，w = t）有
+        //   ratio(t) = (c·p)/w = c.x·dx + c.y·dy + c.z·dz + c.w/t
+        // 最后一项随 t 变化——它**不是**常数。远平面上 t 最大、该项最小，于是
+        // "最大值在远平面"只在 c.w <= 0 时成立。近距离微俯视（实机 D≈1.4、pitch≈-3°）
+        // 恰好让 c.w > 0 且 t 小，ratio 在 20 格处冲到 1.58，z_ndc > 1 被远平面切掉，
+        // 表现就是"只剩门下孤岛"。
+        //
+        // 采样下限取 1 格：比这更近的几何已经在相机附近，本来就会被近平面/玩家头部挡住，
+        // 为它把整个深度范围压扁不划算。
         float maxRatio = Float.NEGATIVE_INFINITY;
-        for (int sx = -1; sx <= 1; sx += 2) {
-            for (int sy = -1; sy <= 1; sy += 2) {
-                float px = sx * far * tanX;
-                float py = sy * far * tanY;
-                float ratio = (c.x * px + c.y * py + c.z * (-far) + c.w) / far;
-                if (Float.isFinite(ratio)) {
-                    maxRatio = Math.max(maxRatio, ratio);
+        float[] distances = {1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 32.0f, far};
+        for (float t : distances) {
+            if (t <= 0.0f || t > far) {
+                continue;
+            }
+            for (int sx = -1; sx <= 1; sx += 2) {
+                for (int sy = -1; sy <= 1; sy += 2) {
+                    float px = sx * t * tanX;
+                    float py = sy * t * tanY;
+                    float ratio = (c.x * px + c.y * py + c.z * (-t) + c.w) / t;
+                    if (Float.isFinite(ratio)) {
+                        maxRatio = Math.max(maxRatio, ratio);
+                    }
                 }
             }
         }

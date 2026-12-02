@@ -1,0 +1,111 @@
+package com.aeroportal.client;
+
+import com.aeroportal.portal.PortalGeometry;
+import org.joml.Matrix4f;
+import org.joml.Quaternionf;
+import org.joml.Vector3d;
+import org.joml.Vector4f;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 近距离、微俯视下的远平面不越界。
+ *
+ * <p>真机工况（{@code frame=1}）：虚拟相机距出口门 {@code D≈1.364}、{@code pitch≈-3.45°}，
+ * 沿视线 20 格处实测 {@code z_ndc = 1.5800 > 1} —— 也就是说 20 格外的地形被<b>远平面</b>切掉了，
+ * 门里只剩脚下那一小块。
+ *
+ * <p>根因：沿一条射线（视图空间 eye 在原点，{@code p = t·d}，{@code w = t}）有
+ * {@code ratio(t) = c·d + c.w/t}。最后一项随 t 变化，所以"最大值在远平面"只在
+ * {@code c.w <= 0} 时成立。旧实现只采远平面四角，近距离微俯视时 {@code c.w > 0} 且 t 小，
+ * 最大值出现在射线中段，远平面四角根本没采到它。
+ *
+ * <p>本类把 {@code z_ndc <= 1} 这条判据按"多个距离 × 多个俯仰角 × 多个相机距离"铺开，
+ * 旧实现会在 20 格/近距离那一格失败。
+ */
+class ObliqueProjectionNearRangeTest {
+
+    private static final float NEAR = 0.05f;
+    private static final float FAR = 1000.0f;
+
+    private static Matrix4f perspective() {
+        return new Matrix4f().perspective((float) Math.toRadians(70.0), 16.0f / 9.0f, NEAR, FAR);
+    }
+
+    /** 出口门：位于原点、法向 +Z；虚拟相机在其背面（z<0）朝 +Z 看。 */
+    private static PortalGeometry destination() {
+        return new PortalGeometry(new Vector3d(0, 0, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0);
+    }
+
+    /** 沿视线在 {@code t} 格处的 z_ndc（与 PortalRenderHook.clipZ 同一套算法）。 */
+    private static double ndcAlongRay(Matrix4f projection, Quaternionf viewRotation,
+                                      Vector3d eye, Vector3d forward, double t) {
+        Vector3d world = new Vector3d(eye).fma(t, forward);
+        Vector3d view = new Quaternionf(viewRotation).transform(new Vector3d(world).sub(eye));
+        Vector4f clip = projection.transform(new Vector4f(
+                (float) view.x, (float) view.y, (float) view.z, 1.0f));
+        if (!Float.isFinite(clip.w) || Math.abs(clip.w) < 1.0e-6f) {
+            return Double.NaN;
+        }
+        return clip.z / clip.w;
+    }
+
+    @Test
+    void nearRangeRayStaysInsideTheFarPlane() {
+        PortalGeometry dst = destination();
+        double[] cameraDistances = {1.364, 2.0, 4.0, 10.0, 40.0};
+        double[] pitchesDegrees = {-3.45, -10.0, 0.0, 5.0, 24.14};
+        double[] sampleDistances = {1.0, 5.0, 20.0, 65.0};
+
+        for (double distance : cameraDistances) {
+            for (double pitchDegrees : pitchesDegrees) {
+                Vector3d eye = new Vector3d(0, 0, -distance);
+                // 相机朝 +Z，再按 pitch 绕 X 轴俯仰（与 Minecraft 的 xRot 同向）
+                Quaternionf cameraRotation = new Quaternionf()
+                        .rotationY((float) Math.PI)
+                        .rotateX((float) Math.toRadians(pitchDegrees));
+                Quaternionf viewRotation = new Quaternionf(cameraRotation).conjugate();
+                Vector3d forward = cameraRotation.transform(new Vector3d(0, 0, -1));
+
+                Vector4f plane = ObliqueProjection.destinationClipPlane(dst, eye, viewRotation, 0.56);
+                assertNotNull(plane, "非退化几何必须给出裁剪平面");
+                Matrix4f projection = new Matrix4f(perspective());
+                assertTrue(ObliqueProjection.applyIfPossible(projection, plane),
+                        "合法平面必须被写入投影矩阵");
+
+                for (double t : sampleDistances) {
+                    double ndc = ndcAlongRay(projection, viewRotation, eye, forward, t);
+                    assertTrue(ndc <= 1.0 + 1.0e-3,
+                            String.format(
+                                    "视线 %.0f 格处越过远平面：z_ndc=%.4f（相机距离 %.3f，pitch %.2f°）",
+                                    t, ndc, distance, pitchDegrees));
+                }
+            }
+        }
+    }
+
+    @Test
+    void nearRangeStillClipsBehindThePortalPlane() {
+        // 修远平面不能把近平面（斜裁剪面）的语义改坏：门平面之后的东西仍必须被裁掉
+        PortalGeometry dst = destination();
+        Vector3d eye = new Vector3d(0, 0, -1.364);
+        Quaternionf cameraRotation = new Quaternionf().rotationY((float) Math.PI)
+                .rotateX((float) Math.toRadians(-3.45));
+        Quaternionf viewRotation = new Quaternionf(cameraRotation).conjugate();
+        Vector4f plane = ObliqueProjection.destinationClipPlane(dst, eye, viewRotation, 0.56);
+        Matrix4f projection = new Matrix4f(perspective());
+        assertTrue(ObliqueProjection.applyIfPossible(projection, plane));
+
+        // 门平面上一点（相机与门之间）：应被斜近平面裁掉
+        Vector3d onPlane = new Vector3d(0, 0, 0);
+        Vector3d view = new Quaternionf(viewRotation).transform(new Vector3d(onPlane).sub(eye));
+        Vector4f clip = projection.transform(new Vector4f(
+                (float) view.x, (float) view.y, (float) view.z, 1.0f));
+        double ndc = clip.z / clip.w;
+        assertTrue(ndc < -1.0,
+                "门平面上的几何仍必须被斜近平面裁掉，实际 z_ndc=" + ndc);
+    }
+}
