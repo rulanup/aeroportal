@@ -62,6 +62,16 @@ public final class PortalRenderDebugLogger {
         return dumpRequested;
     }
 
+    /**
+     * 这一帧有没有必要组装快照。
+     *
+     * <p>组装快照要遍历整张 ViewArea（1.5 万个区段）判网格覆盖，不是零成本。
+     * 没有 dump 请求、也没开自动日志时直接跳过，让探针在正常游戏里是**零开销**的。
+     */
+    public static boolean wantsSnapshot() {
+        return dumpRequested || autoLogEnabled();
+    }
+
     /** 配置未加载时回落到关：诊断日志绝不能因为读不到配置就默认打开。 */
     public static boolean autoLogEnabled() {
         try {

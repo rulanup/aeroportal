@@ -5,8 +5,10 @@ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.util.ArrayList;
 import javax.annotation.Nullable;
 import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.client.renderer.ViewArea;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.client.renderer.culling.Frustum;
+import net.minecraft.core.BlockPos;
 import org.joml.Vector3d;
 import org.joml.Vector4f;
 import org.spongepowered.asm.mixin.Final;
@@ -23,6 +25,9 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
     @Shadow
     @Final
     private ObjectArrayList<SectionRenderDispatcher.RenderSection> visibleSections;
+
+    @Shadow
+    private ViewArea viewArea;
 
     @Shadow
     private Frustum cullingFrustum;
@@ -80,6 +85,44 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
 
     @Shadow
     private int culledEntities;
+
+    @Override
+    public int aeroportal$collectPortalSections() {
+        if (this.viewArea == null || this.viewArea.sections == null || this.cullingFrustum == null) {
+            return -1;
+        }
+        this.visibleSections.clear();
+        int count = 0;
+        for (SectionRenderDispatcher.RenderSection section : this.viewArea.sections) {
+            if (section != null && this.cullingFrustum.isVisible(section.getBoundingBox())) {
+                this.visibleSections.add(section);
+                count++;
+            }
+        }
+        return count;
+    }
+
+    @Override
+    public boolean aeroportal$isInsideViewArea(double x, double z) {
+        if (this.viewArea == null || this.viewArea.sections == null || this.viewArea.sections.length == 0) {
+            return false;
+        }
+        int minX = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE;
+        int minZ = Integer.MAX_VALUE;
+        int maxZ = Integer.MIN_VALUE;
+        for (SectionRenderDispatcher.RenderSection section : this.viewArea.sections) {
+            if (section == null) {
+                continue;
+            }
+            BlockPos origin = section.getOrigin();
+            minX = Math.min(minX, origin.getX());
+            maxX = Math.max(maxX, origin.getX());
+            minZ = Math.min(minZ, origin.getZ());
+            maxZ = Math.max(maxZ, origin.getZ());
+        }
+        return x >= minX && x <= maxX + 16 && z >= minZ && z <= maxZ + 16;
+    }
 
     @Override
     public Snapshot aeroportal$pushPortalRenderState() {

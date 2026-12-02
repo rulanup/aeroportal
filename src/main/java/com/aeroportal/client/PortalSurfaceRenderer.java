@@ -256,23 +256,41 @@ public final class PortalSurfaceRenderer {
     }
 
     /**
-     * 画一块**不透明**门面（无中线、无半透明色调）。
+     * 递归到顶时门面用的"暗色内衬"颜色与不透明度。
      *
-     * <p>给"递归到顶不再重入"的嵌套门做天空/雾色底面用：那时没有离屏画面可采样，
-     * 又不能让门洞里留一个纯黑矩形。用 {@link RenderType#debugQuads()} 是因为它不需要
-     * 纹理与光照，颜色完全由顶点给出——正是"用雾色填一块面"需要的东西。
+     * <p><b>为什么不是雾色：</b>上一版直接用 {@code RenderSystem.getShaderFogColor()} 填不透明面，
+     * 实机上表现为一块刺眼的淡蓝实心大白板——雾色是"远处大气"的颜色，被搬到近处当实体面涂上去，
+     * 既没有光照过渡也没有明暗，看着像贴错材质。这里改用<b>偏深的石板色 + 高但不全的不透明度</b>：
+     * 深色在门洞里读作"门后面有东西但看不透"，而不是"门坏了"。
+     *
+     * <p><b>为什么不前推：</b>回退面不是透视画面，前推到门框前表面反而会盖住门框内缘、
+     * 让门洞看起来比实际大。所以它固定在门平面上（{@code normalOffset = 0}），
+     * 由门框的深度测试正常遮挡。
      */
-    public static void renderOpaque(MultiBufferSource.BufferSource buffers, PoseStack poseStack,
-                                    PortalGeometry geometry, int argb) {
+    public static final int FALLBACK_INLAY_RGB = 0x1A2230;
+
+    /** 回退内衬的不透明度：够深、能盖住背后的天空，又保留一点"有东西在里面"的暗示。 */
+    public static final float FALLBACK_INLAY_ALPHA = 0.82F;
+
+    /**
+     * 画一块**暗色半透明内衬**（无中线），给"递归到顶不再重入"的嵌套门用。
+     *
+     * <p>用 {@link RenderType#debugQuads()} 是因为它不需要纹理与光照，颜色与 alpha 完全由顶点给出，
+     * 且该批次本身是半透明的——正是"暗化一块面"需要的东西。
+     *
+     * @param argb 色调（alpha 会被 {@link #FALLBACK_INLAY_ALPHA} 覆盖）
+     */
+    public static void renderFallbackInlay(MultiBufferSource.BufferSource buffers, PoseStack poseStack,
+                                           PortalGeometry geometry, int argb) {
         if (geometry == null) {
             return;
         }
         Matrix4f matrix = poseStack.last().pose();
         VertexConsumer consumer = buffers.getBuffer(RenderType.debugQuads());
-        int opaque = withAlpha(argb, 1.0F);
+        int shaded = withAlpha(argb, FALLBACK_INLAY_ALPHA);
         drawQuad(consumer, matrix,
-                quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN, apertureCapOffset(geometry)),
-                geometry.normal(), opaque);
+                quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN, 0.0),
+                geometry.normal(), shaded);
         buffers.endBatch(RenderType.debugQuads());
     }
 

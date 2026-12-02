@@ -380,12 +380,31 @@ public final class PortalTeleportService {
      * 跨维度 changeDimension 返回非 null 之后），不参与逐 tick 扫描，所以不会刷屏。
      */
     private static void playTeleportFeedback(ServerLevel level, Vector3d at) {
-        level.playSound(null, at.x, at.y, at.z, SoundEvents.PORTAL_TRAVEL, SoundSource.PLAYERS,
-                FEEDBACK_VOLUME, FEEDBACK_PITCH);
+        // 默认**不播**传送音效：无缝传送门追求的是"走过去就过去了"，
+        // 原版 PORTAL_TRAVEL 那声"嗡"会把空间穿越直接打回"用了传送道具"的观感。
+        // 粒子保留——它只在传送那一 tick 闪一次，是"确实过门了"的视觉确认，不破坏沉浸感。
+        if (playTeleportSoundEnabled()) {
+            level.playSound(null, at.x, at.y, at.z, SoundEvents.PORTAL_TRAVEL, SoundSource.PLAYERS,
+                    FEEDBACK_VOLUME, FEEDBACK_PITCH);
+        }
         level.sendParticles(ParticleTypes.PORTAL, at.x, at.y, at.z,
                 FEEDBACK_PARTICLE_COUNT,
                 FEEDBACK_PARTICLE_SPREAD, FEEDBACK_PARTICLE_SPREAD, FEEDBACK_PARTICLE_SPREAD,
                 0.0);
+    }
+
+    /**
+     * 过门音效开关。
+     *
+     * <p>配置未加载时（GameTest、数据生成、早期 tick）返回 <b>false</b>：
+     * 默认值就是静默，读不到配置也必须静默——这条路径的失败方向只能是"不响"。
+     */
+    public static boolean playTeleportSoundEnabled() {
+        try {
+            return AeroPortalsConfig.PLAY_TELEPORT_SOUND.get();
+        } catch (IllegalStateException notLoadedYet) {
+            return false;
+        }
     }
 
     private static void notifySuppressLoading(Entity entity) {

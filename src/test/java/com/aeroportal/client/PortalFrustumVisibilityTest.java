@@ -10,6 +10,7 @@ import org.joml.Quaternionf;
 import org.joml.Vector3d;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -94,6 +95,63 @@ class PortalFrustumVisibilityTest {
                 behindCenter.x - 8, behindCenter.y - 8, behindCenter.z - 8,
                 behindCenter.x + 8, behindCenter.y + 8, behindCenter.z + 8);
         assertFalse(offscreen.isVisible(behind), "虚拟相机背后的区块必须被离屏视锥剔除");
+    }
+
+    /**
+     * 跨区域远距离门（两门相距 &gt; 64 格）的区段收集。
+     *
+     * <p><b>为什么必须单独钉这一条：</b>CI 里的源门与目标门只隔 8 格，落在主相机遮挡图的
+     * 同一条连通链上，于是"沿用主相机那套收集"照样能收到目标区段——缺陷被掩盖了。真实存档里
+     * 两扇门可以相距上百格，目标侧区段根本不在主相机的扩散链上，门内就只剩锚点周围一小块。
+     *
+     * <p>这里用<b>纯视锥收集</b>（也就是 {@code aeroportal$collectPortalSections} 的做法）在
+     * 目标区域铺一张区段网格，断言：虚拟视锥能收到它，主相机视锥一个都收不到。
+     * 两边的差值就是"必须放弃连通扩散、改用纯视锥"的理由本身。
+     */
+    @Test
+    void testFarDestinationSectionsAreCollectedOnlyByTheVirtualFrustum() {
+        PortalGeometry src = source();
+        // 目标门挪到 +X 方向 80 格，法向 +X：与源门相距远超 64 格，且与主相机朝向完全错开
+        PortalGeometry farDst = new PortalGeometry(new Vector3d(80, 0, 0),
+                new Vector3d(0, 0, -1), new Vector3d(0, 1, 0), 2, 3);
+
+        Vector3d mainEye = new Vector3d(1, 1.6, 3);
+        Quaternionf mainRotation = lookAt(mainEye, new Vector3d(1, 1.5, 0));
+        Pose virt = PortalCameraMath.virtualCamera(src, farDst,
+                new Pose(mainEye, new Quaterniond(mainRotation)));
+        assertNotNull(virt, "相机在源门进入侧，虚拟相机必须存在");
+        Vector3d virtEye = virt.position();
+        Quaternionf virtRotation = new Quaternionf(virt.rotation());
+        assertTrue(virtEye.distance(mainEye) > 64.0,
+                "用例前提：两门相距必须 > 64 格，实测 " + virtEye.distance(mainEye));
+
+        Frustum offscreen = frustum(virtRotation, virtEye);
+        Frustum mainView = frustum(mainRotation, mainEye);
+
+        // 在目标门周围铺一张 5x5x5 的区段网格（每格 16³），模拟 ViewArea 里的 RenderSection
+        int collectedByVirtual = 0;
+        int collectedByMain = 0;
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dy = -2; dy <= 2; dy++) {
+                for (int dz = -2; dz <= 2; dz++) {
+                    double cx = farDst.origin().x + 8 + dx * 16;
+                    double cy = farDst.origin().y + 8 + dy * 16;
+                    double cz = farDst.origin().z + 8 + dz * 16;
+                    AABB section = new AABB(cx - 8, cy - 8, cz - 8, cx + 8, cy + 8, cz + 8);
+                    if (offscreen.isVisible(section)) {
+                        collectedByVirtual++;
+                    }
+                    if (mainView.isVisible(section)) {
+                        collectedByMain++;
+                    }
+                }
+            }
+        }
+        assertTrue(collectedByVirtual > 0,
+                "虚拟视锥必须收到目标区域的区段（否则门内就是孤岛蓝天）");
+        assertEquals(0, collectedByMain,
+                "主相机视锥不该收到目标区域任何区段——差值 " + collectedByVirtual
+                        + " 就是必须放弃连通扩散、改用纯视锥收集的理由");
     }
 
     @Test

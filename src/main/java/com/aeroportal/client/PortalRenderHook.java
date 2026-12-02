@@ -113,6 +113,8 @@ public final class PortalRenderHook {
     public static volatile int probeViewAreaSections;
     public static volatile int probeSectionsInFrustum;
     public static volatile int probeSectionsCompiled;
+    /** 离屏通道显式收集到的区段数（{@code -1} 表示拿不到 ViewArea）。 */
+    public static volatile int probeCollectedSections = -1;
     public static volatile boolean probeSectionUpdateCalled;
     public static volatile boolean probeFrustumApplied;
     private static boolean reentrancySupported = true;
@@ -313,17 +315,13 @@ public final class PortalRenderHook {
         if (portals.isEmpty()) {
             return;
         }
-        float[] fog = RenderSystem.getShaderFogColor();
-        int argb = 0xFF000000
-                | (Math.round(fog[0] * 255.0F) << 16)
-                | (Math.round(fog[1] * 255.0F) << 8)
-                | Math.round(fog[2] * 255.0F);
         PoseStack poseStack = event.getPoseStack();
         MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
         poseStack.pushPose();
         poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
         for (PortalGeometry geometry : portals) {
-            PortalSurfaceRenderer.renderOpaque(buffers, poseStack, geometry, argb);
+            PortalSurfaceRenderer.renderFallbackInlay(buffers, poseStack, geometry,
+                    PortalSurfaceRenderer.FALLBACK_INLAY_RGB);
         }
         poseStack.popPose();
     }
@@ -341,7 +339,7 @@ public final class PortalRenderHook {
         // "这一帧最终生效的那次离屏渲染"会被后一次覆盖。
         // 区块可见性计数由 mixin 在离屏通道里写入，主画面通道不碰它们，
         // 所以这里读到的是本帧最后一次离屏渲染的结果。
-        if (renderDepth != 0) {
+        if (renderDepth != 0 || !PortalRenderDebugLogger.wantsSnapshot()) {
             return;
         }
         frameCounter++;
@@ -362,6 +360,12 @@ public final class PortalRenderHook {
         }
 
         double occluders = probeSource == null ? 0.0 : PortalRenderDebug.frameHalfThickness(probeSource);
+        // 虚拟相机是否还在 ViewArea 网格内：false 表示"门对面超出渲染距离，根本没有区段可画"，
+        // 与"视锥把它剔掉了"是两件完全不同的事，必须在读数里能分开。
+        boolean insideGrid = true;
+        if (minecraft.levelRenderer instanceof PortalLevelRendererState state) {
+            insideGrid = state.aeroportal$isInsideViewArea(main.getPosition().x, main.getPosition().z);
+        }
         PortalRenderDebug snapshot = new PortalRenderDebug(
                 frameCounter,
                 renderDepth,
@@ -385,7 +389,9 @@ public final class PortalRenderHook {
                 probeClipOffset,
                 occluders > 0.0,
                 (int) Math.round(occluders * 2.0),
-                lastFailure == null ? "" : "lastFailure=" + lastFailure);
+                "virtualCamInsideViewArea=" + insideGrid
+                        + " collected=" + probeCollectedSections
+                        + (lastFailure == null ? "" : " lastFailure=" + lastFailure));
         PortalRenderDebugLogger.publish(snapshot);
     }
 
@@ -405,7 +411,8 @@ public final class PortalRenderHook {
         try {
             return com.aeroportal.config.AeroPortalsConfig.NESTED_RENDER_DEPTH.get();
         } catch (IllegalStateException notLoadedYet) {
-            return 1;
+            // 与配置默认值共用同一个常量：门里能看见门，且两处不会分叉
+            return com.aeroportal.config.AeroPortalsConfig.DEFAULT_NESTED_RENDER_DEPTH;
         }
     }
 
@@ -607,6 +614,12 @@ public final class PortalRenderHook {
                 GlStateManager._clear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX);
 
                 minecraft.levelRenderer.prepareCullFrustum(eye, view, baseProjection);
+                // 显式按虚拟视锥重建离屏区段列表：不依赖 SectionOcclusionGraph 的连通扩散。
+                // 两扇门相距较远时，目标侧区段不在主相机的扩散链上，靠原版那张图一个都收不到。
+                // 这一步即便随后 setupRender 里的 update 又收一遍也无害（幂等、同一视锥）。
+                if (levelRendererState != null) {
+                    probeCollectedSections = levelRendererState.aeroportal$collectPortalSections();
+                }
                 PortalRenderContext.push(portal, mirrorTarget, eye);
 
                 try {

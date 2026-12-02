@@ -10,6 +10,15 @@ import net.neoforged.neoforge.common.ModConfigSpec;
  */
 public final class AeroPortalsConfig {
 
+    /**
+     * 门中门递归深度的默认值：2 层。
+     *
+     * <p>1 层只画"门外世界"，门里再看到门时那扇内层门没有任何画面；2 层才谈得上"门中之门"。
+     * 这个常量同时被配置定义与 {@code PortalRenderHook} 的"配置未加载"兜底使用——
+     * 两处各写一个数字就会在某个环境下悄悄分叉。
+     */
+    public static final int DEFAULT_NESTED_RENDER_DEPTH = 2;
+
     public static final ModConfigSpec SPEC;
     public static final ModConfigSpec.BooleanValue ENABLE_CROSS_DIMENSION;
     public static final ModConfigSpec.IntValue VIEW_RADIUS_CHUNKS;
@@ -18,6 +27,7 @@ public final class AeroPortalsConfig {
     public static final ModConfigSpec.IntValue TELEPORT_COOLDOWN_TICKS;
     public static final ModConfigSpec.BooleanValue PORTAL_FACE_PARTICLES;
     public static final ModConfigSpec.BooleanValue DEBUG_RENDER_LOG;
+    public static final ModConfigSpec.BooleanValue PLAY_TELEPORT_SOUND;
 
     static {
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
@@ -44,8 +54,9 @@ public final class AeroPortalsConfig {
                 .comment("Portal-in-portal recursion depth (M3).",
                         "读取方（归属）：客户端渲染 PortalRenderHook —— 门中门的重入层数。",
                         "服务端零引用：改它不会影响传送、门同步或区块订阅。",
-                        "渲染路径接上前它没有可见效果，但不要当死代码删掉。")
-                .defineInRange("nestedRenderDepth", 1, 0, 4);
+                        "默认 2：门里能看见门（一层门只画门外世界，两层才能看见「门中之门」）。",
+                        "0 = 完全不画门内透视；调高会让离屏重入次数按门数指数增长，实测前不要超过 3。")
+                .defineInRange("nestedRenderDepth", DEFAULT_NESTED_RENDER_DEPTH, 0, 4);
         TELEPORT_COOLDOWN_TICKS = builder
                 .comment("Ticks during which the same entity cannot be teleported again.",
                         "读取方：服务端 AeroPortals（构造 TeleportCooldown 时读取，当前生效）。")
@@ -64,6 +75,12 @@ public final class AeroPortalsConfig {
                         "打开后最多 1 次/秒（限频常量 AUTO_INTERVAL_MS）；",
                         "单次抓帧请用 /aeroportal debug dump，它只写下一帧。")
                 .define("debugRenderLog", false);
+        PLAY_TELEPORT_SOUND = builder
+                .comment("Play the vanilla PORTAL_TRAVEL sound when an entity crosses a portal.",
+                        "读取方：服务端 PortalTeleportService#playTeleportFeedback。",
+                        "默认 false：无缝传送门要的是无感空间穿越，过门时响一声原版传送音效会直接破坏沉浸感。",
+                        "粒子反馈不受本开关影响（它只在传送那一 tick 闪一次，是「过门成功了」的视觉确认）。")
+                .define("playTeleportSound", false);
         builder.pop();
         SPEC = builder.build();
     }
