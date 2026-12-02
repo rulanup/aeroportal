@@ -35,6 +35,8 @@ class PortalRenderDebugTest {
                 1234, 200, 180, 170, true, true,
                 true, PortalRenderDebug.plane(new Vector4f(0, 0, -1, -3.5f)), 0.56,
                 true, 1,
+                true, 0.42, 0.9134, 1.0027,
+                "sodium=absent embeddium=absent",
                 "lastFailure=null");
     }
 
@@ -46,8 +48,9 @@ class PortalRenderDebugTest {
                 "frame=", "depth=", "rendered=", "nestedSkipped=", "nestedFallback=",
                 "source:", "destination:", "mainCamera:", "virtualCam:", "poseExact=",
                 "frustum:", "origin=", "loadedChunks=", "viewAreaSections=", "inFrustum=",
-                "compiled=", "sectionUpdate=", "frustumApplied=",
-                "oblique:", "applied=", "plane(", "forwardOffset=",
+                "compiled=", "sectionUpdate=", "frustumApplied=", "virtualCamInside=",
+                "oblique:", "applied=", "plane(", "forwardOffset=", "farScale=", "zNdc20=", "zNdc65=",
+                "env:", "sodium=", "embeddium=",
                 "outerClip:", "enabled=", "occluders="}) {
             assertTrue(text.contains(key), "快照缺少字段 " + key + "，实际输出：\n" + text);
         }
@@ -60,6 +63,34 @@ class PortalRenderDebugTest {
         assertTrue(summary.contains("inFrustum=180/200"), "摘要要能一眼看出视锥剔掉了多少: " + summary);
         assertTrue(summary.contains("oblique=true"), "摘要要能一眼看出斜裁剪有没有生效: " + summary);
         assertTrue(summary.contains("compiled=170"), "摘要要能区分被剔掉与没编译: " + summary);
+        // 虚拟相机是否在网格内：这是"超出渲染距离"与"被视锥剔除"的唯一分界，摘要里必须能直接看到
+        assertTrue(summary.contains("virtualCamInside=true"), "摘要要能一眼看出虚拟相机是否还在网格内: " + summary);
+        // farScale 是"远平面被斜裁剪带偏了多少"的直接量，远景缺口的第一判据
+        assertTrue(summary.contains("farScale=0.420"), "摘要要能一眼看出远平面缩放系数: " + summary);
+    }
+
+    /**
+     * {@code virtualCamInViewArea} 的取值必须来自虚拟相机，而不是主相机。
+     *
+     * <p>这条断言钉的是一个已经踩过的坑：主相机永远在网格中心附近，用它去问
+     * "在不在网格内"恒为 true，字段就退化成恒真常量，反而把最可能的归因排除掉。
+     * 记录层无法知道"传进来的是谁的坐标"，所以这里钉住"false 能被如实表达"这一半，
+     * 另一半（用虚拟相机坐标）由 {@code PortalRenderHook} 的调用点保证。
+     */
+    @Test
+    void testVirtualCameraOutOfGridIsRepresentable() {
+        PortalRenderDebug outside = new PortalRenderDebug(
+                1L, 1, 1, 0, "none", "src", "dst", "main", "virt", true, "origin",
+                10, 100, 0, 0, true, true,
+                false, PortalRenderDebug.plane(null), 0.56,
+                false, 0,
+                false, 1.0, Double.NaN, Double.NaN, "sodium=absent",
+                "");
+        String text = outside.format();
+        assertTrue(text.contains("virtualCamInside=false"), "虚拟相机在网格外必须能如实表达: " + text);
+        assertFalse(outside.summary().contains("virtualCamInside=true"), "摘要不得把网格外写成 true");
+        // NaN 必须按可读形式输出，而不是 "NaN" 之外的异常或空白
+        assertTrue(text.contains("zNdc20=NaN"), "退化采样要显式写出 NaN: " + text);
     }
 
     @Test

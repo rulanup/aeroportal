@@ -17,6 +17,20 @@ import org.joml.Vector4f;
  */
 public final class ObliqueProjection {
 
+    /**
+     * 最近一次 {@link #applyIfPossible} 实际采用的远平面安全缩放系数（1.0 = 未缩放）。
+     *
+     * <p><b>为什么要有这个静态字段：</b>{@code farScale} 是"斜裁剪把远平面带斜了多少"的唯一
+     * 直接量，但它算在方法内部、随矩阵一起消失。没有它，实机上只能看到"远景缺了一块"，
+     * 看不到"缺口是因为缩放不足还是因为根本没生效"——这两者的修法完全不同。
+     * 快照读数是诊断链路的一部分，所以把它暴露成可读字段，而不是只留在局部变量里。
+     *
+     * <p>只用于诊断，不参与任何渲染决策；每次 {@code applyIfPossible} 开头先复位成 1.0，
+     * 于是"没生效"与"缩放到 1.0"在读数是同一个值，这与 {@code lastObliqueApplied} 组合起来
+     * 才能区分"没跑"与"跑了但不需要缩"。
+     */
+    public static volatile float lastFarScale = 1.0f;
+
     private ObliqueProjection() {
     }
 
@@ -39,6 +53,7 @@ public final class ObliqueProjection {
      * @return true 表示投影矩阵的第三行已被替换（近平面 = 给定平面）
      */
     public static boolean applyIfPossible(Matrix4f projection, Vector4f plane) {
+        lastFarScale = 1.0f;
         if (!PortalFrustumGuard.isFiniteMatrix(projection) || !PortalFrustumGuard.isFiniteVector(plane)) {
             return false;
         }
@@ -75,6 +90,7 @@ public final class ObliqueProjection {
         // 把 z=+1 面推到原始远平面之外。近平面仍精确落在给定平面上——那里 c·p 恒为 0，
         // 等比缩放不改变它；代价只是深度分辨率变粗（远比"远景被切掉"可接受）。
         float farScale = farPlaneSafeScale(projection, c);
+        lastFarScale = farScale;
         if (farScale < 1.0f) {
             c.mul(farScale);
         }

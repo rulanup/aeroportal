@@ -216,6 +216,30 @@ public class PortalFrameBlock extends Block {
             return null;
         }
 
+        return geometryFor(dimension, posA, posB,
+                new Vector3d(player.getX(), player.getY(), player.getZ()), player.getLookAngle());
+    }
+
+    /**
+     * 由两个<b>已通过校验</b>的角点与建门时玩家所在位置推导门面几何（纯函数，供单测直接调用）。
+     *
+     * <p>从 {@link #deriveDoor} 里拆出来的唯一理由是<b>可测</b>：{@code deriveDoor} 需要
+     * {@code ServerPlayer}，纯 JUnit 里造不出来，而"门平面落在门框层哪一面"恰恰是本类最容易
+     * 悄悄写错、又最难靠肉眼发现的一处几何决策（见下面 {@code playerOnPositiveSide} 那段）。
+     *
+     * @param playerPos 建门那一刻玩家的位置；只用来定法向符号与门平面落面
+     * @param look      玩家视线，仅用于 {@code dx == dz == 0} 的退化分支（正常路径已被尺寸校验拦住）；
+     *                  可为 {@code null}
+     */
+    static PortalDoorGeometry geometryFor(ResourceKey<Level> dimension, BlockPos posA, BlockPos posB,
+                                          Vector3d playerPos, Vec3 look) {
+        int dx = Math.abs(posB.getX() - posA.getX());
+        int dy = Math.abs(posB.getY() - posA.getY());
+        int dz = Math.abs(posB.getZ() - posA.getZ());
+
+        int width = Math.max(dx, dz) - 1;
+        int height = dy - 1;
+
         // 矩形最小角：BlockPos 指向方块最小角（方块中心是 +0.5），
         // 所以取 min x/y/z 就是矩形的最小角，不需要再补偏移。
         // 内腔的最小角 = 门框最小角向内缩一格（水平方向缩在"铺开的那一轴"，竖直方向缩在 Y）
@@ -234,8 +258,7 @@ public class PortalFrameBlock extends Block {
         } else if (dz > 0) {
             spansX = false;
         } else {
-            Vec3 look = player.getLookAngle();
-            spansX = Math.abs(look.z) >= Math.abs(look.x);
+            spansX = look == null || Math.abs(look.z) >= Math.abs(look.x);
         }
 
         Vector3d axisH = new Vector3d(0.0, 1.0, 0.0);
@@ -256,12 +279,15 @@ public class PortalFrameBlock extends Block {
         Vector3d cornerMin = new Vector3d(minX, minY, minZ);
         Vector3d cornerMax = new Vector3d(cornerMin).fma(width, axisW).fma(height, axisH);
         Vector3d center = new Vector3d(cornerMin).add(cornerMax).mul(0.5);
-        Vector3d playerPos = new Vector3d(player.getX(), player.getY(), player.getZ());
         boolean flip = normal.dot(new Vector3d(playerPos).sub(center)) < 0.0;
         if (flip) {
             // 只反 axisW：法向是派生量，反了 axisW 之后叉积出来的法向自然一起反
             axisW.negate();
         }
+
+        // 翻转之后必须重新叉乘：下面要拿新法向判断"玩家在正侧还是负侧"，
+        // 用翻转前的旧法向会把结论判反，进而把门平面放到错误的那一面。
+        normal = new Vector3d(axisW).cross(axisH).normalize();
 
         // 端点 origin：最小角；翻转后矩形从另一端量起，水平锚点换成最大侧
         double originX = minX;
@@ -271,6 +297,26 @@ public class PortalFrameBlock extends Block {
                 originX = minX + width;
             } else {
                 originZ = minZ + width;
+            }
+        }
+
+        // 门平面必须落在门框层**靠近玩家**的那一面。
+        //
+        // <p>门框层沿法向轴占据 {@code [min, min+1]}，而上面两种锚点给出的法向轴坐标都是
+        // {@code min}。于是"门框整体在背面"（{@code d ∈ [-1, 0]}，渲染侧注释与斜裁剪前推量
+        // 都按这个前提推导）只在玩家站<b>负侧</b>时成立；站正侧时门框整体落在
+        // {@code d ∈ [0, +1]}——观察者与门平面之间多出整整一格厚的门洞内壁（jamb）。
+        // 斜看时那格内壁挡在门面之前，实机上就是"门框很厚、门洞像一条隧道"。
+        // 把平面推到 {@code min+1} 之后，两种朝向都满足 {@code d ∈ [-1, 0]}。
+        //
+        // <p>这条不改变内腔矩形（水平/竖直锚点都不动），只沿法向轴平移 1 格；
+        // 因此门的可视范围、穿越判定与几何形状都保持一致，变的只是"平面贴在哪一面"。
+        boolean playerOnPositiveSide = spansX ? normal.z > 0.0 : normal.x > 0.0;
+        if (playerOnPositiveSide) {
+            if (spansX) {
+                originZ = minZ + 1;
+            } else {
+                originX = minX + 1;
             }
         }
 

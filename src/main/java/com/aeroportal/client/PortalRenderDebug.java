@@ -49,6 +49,22 @@ public record PortalRenderDebug(
         double clipForwardOffset,
         boolean outerClippingEnabled,
         int outerOccluders,
+        /**
+         * 虚拟相机是否落在 {@code ViewArea} 的区段网格覆盖范围内。
+         *
+         * <p><b>必须由虚拟相机判定，不能由主相机判定。</b>主相机按定义永远在网格中心附近，
+         * 用它去问"在不在网格内"恒为 true —— 一个恒真的字段等于没有字段，还会把
+         * "门对面超出渲染距离"这条最可能的归因永久排除掉。早期版本正是踩了这个坑。
+         */
+        boolean virtualCamInViewArea,
+        /** 斜裁剪实际采用的远平面安全缩放系数（1.0 = 未缩放；越小说明远平面被推得越远）。 */
+        double farScale,
+        /** 沿虚拟相机视线 20 格处的裁剪空间 z_ndc；> 1 表示该距离外的几何会被远平面切掉。 */
+        double zNdcAt20,
+        /** 沿虚拟相机视线 65 格处的裁剪空间 z_ndc。 */
+        double zNdcAt65,
+        /** 客户端第三方地形/渲染引擎的存在性摘要（决定区块可见性该走哪条路径）。 */
+        String environment,
         String note) {
 
     private static final double EPS = 1e-9;
@@ -130,11 +146,16 @@ public record PortalRenderDebug(
                 .append(" inFrustum=").append(sectionsInFrustum)
                 .append(" compiled=").append(sectionsCompiled)
                 .append(" sectionUpdate=").append(sectionUpdateCalled)
-                .append(" frustumApplied=").append(frustumApplied).append('\n');
+                .append(" frustumApplied=").append(frustumApplied)
+                .append(" virtualCamInside=").append(virtualCamInViewArea).append('\n');
         sb.append("  oblique:     applied=").append(obliqueApplied)
                 .append(" plane(").append(clipPlane).append(')')
                 .append(" forwardOffset=").append(String.format(Locale.ROOT, "%.2f", clipForwardOffset))
+                .append(" farScale=").append(String.format(Locale.ROOT, "%.4f", farScale))
+                .append(" zNdc20=").append(String.format(Locale.ROOT, "%.4f", zNdcAt20))
+                .append(" zNdc65=").append(String.format(Locale.ROOT, "%.4f", zNdcAt65))
                 .append('\n');
+        sb.append("  env:         ").append(environment).append('\n');
         sb.append("  outerClip:   enabled=").append(outerClippingEnabled)
                 .append(" occluders=").append(outerOccluders).append('\n');
         if (note != null && !note.isEmpty()) {
@@ -146,8 +167,10 @@ public record PortalRenderDebug(
     /** 聊天栏一行摘要：只放"一眼能判断这帧是否正常"的字段。 */
     public String summary() {
         return String.format(Locale.ROOT,
-                "depth=%d rendered=%d nestedSkipped=%d poseExact=%s oblique=%s inFrustum=%d/%d compiled=%d outerClip=%s occluders=%d",
-                portalDepth, renderedPortals, nestedSkipped, poseExact, obliqueApplied,
-                sectionsInFrustum, viewAreaSections, sectionsCompiled, outerClippingEnabled, outerOccluders);
+                "depth=%d rendered=%d nestedSkipped=%d poseExact=%s oblique=%s farScale=%.3f "
+                        + "inFrustum=%d/%d compiled=%d virtualCamInside=%s outerClip=%s occluders=%d",
+                portalDepth, renderedPortals, nestedSkipped, poseExact, obliqueApplied, farScale,
+                sectionsInFrustum, viewAreaSections, sectionsCompiled, virtualCamInViewArea,
+                outerClippingEnabled, outerOccluders);
     }
 }

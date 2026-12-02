@@ -117,6 +117,21 @@ public final class PortalRenderHook {
     public static volatile int probeCollectedSections = -1;
     public static volatile boolean probeSectionUpdateCalled;
     public static volatile boolean probeFrustumApplied;
+    /**
+     * 离屏通道虚拟相机的真实世界坐标（{@code null} = 本帧还没做过离屏渲染）。
+     *
+     * <p><b>为什么要单独记它：</b>{@code virtualCamInsideViewArea} 曾经用<b>主相机</b>坐标去问
+     * {@code aeroportal$isInsideViewArea}，而主相机按定义就在网格中心附近 —— 那个字段因此恒为
+     * {@code true}，把"门对面超出渲染距离"这条归因永久排除了。判定必须用这个坐标。
+     */
+    private static volatile Vector3d probeVirtualCameraPos;
+    /** 斜裁剪实际采用的远平面安全缩放系数（来自 {@link ObliqueProjection#lastFarScale}）。 */
+    private static volatile double probeFarScale = 1.0;
+    /** 沿虚拟相机视线 20 / 65 格处的裁剪空间 z_ndc（> 1 表示该距离外被远平面切掉）。 */
+    private static volatile double probeZndc20 = Double.NaN;
+    private static volatile double probeZndc65 = Double.NaN;
+    /** 客户端第三方地形/渲染引擎存在性摘要，只算一次。 */
+    private static volatile String probeEnvironment;
     private static boolean reentrancySupported = true;
     /** 离屏传送门渲染帧缓冲（同视口大小，带深度缓冲）。 */
     private static final PortalRenderFrameBuffer PORTAL_FRAME_BUFFER = new PortalRenderFrameBuffer();
@@ -133,8 +148,11 @@ public final class PortalRenderHook {
      *       （{@code planeCoord = nCoord + 0.5}），于是 1 格厚的门框方块<b>跨平面两侧各 0.5 格</b>：
      *       它的内壁（jamb）与背面都落在 {@code d ∈ [-0.5, +0.5]}。要裁干净，前推必须
      *       <b>大于 0.5</b>；</li>
-     *   <li>{@code PortalFrameBlock#deriveDoor} 把门面放在方块<b>边界</b>上，门框整体在 {@code d ∈ [-1, 0]}，
-     *       0.5 已足够，多推的部分只是把门内画面最前沿削掉同样多的空气。</li>
+     *   <li>{@code PortalFrameBlock#geometryFor} 把门面放在门框层<b>靠近玩家那一面</b>上，门框整体在
+     *       {@code d ∈ [-1, 0]}，0.5 已足够，多推的部分只是把门内画面最前沿削掉同样多的空气。
+     *       注意这条不变式是<b>两端都要成立</b>才有效：早期实现在"玩家站正侧"时把平面留在
+     *       {@code min} 面，出口门框整体落在 {@code d ∈ [0, +1]}，0.56 的前推量根本盖不住那 1 格内壁，
+     *       表现为门内画面边缘露出出口门框的侧面。几何侧已按两端对称修正。</li>
      * </ul>
      *
      * <p><b>为什么是 0.56 而不是刚好 0.5 + ε：</b>0.5 正好落在门框方块前表面上，
@@ -362,9 +380,16 @@ public final class PortalRenderHook {
         double occluders = probeSource == null ? 0.0 : PortalRenderDebug.frameHalfThickness(probeSource);
         // 虚拟相机是否还在 ViewArea 网格内：false 表示"门对面超出渲染距离，根本没有区段可画"，
         // 与"视锥把它剔掉了"是两件完全不同的事，必须在读数里能分开。
-        boolean insideGrid = true;
-        if (minecraft.levelRenderer instanceof PortalLevelRendererState state) {
-            insideGrid = state.aeroportal$isInsideViewArea(main.getPosition().x, main.getPosition().z);
+        //
+        // 这里**必须**用虚拟相机坐标。历史上这里传的是 main.getPosition()，而主相机按定义就在
+        // 网格中心附近 —— 于是该字段恒为 true，把"超出渲染距离"这条归因永久排除了。
+        // 没有离屏渲染的帧（probeVirtualCameraPos == null）如实记为 false。
+        Vector3d virtualPos = probeVirtualCameraPos;
+        boolean insideGrid;
+        if (virtualPos != null && minecraft.levelRenderer instanceof PortalLevelRendererState state) {
+            insideGrid = state.aeroportal$isInsideViewArea(virtualPos.x, virtualPos.z);
+        } else {
+            insideGrid = false;
         }
         PortalRenderDebug snapshot = new PortalRenderDebug(
                 frameCounter,
@@ -389,8 +414,12 @@ public final class PortalRenderHook {
                 probeClipOffset,
                 occluders > 0.0,
                 (int) Math.round(occluders * 2.0),
-                "virtualCamInsideViewArea=" + insideGrid
-                        + " collected=" + probeCollectedSections
+                insideGrid,
+                probeFarScale,
+                probeZndc20,
+                probeZndc65,
+                environmentSummary(),
+                "collected=" + probeCollectedSections
                         + (lastFailure == null ? "" : " lastFailure=" + lastFailure));
         PortalRenderDebugLogger.publish(snapshot);
     }
@@ -539,6 +568,8 @@ public final class PortalRenderHook {
             // 诊断快照：源门/目标门几何 + 虚拟相机完整姿态（含 fov，用主投影反解）
             probeSource = portal;
             probeDestination = mirrorTarget;
+            // 离屏通道真正使用的虚拟相机坐标：网格归属判定必须用它，不能用主相机
+            probeVirtualCameraPos = new Vector3d(virtual.position());
             probeVirtualCamera = PortalRenderDebug.camera(virtual.position(),
                     angles.yaw(), angles.pitch(), angles.roll(), fovDegrees(savedProjection));
 
@@ -592,6 +623,14 @@ public final class PortalRenderHook {
                 if (!PortalFrustumGuard.isFiniteMatrix(projection)) {
                     projection = new Matrix4f(baseProjection);
                 }
+                // 远平面诊断：farScale 是"斜裁剪把远平面推远了多少"的直接量，
+                // z_ndc 是"沿视线多远开始被裁"的直接量。两者配合能把"远景缺口"
+                // 归因到具体环节，而不是继续猜是视锥还是编译。
+                // 未启用斜裁剪时不能读 lastFarScale：它是"上一次调用"的残留值，
+                // 会让读数看起来像"缩放了"，而实际根本没改投影矩阵。
+                probeFarScale = useOblique ? ObliqueProjection.lastFarScale : 1.0;
+                probeZndc20 = clipZ(projection, view, renderEye, forward, 20.0);
+                probeZndc65 = clipZ(projection, view, renderEye, forward, 65.0);
 
                 PortalMinecraftAccess minecraftAccess = (PortalMinecraftAccess) minecraft;
                 RenderTarget oldMainTarget = minecraftAccess.aeroportal$getMainRenderTarget();
@@ -680,6 +719,67 @@ public final class PortalRenderHook {
         }
     }
 
+    /**
+     * 沿虚拟相机视线在 {@code distance} 格处取一点，返回它在裁剪空间的 {@code z_ndc}。
+     *
+     * <p>为什么采样"沿视线"而不是"沿门法向"：诊断要回答的是"远处几何会不会被远平面切掉"，
+     * 而远平面作用在视锥上——视线方向上的点才是真正会被远平面截断的那条线。
+     * 沿法向取点会落到视锥外，得到的 z_ndc 没有意义。
+     *
+     * @return {@code z_ndc}；输入退化或 {@code w ≈ 0}（点在相机平面上）时返回 {@link Double#NaN}
+     */
+    static double clipZ(Matrix4f projection, Matrix4f view, Vector3d eye, Vector3d forward, double distance) {
+        if (projection == null || view == null || eye == null || forward == null) {
+            return Double.NaN;
+        }
+        Vector4f world = new Vector4f(
+                (float) (eye.x + forward.x * distance),
+                (float) (eye.y + forward.y * distance),
+                (float) (eye.z + forward.z * distance),
+                1.0f);
+        Vector4f clip = projection.transform(view.transform(world));
+        if (!Float.isFinite(clip.w) || Math.abs(clip.w) < 1.0e-6f) {
+            return Double.NaN;
+        }
+        return clip.z / clip.w;
+    }
+
+    /**
+     * 客户端第三方地形/渲染引擎的存在性摘要（只算一次）。
+     *
+     * <p><b>为什么快照里必须有它：</b>区块可见性走哪条路径完全取决于这一位——
+     * 装了 Sodium/Embeddium 之后原版 {@code ViewArea.sections} 不再是地形真源，
+     * 当前实现（遍历 ViewArea）在那条路径上会收到空列表。没有这条读数，
+     * "门内全黑"会被误判成视锥问题，而不是"根本没有区段对象"。
+     */
+    static String environmentSummary() {
+        String cached = probeEnvironment;
+        if (cached != null) {
+            return cached;
+        }
+        String built;
+        try {
+            built = "sodium=" + modPresence("sodium")
+                    + " embeddium=" + modPresence("embeddium")
+                    + " iris=" + modPresence("iris")
+                    + " flywheel=" + modPresence("flywheel")
+                    + " veil=" + modPresence("veil")
+                    + " modernui=" + modPresence("modernui");
+        } catch (Throwable modListUnavailable) {
+            built = "unavailable";
+        }
+        probeEnvironment = built;
+        return built;
+    }
+
+    private static String modPresence(String modId) {
+        try {
+            return net.neoforged.fml.ModList.get().isLoaded(modId) ? "present" : "absent";
+        } catch (Throwable notReady) {
+            return "unknown";
+        }
+    }
+
     private static AABB portalBoundingBox(PortalGeometry portal) {
         Vector3d[] c = PortalSurfaceRenderer.quadCorners(portal);
         double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY, minZ = Double.POSITIVE_INFINITY;
@@ -703,6 +803,9 @@ public final class PortalRenderHook {
                                               Vector3d cameraEye, Quaternionf viewRotation) {
         Matrix4f projection = new Matrix4f(baseProjection);
         lastObliqueApplied = false;
+        // 提前复位：下面有几条 return 分支根本不调用 applyIfPossible，
+        // 不复位就会把上一扇门的 farScale 当成这一扇的读数。
+        ObliqueProjection.lastFarScale = 1.0f;
         if (destination == null) {
             return projection;
         }
