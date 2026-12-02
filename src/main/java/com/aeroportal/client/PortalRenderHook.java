@@ -271,12 +271,11 @@ public final class PortalRenderHook {
         boolean showDebugOverlay = minecraft.getDebugOverlay() != null
                 && minecraft.getDebugOverlay().showDebugScreen();
         int maxPortals = maxVisiblePortals();
-        int drawn = 0;
         Vector3d camVec = new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z);
+        record PortalCandidate(PortalLink link, PortalGeometry geometry, PortalGeometry mirror,
+                               boolean sameDim, boolean useFbPortal, double distSq) {}
+        List<PortalCandidate> candidates = new java.util.ArrayList<>();
         for (PortalLink link : links) {
-            if (drawn >= maxPortals) {
-                break;
-            }
             if (!link.dimA().equals(minecraft.level.dimension())) {
                 continue;
             }
@@ -289,16 +288,36 @@ public final class PortalRenderHook {
             Vector3d center = new Vector3d(rawGeometry.origin())
                     .fma(rawGeometry.width() * 0.5, rawGeometry.axisW())
                     .fma(rawGeometry.height() * 0.5, rawGeometry.axisH());
+            double distSq = center.distanceSquared(cameraPos.x, cameraPos.y, cameraPos.z);
             // 距离过远的门不渲染：虚拟相机坐标会爆掉，软光栅会挂死
-            if (center.distance(cameraPos.x, cameraPos.y, cameraPos.z) > MAX_RENDER_DISTANCE) {
+            if (distSq > MAX_RENDER_DISTANCE * MAX_RENDER_DISTANCE) {
                 continue;
             }
             boolean backSide = signedDistance < 0.0;
             PortalGeometry geometry = backSide ? rawGeometry.flipped() : rawGeometry;
-            PortalGeometry rawMirror = link.b().resolve(frames);
-            PortalGeometry mirror = (rawMirror != null && backSide) ? rawMirror.flipped() : rawMirror;
             boolean sameDim = link.dimB().equals(minecraft.level.dimension());
             boolean useFbPortal = sameDim && fbPipelineReady;
+            // 离屏同维度门先做主视锥/近平面保护检查，避免视野外的门白占 maxVisiblePortals 名额
+            if (useFbPortal && !depthLimit && shouldCullByMainFrustum(geometry, camVec, event.getFrustum())) {
+                continue;
+            }
+            PortalGeometry rawMirror = link.b().resolve(frames);
+            PortalGeometry mirror = (rawMirror != null && backSide) ? rawMirror.flipped() : rawMirror;
+            candidates.add(new PortalCandidate(link, geometry, mirror, sameDim, useFbPortal, distSq));
+        }
+        if (candidates.size() > 1) {
+            candidates.sort(java.util.Comparator.comparingDouble(PortalCandidate::distSq));
+        }
+        int drawn = 0;
+        for (PortalCandidate candidate : candidates) {
+            if (drawn >= maxPortals) {
+                break;
+            }
+            PortalLink link = candidate.link();
+            PortalGeometry geometry = candidate.geometry();
+            PortalGeometry mirror = candidate.mirror();
+            boolean sameDim = candidate.sameDim();
+            boolean useFbPortal = candidate.useFbPortal();
 
             if (!sameDim) {
                 crossDimLinks.add(link);
@@ -601,6 +620,7 @@ public final class PortalRenderHook {
                                             PortalGeometry portal, PortalGeometry mirrorTarget,
                                             ShaderInstance fbShader) {
         renderDepth++;
+        boolean isOuterDepth = renderDepth == 1;
         try {
             int screenW = minecraft.getWindow().getWidth();
             int screenH = minecraft.getWindow().getHeight();
@@ -608,20 +628,21 @@ public final class PortalRenderHook {
                     event.getCamera().getPosition().x,
                     event.getCamera().getPosition().y,
                     event.getCamera().getPosition().z);
-            double distanceToPlane = Math.abs(portal.signedDistance(cameraPos));
 
             // 近平面边界与贴脸保护：距门较近或相机保护盒与门框相交时禁止主视锥提前剔除，防止 rendered=0
             if (shouldCullByMainFrustum(portal, cameraPos, event.getFrustum())) {
                 return false;
             }
 
-            Optional<PortalScreenBounds.Bounds> computed = PortalScreenBounds.compute(
-                    event.getProjectionMatrix(), cameraPos, event.getCamera().rotation(), portal, screenW, screenH);
-            if (computed.isPresent()) {
-                PortalScreenBounds.Bounds b = computed.get();
-                if (b.width() > 0 && b.height() > 0 && b.width() <= screenW && b.height() <= screenH) {
-                    lastBounds = b.x() + "," + b.y() + " " + b.width() + "x" + b.height();
-                    lastBoundsRect = b;
+            if (isOuterDepth) {
+                Optional<PortalScreenBounds.Bounds> computed = PortalScreenBounds.compute(
+                        event.getProjectionMatrix(), cameraPos, event.getCamera().rotation(), portal, screenW, screenH);
+                if (computed.isPresent()) {
+                    PortalScreenBounds.Bounds b = computed.get();
+                    if (b.width() > 0 && b.height() > 0 && b.width() <= screenW && b.height() <= screenH) {
+                        lastBounds = b.x() + "," + b.y() + " " + b.width() + "x" + b.height();
+                        lastBoundsRect = b;
+                    }
                 }
             }
 
@@ -652,7 +673,6 @@ public final class PortalRenderHook {
                     PortalCameraOrientation.yawPitchFromForward(virtualRotation);
             Vector3d forward = virtual.rotate(new Vector3d(0, 0, -1));
 
-            boolean isOuterDepth = renderDepth == 1;
             if (isOuterDepth) {
                 lastCamera = String.format(
                         "pos=(%.2f,%.2f,%.2f) yaw=%.2f pitch=%.2f roll=%.2f fwd=(%.2f,%.2f,%.2f)",
@@ -686,8 +706,11 @@ public final class PortalRenderHook {
             camera.setup(minecraft.level, ghost, false, false, partialTick);
             // setup 的旋转只有 yaw/pitch，位置还叠了 eyeHeight 插值（按**玩家**实体算的，
             // 不是幽灵的），两处都用完整姿态覆盖掉；反射不可用时保持 setup 的结果。
-            lastPoseExact = PortalCameraPose.apply(camera,
+            boolean poseExact = PortalCameraPose.apply(camera,
                     new Vec3(virtual.position().x, virtual.position().y, virtual.position().z), angles);
+            if (isOuterDepth) {
+                lastPoseExact = poseExact;
+            }
             TextureTarget portalFb = null;
             boolean viewRendered = false;
             try {
@@ -928,7 +951,9 @@ public final class PortalRenderHook {
                                               Vector3d cameraEye, Quaternionf viewRotation,
                                               boolean recordProbe) {
         Matrix4f projection = new Matrix4f(baseProjection);
-        lastObliqueApplied = false;
+        if (recordProbe) {
+            lastObliqueApplied = false;
+        }
         // 提前复位：下面有几条 return 分支根本不调用 applyIfPossible，
         // 不复位就会把上一扇门的 farScale 当成这一扇的读数。
         ObliqueProjection.lastFarScale = 1.0f;
@@ -947,7 +972,10 @@ public final class PortalRenderHook {
         if (plane == null) {
             return projection;
         }
-        lastObliqueApplied = ObliqueProjection.applyIfPossible(projection, plane);
+        boolean applied = ObliqueProjection.applyIfPossible(projection, plane);
+        if (recordProbe) {
+            lastObliqueApplied = applied;
+        }
         return projection;
     }
 

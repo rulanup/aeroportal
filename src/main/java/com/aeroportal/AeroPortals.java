@@ -77,7 +77,9 @@ public class AeroPortals {
         Vector3d origin = new Vector3d(center.x, center.y, center.z)
                 .fma(-1.0, axisW)
                 .fma(-1.5, axisH);
-        Vector3d bOrigin = new Vector3d(origin).fma(-8.0, normal);
+        // 双面门开启后，若把 B 放到 A 背面（-8*normal），从 B 望向 -Z 的视线会正面撞上 A 的背面导致嵌套自遮挡；
+        // 改为放到 A 前侧 10 格（+10*normal），使虚拟相机落在 player 与洋红塔之间且与 A 无视线交叉。
+        Vector3d bOrigin = new Vector3d(origin).fma(10.0, normal);
 
         links.create(
                 PortalEndpoint.world(origin, axisW, axisH, 2, 3),
