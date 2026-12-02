@@ -59,8 +59,8 @@ class PortalFeedbackDefaultsTest {
             assertEquals(0.0, g.signedDistance(corner), 1e-9,
                     "回退面必须严格落在门平面上");
         }
-        // 对照：透视门面确实前移了（否则这条用例证明不了"回退面与前推面是两回事"）
-        assertTrue(PortalSurfaceRenderer.apertureCapOffset(g) > 0.4,
-                "透视门面应当前移（门框居中时约 0.49）");
+        // 透视门面同样是零厚度薄片：两条路径都不许前移，否则斜看时会飘出黑曜石边框
+        assertEquals(0.0, PortalSurfaceRenderer.apertureCapOffset(g), 1e-9,
+                "透视门面与回退内衬都必须贴在中轴平面上");
     }
 }

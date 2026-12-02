@@ -173,6 +173,87 @@ class ObliqueProjectionTest {
                 "前推量不能大到削掉出口前方 1 格的目标世界");
     }
 
+    /**
+     * 斜投影会把 {@code Frustum} 的"视锥偏移方向"从视线方向拧到裁剪平面法向上。
+     *
+     * <p><b>这条用例钉的是一台真机缺陷的根因：</b>平视门洞时远景草地整片消失，
+     * 抬头或低头就立刻恢复。机制是——原版 {@code Frustum.calculateFrustum} 取
+     * {@code (投影·视图)} 的<b>第 2 行</b>当 {@code viewVector}；标准透视下那正是相机的
+     * 后方方向，而 {@code offsetToFullyIncludeCameraCube} 就沿它把剔除体整体后移。
+     * 斜投影把第 2 行换成了裁剪平面（{@code c = 2·plane/(plane·q)}），于是那个方向变成
+     * <b>目标门平面法向</b>——沿它平移剔除体，平移量取决于门法向与视线的夹角，也就是
+     * 取决于俯仰角。平视时两者接近垂直、平移量最大，远景区段被整片挤出。
+     *
+     * <p>所以离屏通道必须**一次都不移动**视锥基准点（见 {@code FrustumMixin}）。
+     * 这条断言把这个前提固定下来：一旦有人把偏移逻辑放回去，这里先红。
+     */
+    @Test
+    void testObliqueProjectionRotatesTheFrustumOffsetDirectionAwayFromTheViewAxis() {
+        Quaternionf camRot = new Quaternionf().rotationY((float) Math.PI); // 看向 +Z
+        Matrix4f view = PortalCameraOrientation.viewMatrix(camRot);
+        Matrix4f base = perspective();
+        // 标准透视下 (投影·视图) 第 2 行的空间部分沿**相机前向**（m22 < 0 把它翻成前方），
+        // 于是原版循环里的 camX -= viewVector*4 正好是"沿视线后退"，语义正确。
+        Vector3d forward = new Quaternionf(camRot).transform(new Vector3d(0, 0, -1));
+
+        Vector3d standardDir = secondRowDirection(base, view);
+        assertTrue(angleDegrees(standardDir, forward) < 15.0,
+                "标准透视下第 2 行必须基本沿相机前向，实测夹角 "
+                        + angleDegrees(standardDir, forward) + " 度");
+
+        // 关键：门平面法向与视线成 60°（正对时两者平行，方向恰好退化、测不出问题——
+        // 而这正是"平视时看起来像原版、斜看/俯视才暴露"的原因）。
+        // axisW 与 axisH 正交归一，法向 = axisW × axisH = (-0.866, 0, 0.5)
+        Vector3d axisW = new Vector3d(0.5, 0.0, 0.8660254037844386);
+        PortalGeometry tilted = new PortalGeometry(new Vector3d(0, 0, 0),
+                axisW, new Vector3d(0, 1, 0), 2, 3);
+        Vector3d normal = tilted.normal();
+        assertEquals(60.0, angleDegrees(normal, forward), 1.0,
+                "用例前提：门法向与视线成 60°");
+
+        Vector4f plane = ObliqueProjection.destinationClipPlane(
+                tilted, new Vector3d(0, 0, -3), new Quaternionf(camRot).conjugate(), 0.56);
+        assertNotNull(plane);
+        Matrix4f oblique = new Matrix4f(base);
+        assertTrue(ObliqueProjection.applyIfPossible(oblique, plane));
+
+        Vector3d obliqueDir = secondRowDirection(oblique, view);
+        double deviation = angleDegrees(obliqueDir, forward);
+        assertTrue(deviation > 40.0,
+                "斜投影下第 2 行必须明显偏离视线方向（它已变成门平面法向），实测 "
+                        + deviation + " 度");
+
+        // 行为后果：沿这个方向平移剔除体，会把它本该覆盖的远景区段整片挤出集合。
+        Vector3d eye = new Vector3d(0, 0, -3);
+        Matrix4f viewAtEye = PortalCameraOrientation.viewMatrix(camRot);
+        net.minecraft.client.renderer.culling.Frustum kept =
+                new net.minecraft.client.renderer.culling.Frustum(viewAtEye, oblique);
+        kept.prepare(eye.x, eye.y, eye.z);
+        net.minecraft.client.renderer.culling.Frustum shifted =
+                new net.minecraft.client.renderer.culling.Frustum(viewAtEye, oblique);
+        Vector3d moved = new Vector3d(eye).fma(64.0, obliqueDir);
+        shifted.prepare(moved.x, moved.y, moved.z);
+
+        Vector3d ahead = new Vector3d(eye).fma(20.0, forward);
+        net.minecraft.world.phys.AABB section = new net.minecraft.world.phys.AABB(
+                ahead.x - 8, ahead.y - 8, ahead.z - 8, ahead.x + 8, ahead.y + 8, ahead.z + 8);
+        assertTrue(kept.isVisible(section), "基准点不动时必须看到正前方 20 格的区段");
+        assertFalse(shifted.isVisible(section),
+                "沿斜投影的第 2 行方向把基准点推 64 格后，同一个区段必须掉出视锥——"
+                        + "这就是「平视时远景整片消失、抬头又恢复」的机制");
+    }
+
+    /** {@code (投影·视图)} 第 2 行的空间部分归一化——即原版 {@code Frustum#viewVector} 的方向。 */
+    private static Vector3d secondRowDirection(Matrix4f projection, Matrix4f view) {
+        Matrix4f m = new Matrix4f(projection).mul(view);
+        return new Vector3d(m.m02(), m.m12(), m.m22()).normalize();
+    }
+
+    private static double angleDegrees(Vector3d a, Vector3d b) {
+        double dot = Math.max(-1.0, Math.min(1.0, a.normalize().dot(b.normalize())));
+        return Math.toDegrees(Math.acos(dot));
+    }
+
     @Test
     void testDegenerateInputsAreReportedInsteadOfSilentlyIgnored() {
         // 平面非有限：必须报"没生效"，而不是悄悄返回原矩阵让调用方以为裁上了

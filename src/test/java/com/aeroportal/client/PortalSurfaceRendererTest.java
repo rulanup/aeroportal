@@ -207,27 +207,48 @@ class PortalSurfaceRendererTest {
      *   <li>两角点门框路径：门面在方块边界（整数坐标）→ 不前移（前移会让门洞看起来变大）。</li>
      * </ul>
      */
+    /**
+     * 门面必须**零厚度薄片、严格贴在中轴平面上**，不许沿法向推出门框。
+     *
+     * <p>回归锚点：曾经这里返回 0.5-ε（想用几何外推模拟 IP 的逐片元外框裁剪），
+     * 实机上表现为斜看/俯看时深色薄片悬空飘出黑曜石边框。现在两条建门路径都必须是 0。
+     */
     @Test
-    void testApertureCapOffsetDependsOnWhereTheFrameSits() {
+    void testApertureCapOffsetIsAlwaysZeroForThinSheetGeometry() {
         PortalGeometry centered = new PortalGeometry(new Vector3d(0, 0, 5.5),
                 new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
-        assertEquals(0.5 - PortalSurfaceRenderer.APERTURE_CAP_EPSILON,
-                PortalSurfaceRenderer.apertureCapOffset(centered), EPS,
-                "门框跨平面 ±0.5 时，门面要前移到门框前表面内侧");
+        assertEquals(0.0, PortalSurfaceRenderer.apertureCapOffset(centered), EPS,
+                "黑曜石扫描器路径（门框居中）也不许前移——前移就会飘出边框");
 
         PortalGeometry boundary = new PortalGeometry(new Vector3d(0, 0, 5.0),
                 new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
         assertEquals(0.0, PortalSurfaceRenderer.apertureCapOffset(boundary), EPS,
-                "门框整体在背面时不需要前移");
+                "两角点门框路径同样不许前移");
+
+        // 端到端：真正画出去的四角必须与门平面共面（有符号距离为 0）
+        for (PortalGeometry g : new PortalGeometry[]{centered, boundary}) {
+            Vector3d[] corners = PortalSurfaceRenderer.quadCornersWithMarginAndOffset(
+                    g, PortalSurfaceRenderer.PORTAL_QUAD_EDGE_MARGIN,
+                    PortalSurfaceRenderer.apertureCapOffset(g));
+            for (Vector3d corner : corners) {
+                assertEquals(0.0, g.signedDistance(corner), EPS,
+                        "门面四角必须严格落在门框中轴平面上，不许突出边框");
+            }
+        }
     }
 
     /** 前移只改深度与覆盖，不改画面内容：四角必须整体平移同样的量，形状与面积不变。 */
+    /**
+     * {@code quadCornersWithMarginAndOffset} 的平移语义本身仍要成立（回退内衬与将来可能
+     * 的偏移都用它），但**当前生产取值必须是 0**——这条用例把"能力"与"默认策略"分开钉住。
+     */
     @Test
     void testOffsetQuadIsAPureTranslationAlongTheNormal() {
         PortalGeometry g = new PortalGeometry(new Vector3d(0, 0, 5.5),
                 new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
-        double offset = PortalSurfaceRenderer.apertureCapOffset(g);
-        assertTrue(offset > 0.4, "前提：这一扇门属于居中门框，前移量应当接近 0.5");
+        assertEquals(0.0, PortalSurfaceRenderer.apertureCapOffset(g), EPS,
+                "生产默认偏移必须为 0（零厚度薄片贴中轴平面）");
+        double offset = 0.5;
 
         Vector3d[] flat = PortalSurfaceRenderer.quadCornersWithMargin(g, 0.0);
         Vector3d[] lifted = PortalSurfaceRenderer.quadCornersWithMarginAndOffset(g, 0.0, offset);

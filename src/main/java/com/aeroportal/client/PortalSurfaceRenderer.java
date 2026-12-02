@@ -248,11 +248,16 @@ public final class PortalSurfaceRenderer {
      * 半整数还是整数，是纯函数、可单测。
      */
     public static double apertureCapOffset(PortalGeometry geometry) {
-        double half = PortalRenderDebug.frameHalfThickness(geometry);
-        if (half <= 0.0) {
-            return 0.0;
-        }
-        return half - APERTURE_CAP_EPSILON;
+        // 恒为 0：门面与前移量彻底解耦。
+        //
+        // 曾经这里返回 0.5-ε，想用"把四边形挪到门框前表面"来消除源侧门框的阶梯遮挡
+        // （对照 IP 的 FrontClipping#setupOuterClipping）。实机证明这个几何近似是错的：
+        // 四边形一旦离开门框中轴平面，斜看/俯看时它会**悬空飘出黑曜石边框之外**，
+        // 表现为门洞里一块深色薄片飘在框外。IP 那条路靠的是逐片元的裁剪平面，
+        // 不是把几何推出去；在没有 shader clip plane 的前提下（GL3.2 core 已无 gl_ClipPlane，
+        // 改全部 core shader 又违背轻量架构），正确取舍是**让门面严格贴在中轴平面上**，
+        // 由深度测试正常处理门框遮挡。
+        return 0.0;
     }
 
     /**
