@@ -316,7 +316,10 @@ public final class PortalTeleportService {
         float yaw = (float) Math.toDegrees(Math.atan2(-newLook.x, newLook.z));
         float pitch = (float) Math.toDegrees(-Math.asin(Math.max(-1.0, Math.min(1.0, newLook.y))));
 
+        BlockPos anchor = BlockPos.containing(newPos.x, newPos.y, newPos.z);
         if (destinationDim.equals(level.dimension())) {
+            // 同维度远距离传送同样给落点区块挂 PORTAL 票据，确保跨区块落地的实体保持 ENTITY_TICKING
+            level.getChunkSource().addRegionTicket(TicketType.PORTAL, new ChunkPos(anchor), 3, anchor);
             entity.teleportTo(newPos.x, newPos.y, newPos.z);
             entity.setDeltaMovement(newVel.x, newVel.y, newVel.z);
             entity.setYRot(yaw);
@@ -338,7 +341,6 @@ public final class PortalTeleportService {
         if (target == null) {
             return;
         }
-        BlockPos anchor = BlockPos.containing(newPos.x, newPos.y, newPos.z);
         target.getChunkSource().addRegionTicket(TicketType.PORTAL, new ChunkPos(anchor), 3, anchor);
         // 在切维数据包发出前先激活客户端抑制窗口，保证 SuppressLoading 包先于 Respawn 包抵达
         notifySuppressLoading(entity);
