@@ -2,6 +2,7 @@ package com.aeroportal.mixin.client;
 
 import com.aeroportal.client.PortalLevelRendererState;
 import com.aeroportal.client.PortalRenderHook;
+import com.aeroportal.client.PortalSectionProbe;
 import com.aeroportal.client.SectionListLock;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.util.ArrayList;
@@ -199,6 +200,10 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
         PortalRenderHook.probeDrawnCenter = drawable == 0
                 ? "none"
                 : String.format(Locale.ROOT, "(%.1f,%.1f,%.1f)", sumX / drawable, sumY / drawable, sumZ / drawable);
+        // 按递归深度隔离写入：每个离屏通道（含嵌套）各占一个槽位。
+        // 这是"857 → 13"那对假读数的根治点——两个数从此不可能再来自不同通道。
+        PortalSectionProbe.recordDraw(PortalRenderHook.currentRenderDepth(),
+                this.visibleSections.size(), drawable, PortalRenderHook.probeDrawnCenter);
     }
 
     @Override

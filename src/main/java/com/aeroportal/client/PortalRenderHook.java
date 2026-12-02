@@ -201,6 +201,16 @@ public final class PortalRenderHook {
     }
 
     /** 当前是否正处于传送门透视重入渲染期间（供客户端 Mixin 隔离视锥与遮挡图状态）。 */
+    /**
+     * 当前离屏递归深度（0 = 主画面，1 = 第一层门内，2 = 门里看门）。
+     *
+     * <p>探针按这个深度分槽记录。不分槽时一次帧里多个离屏通道会互相覆盖，
+     * 快照就会并排印出"最外层的 inFrustum 配最内层的 visibleAtDraw"这种假读数。
+     */
+    public static int currentRenderDepth() {
+        return renderDepth;
+    }
+
     public static boolean isRenderingPortalView() {
         return renderDepth > 0;
     }
@@ -214,6 +224,10 @@ public final class PortalRenderHook {
         // 达到上限时**不再直接 return**：那样内层门面什么都不画，门洞里会留下一个
         // 纯黑矩形（FBO 未写入的区域）。改为用目标维度的天空/雾色填一块不透明底面。
         boolean depthLimit = renderDepth >= nestedRenderDepth();
+        if (renderDepth == 0) {
+            // 每帧（主画面通道）清空一次分层探针：上一帧的读数不许冒充本帧。
+            PortalSectionProbe.reset();
+        }
         List<PortalLink> links = ClientPortalCache.links();
         lastLinkCount = links.size();
         if (links.isEmpty()) {
@@ -422,6 +436,9 @@ public final class PortalRenderHook {
         } else {
             insideGrid = false;
         }
+        // 区段读数一律取自 depth=1（最外层离屏通道 = "透过门看进去"那一层）。
+        // 更深层的数字单独汇总进 note，供判断嵌套门是否有别的问题。
+        PortalSectionProbe.Slot outer = PortalSectionProbe.slot(1);
         PortalRenderDebug snapshot = new PortalRenderDebug(
                 frameCounter,
                 renderDepth,
@@ -436,8 +453,8 @@ public final class PortalRenderHook {
                 probeFrustumOrigin,
                 loadedChunks,
                 viewAreaSections,
-                probeSectionsInFrustum,
-                probeSectionsCompiled,
+                outer.inFrustum(),
+                outer.compiled(),
                 probeSectionUpdateCalled,
                 probeFrustumApplied,
                 lastObliqueApplied,
@@ -450,12 +467,17 @@ public final class PortalRenderHook {
                 probeZndc20,
                 probeZndc65,
                 environmentSummary(),
-                probeSectionsDrawable,
-                probeVisibleAtDraw,
-                probeDrawableSections,
-                probeDrawnCenter,
+                outer.drawableSolid(),
+                outer.visibleAtDraw(),
+                outer.drawn(),
+                outer.center(),
                 probeApplyFrustumBlocked,
                 "collected=" + probeCollectedSections
+                        // drawable 的口径必须写清楚：solid 只数实体层，超平坦世界里空气层天然为空，
+                        // 数字小是正常的；drawableAny 才是"任一层有网格"的可视地形量。
+                        + " drawableSolid=" + outer.drawableSolid()
+                        + " drawableAny=" + outer.drawableAny()
+                        + " inner=" + PortalSectionProbe.describeInner(1)
                         + (lastFailure == null ? "" : " lastFailure=" + lastFailure));
         PortalRenderDebugLogger.publish(snapshot);
     }

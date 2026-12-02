@@ -20,6 +20,7 @@ import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.event.RenderFrameEvent;
 import org.joml.Vector3d;
 
 /**
@@ -69,9 +70,42 @@ public final class ClientPortalTeleportPrediction {
     private ClientPortalTeleportPrediction() {
     }
 
+    /**
+     * 穿门检测挂在<b>渲染帧开始</b>，而不是 tick 之后。
+     *
+     * <p><b>为什么必须早于相机计算：</b>{@code GameRenderer#render} 一开始就会
+     * {@code camera.setup(...)}，之后整帧的视图矩阵、雾、实体朝向全部由它派生。
+     * 只要位置在那一刻之后才改，这一帧渲染出来的就还是"门这边"的视角——玩家看到的是
+     * 一帧旧画面接一帧新画面，也就是"传送感"。{@link RenderFrameEvent.Pre} 正好在
+     * {@code camera.setup} 之前触发，在这里把位置/插值端点/朝向/速度一次性写完，
+     * 同一帧渲染的就是门后的新视角，不再有 1 tick 的视觉跳变。
+     *
+     * <p><b>为什么不在这里发确认包：</b>包序是防拉回的前提（见类注释）——本 tick 的移动包
+     * 必须先到服务端，确认包才能在后。渲染阶段发包会打乱这个顺序。所以这里只做本地原子更新，
+     * 把确认包<b>排队</b>到下一次 {@code ClientTickEvent.Post} 再发。
+     */
+    @SubscribeEvent
+    public static void onRenderFramePre(RenderFrameEvent.Pre event) {
+        detectAndApplyLocally();
+    }
+
     @SubscribeEvent
     public static void onClientTick(ClientTickEvent.Post event) {
-        tick();
+        tickCounter++;
+        flushPendingConfirmation();
+    }
+
+    /**
+     * 本帧是否应当做穿门检测（纯函数，便于单测打真值表）。
+     *
+     * @param renderingPortalView 离屏渲染期间相机是虚拟的、玩家并没有真的移动，必须跳过
+     * @param passenger           乘客由载具带着走，单独传玩家会把它从船上拽下来
+     * @param onCooldown          刚过完门，插值端点仍在门附近，再判会立刻穿回来
+     * @param hasPrevious         第一帧没有上一位置，只能采样不能判定
+     */
+    static boolean shouldDetectNow(boolean renderingPortalView, boolean passenger,
+                                   boolean onCooldown, boolean hasPrevious) {
+        return !renderingPortalView && !passenger && !onCooldown && hasPrevious;
     }
 
     @SubscribeEvent
@@ -83,9 +117,11 @@ public final class ClientPortalTeleportPrediction {
         lastFeet = null;
         lastFrame.clear();
         cooldownUntil = Long.MIN_VALUE;
+        pendingConfirmation = null;
     }
 
-    static void tick() {
+    /** 本地检测 + 本地原子更新（渲染帧开始，早于相机计算）。 */
+    static void detectAndApplyLocally() {
         Minecraft minecraft = Minecraft.getInstance();
         LocalPlayer player = minecraft.player;
         if (player == null || minecraft.level == null) {
@@ -102,13 +138,8 @@ public final class ClientPortalTeleportPrediction {
             lastFeet = null;
             return;
         }
-        tickCounter++;
         Vector3d feet = new Vector3d(player.getX(), player.getY(), player.getZ());
-        if (lastFeet == null) {
-            lastFeet = feet;
-            return;
-        }
-        if (tickCounter < cooldownUntil) {
+        if (!shouldDetectNow(false, false, tickCounter < cooldownUntil, lastFeet != null)) {
             lastFeet = feet;
             return;
         }
@@ -123,6 +154,27 @@ public final class ClientPortalTeleportPrediction {
         }
         lastFeet = feet;
     }
+
+    /**
+     * 把排队的确认包发出去（tick 末尾）。
+     *
+     * <p>顺序不可换：本 tick 的移动包先到服务端，服务端先做权威传送，再收到确认包——
+     * 差值只剩一 tick 的正常位移，不会触发"移动过快"拉回。渲染阶段直接发包会把这个顺序打乱。
+     */
+    static void flushPendingConfirmation() {
+        Pending pending = pendingConfirmation;
+        if (pending == null) {
+            return;
+        }
+        pendingConfirmation = null;
+        AeroPortalsNetwork.sendPrediction(pending.linkId(), true, pending.preCrossFeet());
+    }
+
+    /** 排队待发的确认包（渲染阶段只排队，tick 末尾才发）。 */
+    private record Pending(UUID linkId, Vector3d preCrossFeet) {
+    }
+
+    private static volatile Pending pendingConfirmation;
 
     private static boolean tryCross(LocalPlayer player, PortalLink link, PortalFrameProvider frames,
                                     Vector3d feet) {
@@ -154,7 +206,8 @@ public final class ClientPortalTeleportPrediction {
         apply(player, newFeet, newPreviousFeet, velocity, newLook);
 
         // 上报的是"穿门前的脚位"：落点由服务端自己算，保证两侧逐位一致。
-        AeroPortalsNetwork.sendPrediction(link.id(), true, feet);
+        // 只排队，不在这里发——渲染阶段发包会打乱"移动包 → 确认包"的顺序（见 flushPendingConfirmation）。
+        pendingConfirmation = new Pending(link.id(), feet);
 
         cooldownUntil = tickCounter + COOLDOWN_TICKS;
         // 穿门后插值端点必须立刻换成映射后的位置，否则下一 tick 会从旧位置再判一次

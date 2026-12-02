@@ -1,6 +1,7 @@
 package com.aeroportal.mixin.client;
 
 import com.aeroportal.client.PortalRenderHook;
+import com.aeroportal.client.PortalSectionProbe;
 import java.util.List;
 import javax.annotation.Nullable;
 import net.minecraft.client.Camera;
@@ -24,6 +25,14 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  */
 @Mixin(SectionOcclusionGraph.class)
 public abstract class SectionOcclusionGraphMixin {
+
+    /** 参与"可画"判定的渲染层；{@code translucent} 也算，因为水面/玻璃同样是可见地形。 */
+    private static final net.minecraft.client.renderer.RenderType[] LAYERS = {
+            net.minecraft.client.renderer.RenderType.solid(),
+            net.minecraft.client.renderer.RenderType.cutoutMipped(),
+            net.minecraft.client.renderer.RenderType.cutout(),
+            net.minecraft.client.renderer.RenderType.translucent()
+    };
 
     @Shadow
     @Nullable
@@ -71,14 +80,13 @@ public abstract class SectionOcclusionGraphMixin {
         visibleSections.clear();
         if (this.viewArea == null || this.viewArea.sections == null || frustum == null) {
             PortalRenderHook.probeViewAreaSections = 0;
-            PortalRenderHook.probeSectionsInFrustum = 0;
-            PortalRenderHook.probeSectionsCompiled = 0;
-            PortalRenderHook.probeSectionsDrawable = 0;
+            PortalSectionProbe.recordCollection(PortalRenderHook.currentRenderDepth(), 0, 0, 0, 0);
             return;
         }
         int total = 0;
         int compiled = 0;
-        int drawable = 0;
+        int drawableSolid = 0;
+        int drawableAny = 0;
         for (SectionRenderDispatcher.RenderSection section : this.viewArea.sections) {
             if (section == null) {
                 continue;
@@ -95,15 +103,33 @@ public abstract class SectionOcclusionGraphMixin {
                 if (!section.isDirty()) {
                     compiled++;
                 }
+                // 两个可画计数必须分开记，它们回答的是两个不同问题：
+                //   drawableSolid —— 只有实体层有网格的区段数（超平坦世界里空气层天然为空，
+                //                    这个数小是<b>正常</b>的，不代表渲染出问题）；
+                //   drawableAny   —— 任一层（solid / cutout_mipped / cutout / translucent）
+                //                    有网格就算，才是"这一块地形能不能看见"的量。
+                // 之前只记 solid 又在快照里叫 drawable，看起来像"6600 编译完只剩 8 个能画"，
+                // 把真正的阻断点藏了起来。
+                boolean anyLayer = false;
+                for (net.minecraft.client.renderer.RenderType layer : LAYERS) {
+                    if (!section.getCompiled().isEmpty(layer)) {
+                        anyLayer = true;
+                        break;
+                    }
+                }
+                if (anyLayer) {
+                    drawableAny++;
+                }
                 if (!section.getCompiled().isEmpty(net.minecraft.client.renderer.RenderType.solid())) {
-                    drawable++;
+                    drawableSolid++;
                 }
             }
         }
         PortalRenderHook.probeViewAreaSections = total;
-        PortalRenderHook.probeSectionsInFrustum = visibleSections.size();
-        PortalRenderHook.probeSectionsCompiled = compiled;
-        PortalRenderHook.probeSectionsDrawable = drawable;
+        // 按递归深度隔离写入：最外层（depth=1）与嵌套子通道各占一个槽位，
+        // 不会再出现"最外层的 inFrustum 配最内层的 visibleAtDraw"这种假读数。
+        PortalSectionProbe.recordCollection(PortalRenderHook.currentRenderDepth(),
+                visibleSections.size(), compiled, drawableSolid, drawableAny);
         if (camPos != null && visibleSections.size() > 1) {
             final double cx = camPos.x;
             final double cy = camPos.y;
