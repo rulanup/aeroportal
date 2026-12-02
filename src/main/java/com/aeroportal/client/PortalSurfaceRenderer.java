@@ -1,12 +1,25 @@
 package com.aeroportal.client;
 
 import com.aeroportal.portal.PortalGeometry;
+import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.platform.GlStateManager;
+import com.mojang.blaze3d.shaders.Uniform;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.vertex.BufferBuilder;
+import com.mojang.blaze3d.vertex.BufferUploader;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.Tesselator;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.blaze3d.vertex.VertexFormat;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
+import net.minecraft.client.renderer.ShaderInstance;
+import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector3d;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL32;
 
 /**
  * 门面「视觉占位」渲染器：把门的矩形区域填成半透明四边形，再叠一条中线。
@@ -80,6 +93,81 @@ public final class PortalSurfaceRenderer {
                 withAlpha(CENTER_LINE_RGB, CENTER_LINE_ALPHA));
 
         buffers.endBatch(RenderType.debugQuads());
+    }
+
+    /**
+     * 在主帧缓冲上绘制严格对齐门框内孔的 3D 门面四边形，并通过屏幕空间 UV
+     * （{@code gl_FragCoord.xy / (w, h)}）采样离屏 FBO 中的传送门画面。
+     *
+     * <p>核心性质：
+     * <ul>
+     *   <li>开启深度测试并写入深度：前景黑曜石门框、遮挡方块与玩家手臂自然遮挡门内画面；</li>
+     *   <li>关闭混合并输出 {@code alpha = 1.0}：消除调试蓝膜，正常连接时 100% 透明无染色；</li>
+     *   <li>开启 {@link GL32#GL_DEPTH_CLAMP}：近距离（&lt; 0.25 格）时防止门面顶点被相机近平面裁掉闪断。</li>
+     * </ul>
+     */
+    public static void renderFramebufferQuad(PortalGeometry geometry,
+                                             Vec3 cameraPos,
+                                             RenderTarget portalFb,
+                                             ShaderInstance shader,
+                                             Matrix4f modelView,
+                                             Matrix4f projection) {
+        if (geometry == null || cameraPos == null || portalFb == null || shader == null
+                || modelView == null || projection == null) {
+            return;
+        }
+        GlStateManager._colorMask(true, true, true, true);
+        GlStateManager._enableDepthTest();
+        RenderSystem.depthFunc(GL11.GL_LEQUAL);
+        GlStateManager._depthMask(true);
+        RenderSystem.disableBlend();
+        GlStateManager._enableCull();
+        GL11.glEnable(GL32.GL_DEPTH_CLAMP);
+        try {
+            shader.setSampler("DiffuseSampler", portalFb.getColorTextureId());
+            Uniform widthUniform = shader.getUniform("w");
+            if (widthUniform != null) {
+                widthUniform.set((float) portalFb.width);
+            }
+            Uniform heightUniform = shader.getUniform("h");
+            if (heightUniform != null) {
+                heightUniform.set((float) portalFb.height);
+            }
+            if (shader.MODEL_VIEW_MATRIX != null) {
+                shader.MODEL_VIEW_MATRIX.set(modelView);
+            }
+            if (shader.PROJECTION_MATRIX != null) {
+                shader.PROJECTION_MATRIX.set(projection);
+            }
+            shader.apply();
+
+            Vector3d[] corners = quadCorners(geometry);
+            Tesselator tesselator = RenderSystem.renderThreadTesselator();
+            BufferBuilder builder = tesselator.begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
+            addRelativeVertex(builder, corners[0], cameraPos);
+            addRelativeVertex(builder, corners[1], cameraPos);
+            addRelativeVertex(builder, corners[2], cameraPos);
+            addRelativeVertex(builder, corners[0], cameraPos);
+            addRelativeVertex(builder, corners[2], cameraPos);
+            addRelativeVertex(builder, corners[3], cameraPos);
+            BufferUploader.draw(builder.buildOrThrow());
+
+            shader.clear();
+        } finally {
+            GL11.glDisable(GL32.GL_DEPTH_CLAMP);
+            RenderSystem.enableBlend();
+            RenderSystem.defaultBlendFunc();
+            GlStateManager._depthMask(true);
+            GlStateManager._enableCull();
+        }
+    }
+
+    private static void addRelativeVertex(BufferBuilder builder, Vector3d corner, Vec3 cameraPos) {
+        builder.addVertex(
+                        (float) (corner.x - cameraPos.x),
+                        (float) (corner.y - cameraPos.y),
+                        (float) (corner.z - cameraPos.z))
+                .setColor(255, 255, 255, 255);
     }
 
     /**

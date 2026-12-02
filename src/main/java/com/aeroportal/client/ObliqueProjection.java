@@ -1,6 +1,9 @@
 package com.aeroportal.client;
 
+import com.aeroportal.portal.PortalGeometry;
 import org.joml.Matrix4f;
+import org.joml.Quaternionf;
+import org.joml.Vector3d;
 import org.joml.Vector4f;
 
 /**
@@ -60,5 +63,23 @@ public final class ObliqueProjection {
         projection.m22(m22);
         projection.m32(m32);
         return projection;
+    }
+
+    /**
+     * 计算目标侧出口门在视图空间下的斜裁剪平面方程 {@code n·p + d = 0}，
+     * 并沿出口外法线前推 {@code forwardOffset} 格，彻底裁掉与出口平面共面或微突出
+     * 门框内缘的黑曜石/门框方块（消除门内画面顶部的死黑边）。
+     */
+    public static Vector4f destinationClipPlane(PortalGeometry destination,
+                                                Vector3d cameraEye,
+                                                Quaternionf viewRotation,
+                                                double forwardOffset) {
+        Vector3d normalWorld = destination.normal();
+        Vector3d clipOrigin = new Vector3d(destination.origin()).fma(forwardOffset, normalWorld);
+        Vector3d normalView = new Quaternionf(viewRotation).transform(normalWorld, new Vector3d());
+        Vector3d pointView = new Quaternionf(viewRotation)
+                .transform(clipOrigin.sub(cameraEye), new Vector3d());
+        double d = -normalView.dot(pointView);
+        return new Vector4f((float) normalView.x, (float) normalView.y, (float) normalView.z, (float) d);
     }
 }

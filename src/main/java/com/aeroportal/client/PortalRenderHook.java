@@ -7,9 +7,12 @@ import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalLinkManager;
 import com.aeroportal.portal.Pose;
 import com.aeroportal.portal.PortalTransform;
+import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
+import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL30;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import java.util.List;
@@ -18,10 +21,12 @@ import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
+import net.minecraft.client.renderer.ShaderInstance;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -73,8 +78,13 @@ public final class PortalRenderHook {
     /** 当前重入深度：nestedRenderDepth 控制「门里看门」能画几层。 */
     private static int renderDepth;
     private static boolean reentrancySupported = true;
-    /** 门到相机的最大渲染距离（方块）。 */
+    /** 离屏传送门渲染帧缓冲（同视口大小，带深度缓冲）。 */
+    private static final PortalRenderFrameBuffer PORTAL_FRAME_BUFFER = new PortalRenderFrameBuffer();
+    /** 门到相机的最小/最大渲染距离（方块）。下限贴近平面 0.02 配合深度钳制避免近距离闪断。 */
+    private static final double MIN_RENDER_DISTANCE = 0.02;
     private static final double MAX_RENDER_DISTANCE = 128.0;
+    /** 出口斜裁剪平面沿外法线前推距离：消除目的地黑曜石/门框自身共面或内缘残留的顶部黑边。 */
+    private static final double OBLIQUE_CLIP_FORWARD_OFFSET = 0.08;
     /** 跨维度地形每列向下画的裙边高度（方块）。 */
     private static final double SKIRT_DEPTH = 6.0;
     private static final boolean PORTAL_VIEW_ENABLED =
@@ -122,22 +132,22 @@ public final class PortalRenderHook {
                     new org.joml.Vector3d(cameraPos.x, cameraPos.y, cameraPos.z), 96.0);
             com.aeroportal.compat.SableCompat.refresh(minecraft.level, minecraft.level.getGameTime());
         }
-        PoseStack poseStack = event.getPoseStack();
-        MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
-
-        poseStack.pushPose();
-        poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
-        Matrix4f matrix = poseStack.last().pose();
-
         // 视野里可能有多扇门：每扇都要能看穿，不能只渲染第一扇
         List<PortalGeometry> viewPortals = new java.util.ArrayList<>();
         List<PortalGeometry> viewMirrors = new java.util.ArrayList<>();
+        List<PortalGeometry> overlayPortals = new java.util.ArrayList<>();
+        List<Integer> overlayColors = new java.util.ArrayList<>();
         // 跨维度门也可能是多扇。之前这里用三个单变量，循环里被反复覆盖，
         // 结果只有**最后遍历到的那一扇**会画出线框地形——同一屏两扇跨维度门时另一扇是空的。
         // 和"每扇同维度门都要看穿"是同一类错误：缓存了"最后一个"而不是"所有"。
         List<PortalLink> crossDimLinks = new java.util.ArrayList<>();
         List<PortalGeometry> crossDimAs = new java.util.ArrayList<>();
         List<PortalGeometry> crossDimBs = new java.util.ArrayList<>();
+        ShaderInstance fbShader = PortalRenderShaders.portalFbShader();
+        boolean fbPipelineReady = reentrancySupported && PORTAL_VIEW_ENABLED
+                && fbShader != null && (minecraft instanceof PortalMinecraftAccess);
+        boolean showDebugOverlay = minecraft.getDebugOverlay() != null
+                && minecraft.getDebugOverlay().showDebugScreen();
         int maxPortals = maxVisiblePortals();
         int drawn = 0;
         for (PortalLink link : links) {
@@ -148,10 +158,10 @@ public final class PortalRenderHook {
                 continue;
             }
             PortalGeometry geometry = link.a().resolve(frames);
-            // 相机离门面太近（含正好在平面上）时跳过：退化矩阵会让软光栅卡死
-            double distanceToPlane = Math.abs(geometry.signedDistance(
-                    new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z)));
-            if (distanceToPlane < 0.75) {
+            double signedDistance = geometry.signedDistance(
+                    new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z));
+            // 仅在背面或紧贴平面（< 0.02 格）时跳过；近距离（< 0.25 格）配合深度钳制照常渲染
+            if (signedDistance < MIN_RENDER_DISTANCE) {
                 continue;
             }
             // 距离过远的门不渲染：虚拟相机坐标会爆掉，软光栅会挂死
@@ -159,49 +169,61 @@ public final class PortalRenderHook {
                 continue;
             }
             PortalGeometry mirror = link.b().resolve(frames);
-            // 每扇门重新取消费者：下面门面渲染会 flush 自己的 debugQuads 批次，
-            // 跨迭代复用一个已 build 掉的 builder 会让 addVertex 抛 "Not building!"。
-            VertexConsumer consumer = buffers.getBuffer(RenderType.lines());
-            // 只画门框描边：门面本身由透视渲染填充
-            float[] color = drawn == 0 ? new float[]{0.35f, 0.85f, 1.0f} : new float[]{1.0f, 0.35f, 0.35f};
-            drawOutline(consumer, matrix, geometry, color);
-            // 门面占位：透视不可用（跨维度尚未出画面、或相机角度不对）时，
-            // 门也不至于只剩两根描边线。它自收 debugQuads 批次，不影响上面的 lines 批次。
-            PortalSurfaceRenderer.render(buffers, poseStack, geometry, 0x5FF0FFFF);
+            boolean sameDim = link.dimB().equals(minecraft.level.dimension());
+            boolean useFbPortal = sameDim && fbPipelineReady;
 
-            // 跨维度地形不在这里画：它必须落在门框内，需要一个独立的 scissor 批次
-            if (!link.dimB().equals(minecraft.level.dimension())) {
+            if (!sameDim) {
                 crossDimLinks.add(link);
                 crossDimAs.add(geometry);
                 crossDimBs.add(mirror);
-                // 但也不能把它交给重入 renderLevel：那会用**当前世界**的 LevelRenderer
-                // 去渲染一扇通往下界的门，画出的是主世界的内容，还会覆盖掉地形渲染器的结果。
-                // 跨维度门的透视只由 drawRemoteTerrainClipped 提供。
-            } else {
+            } else if (useFbPortal) {
                 viewPortals.add(geometry);
                 viewMirrors.add(mirror);
             }
+
+            // 正常连接的同维度传送门默认 100% 透明无染色、无调试边框；
+            // 仅在开启 F3 调试覆盖层，或跨维度/透视不可用降级时才绘制半透明遮罩与调试线框。
+            if (showDebugOverlay || !useFbPortal) {
+                overlayPortals.add(geometry);
+                overlayColors.add(drawn);
+            }
             drawn++;
         }
-        buffers.endBatch(RenderType.lines());
-        poseStack.popPose();
 
         if (drawn > 0) {
             framesWithPortals++;
+        }
+
+        // 先用离屏 FBO + 深度测试 3D 门面渲染同维度透视画面，前景黑曜石柱与玩家实体自然遮挡门面
+        if (!viewPortals.isEmpty() && fbPipelineReady) {
+            for (int i = 0; i < viewPortals.size(); i++) {
+                renderPortalView(minecraft, event, viewPortals.get(i), viewMirrors.get(i), fbShader);
+            }
+        }
+
+        // 仅在需要调试叠加或降级占位时绘制边框与半透明指示层（绘制在 FBO 门面之后以免被覆盖）
+        if (!overlayPortals.isEmpty()) {
+            PoseStack poseStack = event.getPoseStack();
+            MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
+            poseStack.pushPose();
+            poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
+            Matrix4f matrix = poseStack.last().pose();
+            for (int i = 0; i < overlayPortals.size(); i++) {
+                PortalGeometry geometry = overlayPortals.get(i);
+                int idx = overlayColors.get(i);
+                VertexConsumer consumer = buffers.getBuffer(RenderType.lines());
+                float[] color = idx == 0 ? new float[]{0.35f, 0.85f, 1.0f} : new float[]{1.0f, 0.35f, 0.35f};
+                drawOutline(consumer, matrix, geometry, color);
+                PortalSurfaceRenderer.render(buffers, poseStack, geometry, 0x5FF0FFFF);
+            }
+            buffers.endBatch(RenderType.lines());
+            poseStack.popPose();
         }
 
         // 跨维度地形单独成批：线框只应该出现在门框矩形内，
         // 混在描边批次里画会铺满整屏（那是"看得见但不真实"的假象）。
         for (int i = 0; i < crossDimLinks.size(); i++) {
             drawRemoteTerrainClipped(minecraft, event, crossDimAs.get(i), crossDimBs.get(i), crossDimLinks.get(i));
-        }
-
-        if (!viewPortals.isEmpty() && reentrancySupported && PORTAL_VIEW_ENABLED) {
-            // 逐扇渲染透视内容。每扇都是一次完整的重入 renderLevel，代价与门数成正比，
-            // 所以上限由 maxVisiblePortals 控制（默认 4）。
-            for (int i = 0; i < viewPortals.size(); i++) {
-                renderPortalView(minecraft, event, viewPortals.get(i), viewMirrors.get(i));
-            }
         }
     }
 
@@ -274,11 +296,11 @@ public final class PortalRenderHook {
         }
     }
 
-    /** 探针 B：摆虚拟相机 + 重入 renderLevel。 */
+    /** 探针 B：摆虚拟相机 + 离屏 FBO 重入 renderLevel + 3D 门面深度采样合成。 */
     private static void renderPortalView(Minecraft minecraft, RenderLevelStageEvent event,
-                                         PortalGeometry portal, PortalGeometry mirrorTarget) {
+                                         PortalGeometry portal, PortalGeometry mirrorTarget,
+                                         ShaderInstance fbShader) {
         renderDepth++;
-        boolean scissor = false;
         try {
             int screenW = minecraft.getWindow().getWidth();
             int screenH = minecraft.getWindow().getHeight();
@@ -286,28 +308,24 @@ public final class PortalRenderHook {
                     event.getCamera().getPosition().x,
                     event.getCamera().getPosition().y,
                     event.getCamera().getPosition().z);
-            Optional<PortalScreenBounds.Bounds> computed = PortalScreenBounds.compute(
-                    event.getProjectionMatrix(), cameraPos, event.getCamera().rotation(), portal, screenW, screenH);
+            double distanceToPlane = Math.abs(portal.signedDistance(cameraPos));
 
-            PortalScreenBounds.Bounds b;
-            if (computed.isPresent()) {
-                b = computed.get();
-                lastBounds = b.x() + "," + b.y() + " " + b.width() + "x" + b.height();
-            } else {
-                int w = Math.max(1, screenW / 3);
-                int h = Math.max(1, screenH / 3);
-                b = new PortalScreenBounds.Bounds((screenW - w) / 2, (screenH - h) / 2, w, h);
-                lastBounds = "fallback " + b.x() + "," + b.y() + " " + b.width() + "x" + b.height()
-                        + " (portal bounds empty, screen=" + screenW + "x" + screenH + ")";
-            }
-
-            if (b.width() <= 0 || b.height() <= 0 || b.width() > screenW || b.height() > screenH) {
-                lastBounds = "rejected " + b.width() + "x" + b.height();
+            // 较远时若门面完全落在主视锥外，直接跳过昂贵的离屏重入渲染；
+            // 近距离（< 0.5 格）不做视锥外剔除，防止贴近穿门时被边缘裁剪造成闪断。
+            if (distanceToPlane >= 0.5 && event.getFrustum() != null
+                    && !event.getFrustum().isVisible(portalBoundingBox(portal).inflate(0.25))) {
                 return;
             }
-            lastBoundsRect = b;
-            RenderSystem.enableScissor(b.x(), screenH - b.y() - b.height(), b.width(), b.height());
-            scissor = true;
+
+            Optional<PortalScreenBounds.Bounds> computed = PortalScreenBounds.compute(
+                    event.getProjectionMatrix(), cameraPos, event.getCamera().rotation(), portal, screenW, screenH);
+            if (computed.isPresent()) {
+                PortalScreenBounds.Bounds b = computed.get();
+                if (b.width() > 0 && b.height() > 0 && b.width() <= screenW && b.height() <= screenH) {
+                    lastBounds = b.x() + "," + b.y() + " " + b.width() + "x" + b.height();
+                    lastBoundsRect = b;
+                }
+            }
 
             Camera camera = event.getCamera();
             // 虚拟相机 = 真实相机经门的镜像变换；没有对侧几何时退化为沿法向前移 3 格
@@ -362,6 +380,8 @@ public final class PortalRenderHook {
             // 不是幽灵的），两处都用完整姿态覆盖掉；反射不可用时保持 setup 的结果。
             lastPoseExact = PortalCameraPose.apply(camera,
                     new Vec3(virtual.position().x, virtual.position().y, virtual.position().z), angles);
+            TextureTarget portalFb = null;
+            boolean viewRendered = false;
             try {
                 if (!isFinite(camera.getPosition()) || !Float.isFinite(camera.rotation().x)) {
                     return;
@@ -370,7 +390,7 @@ public final class PortalRenderHook {
                 // 反射失败时相机对象只剩 yaw/pitch，但画面本身不该跟着歪。
                 Quaternionf viewRotation = new Quaternionf(virtualRotation).conjugate();
                 Matrix4f view = PortalCameraOrientation.viewMatrix(virtualRotation);
-                Matrix4f baseProjection = new Matrix4f(event.getProjectionMatrix());
+                Matrix4f baseProjection = new Matrix4f(savedProjection);
                 if (!PortalFrustumGuard.isFiniteMatrix(view) || !PortalFrustumGuard.isFiniteMatrix(baseProjection)) {
                     return;
                 }
@@ -380,22 +400,31 @@ public final class PortalRenderHook {
                 // 单变量验证：系统属性 -Daeroportal.oblique=false 时关闭斜裁剪
                 boolean useOblique = !"false".equals(System.getProperty("aeroportal.oblique"));
                 Matrix4f projection = useOblique
-                        ? obliqueProjection(event, mirrorTarget, renderEye, viewRotation)
+                        ? obliqueProjection(savedProjection, mirrorTarget, renderEye, viewRotation)
                         : new Matrix4f(baseProjection);
                 if (!PortalFrustumGuard.isFiniteMatrix(projection)) {
                     projection = new Matrix4f(baseProjection);
                 }
 
+                PortalMinecraftAccess minecraftAccess = (PortalMinecraftAccess) minecraft;
+                RenderTarget oldMainTarget = minecraftAccess.aeroportal$getMainRenderTarget();
+                portalFb = PORTAL_FRAME_BUFFER.prepare(oldMainTarget);
+
                 // 保护外层 LevelRenderer 共享状态（visibleSections / capturedFrustum / prevCam* 等）
-                // 与 GL FBO 绑定，避免重入以及 Veil/Flywheel/Sable 在渲染阶段末段产生状态串扰；
-                // prepareCullFrustum 必须使用未斜切的常规对称透视矩阵，防止斜近平面扭曲 Frustum.viewVector
-                // 导致 offsetToFullyIncludeCameraCube 无限循环。
+                // 与主 RenderTarget / GL FBO 绑定，避免重入与 Veil/Flywheel/Sable 产生状态串扰；
+                // prepareCullFrustum 使用常规对称透视矩阵，彻底避免斜近平面触发 Frustum 死循环。
                 PortalLevelRendererState levelRendererState =
                         minecraft.levelRenderer instanceof PortalLevelRendererState s ? s : null;
                 PortalLevelRendererState.Snapshot savedLevelState =
                         levelRendererState != null ? levelRendererState.aeroportal$pushPortalRenderState() : null;
                 int savedDrawFbo = GL30.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
                 int savedReadFbo = GL30.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+
+                minecraftAccess.aeroportal$setMainRenderTarget(portalFb);
+                portalFb.bindWrite(true);
+                GlStateManager._clearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                GlStateManager._clearDepth(1.0);
+                GlStateManager._clear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX);
 
                 minecraft.levelRenderer.prepareCullFrustum(eye, view, baseProjection);
 
@@ -410,7 +439,10 @@ public final class PortalRenderHook {
                             projection);
                     reentrantRenders++;
                     cameraMovedRenders++;
+                    viewRendered = true;
                 } finally {
+                    minecraftAccess.aeroportal$setMainRenderTarget(oldMainTarget);
+                    oldMainTarget.bindWrite(true);
                     GlStateManager._glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, savedDrawFbo);
                     GlStateManager._glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, savedReadFbo);
                     if (levelRendererState != null) {
@@ -426,38 +458,49 @@ public final class PortalRenderHook {
                     camera.setup(minecraft.level, player, wasDetached, false, partialTick);
                 }
             }
+
+            // 相机与主帧缓冲还原后，在真实主视角的 3D 门面四边形上开启深度测试采样离屏 FBO
+            if (viewRendered && portalFb != null) {
+                PortalSurfaceRenderer.renderFramebufferQuad(
+                        portal, savedCameraPos, portalFb, fbShader, savedView, savedProjection);
+            }
         } catch (Throwable t) {
             reentrancySupported = false;
             lastFailure = t.toString();
             LOGGER.error("portal view render failed, disabling portal pass", t);
         } finally {
-            if (scissor) {
-                RenderSystem.disableScissor();
-            }
             renderDepth--;
         }
     }
 
+    private static AABB portalBoundingBox(PortalGeometry portal) {
+        Vector3d[] c = PortalSurfaceRenderer.quadCorners(portal);
+        double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY, minZ = Double.POSITIVE_INFINITY;
+        double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY, maxZ = Double.NEGATIVE_INFINITY;
+        for (Vector3d v : c) {
+            minX = Math.min(minX, v.x);
+            minY = Math.min(minY, v.y);
+            minZ = Math.min(minZ, v.z);
+            maxX = Math.max(maxX, v.x);
+            maxY = Math.max(maxY, v.y);
+            maxZ = Math.max(maxZ, v.z);
+        }
+        return new AABB(minX, minY, minZ, maxX, maxY, maxZ);
+    }
+
     /**
-     * 斜近裁剪面：把近平面换成目标门的平面，只保留门"前方"那一侧。
-     *
-     * <p>虚拟相机位于目标门的背面，所以保留 {@code n·p + d >= 0} 的一侧正好是门内的景象。
-     * 没有对侧几何时退回原始投影矩阵。
+     * 斜近裁剪面：把近平面换成目标门的平面，并沿出口外法线略微前推 {@link #OBLIQUE_CLIP_FORWARD_OFFSET}，
+     * 只保留门"前方"那一侧（彻底裁掉目的地门框自身的黑曜石方块）。
      */
-    private static Matrix4f obliqueProjection(RenderLevelStageEvent event, PortalGeometry destination,
+    private static Matrix4f obliqueProjection(Matrix4f baseProjection, PortalGeometry destination,
                                               Vector3d cameraEye, Quaternionf viewRotation) {
-        Matrix4f projection = new Matrix4f(event.getProjectionMatrix());
+        Matrix4f projection = new Matrix4f(baseProjection);
         if (destination == null) {
             return projection;
         }
-        // 平面必须与视图矩阵用同一个旋转、同一个原点：视图矩阵只有旋转，
-        // 平移由 LevelRenderer 用相机位置抵消，所以这里减的是**实际写进相机的**位置。
-        Vector3d normal = new Quaternionf(viewRotation).transform(destination.normal(), new Vector3d());
-        Vector3d point = new Quaternionf(viewRotation)
-                .transform(new Vector3d(destination.origin()).sub(cameraEye), new Vector3d());
-        double d = -normal.dot(point);
-        return ObliqueProjection.apply(projection,
-                new Vector4f((float) normal.x, (float) normal.y, (float) normal.z, (float) d));
+        Vector4f plane = ObliqueProjection.destinationClipPlane(
+                destination, cameraEye, viewRotation, OBLIQUE_CLIP_FORWARD_OFFSET);
+        return ObliqueProjection.apply(projection, plane);
     }
 
     /**

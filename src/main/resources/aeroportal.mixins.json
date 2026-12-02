@@ -5,6 +5,7 @@
   "client": [
     "client.FrustumMixin",
     "client.LevelRendererMixin",
+    "client.MinecraftMixin",
     "client.SectionOcclusionGraphMixin"
   ],
   "injectors": {

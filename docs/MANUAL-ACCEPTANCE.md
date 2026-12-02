@@ -374,3 +374,13 @@ pwsh scripts/sync-remote.ps1
 | 验收项 | 步骤 | 期望（【推断】，无实测依据） | 判据来源 |
 | --- | --- | --- | --- |
 | **N 同维度紧邻/不同尺寸斜门重入渲染不卡死** | ① 在主世界紧邻位置（相距 1–2 格、甚至不同尺寸如 `2x1` 与 `1x2` 并呈角度）开启同维配对模式并潜行右键创建双向门；② 正面与斜角观察两扇门门面，走入传出并按 F3 切换实体/区块 Debug 边框或捕获视锥后继续看门 | ① 建门瞬间客户端 `Render thread` 保持流畅不卡死；② 门内透视画面正常且外层半透明/天气/粒子/已捕获视锥不被内层重入覆盖，与 Flywheel/Sable/Veil 共存无状态串扰 | `PortalRenderHook`（`isRenderingPortalView`、`baseProjection` 传入 `prepareCullFrustum`、GL FBO 保护）、`PortalFrustumGuard#offsetBounded`、`FrustumMixin`、`SectionOcclusionGraphMixin`、`LevelRendererMixin`（`PortalLevelRendererState`）；单测 `PortalFrustumGuardTest` |
+
+---
+
+## 15. 本阶段新增人工验收项：FBO 3D 门面深度遮挡、去蓝膜与顶部黑边消除（无实测依据）
+
+> **无实测依据**：已在纯函数单测与 Xvfb 无头烟测验证核心着色器、屏幕空间 FBO 采样、深度遮挡与斜裁剪前推公式，但真实客户端内前景黑曜石柱遮挡、玩家手臂交互、`0.05`–`0.25` 格贴脸不闪断与顶梁零黑边观感需进游戏实测。
+
+| 验收项 | 步骤 | 期望（【推断】，无实测依据） | 判据来源 |
+| --- | --- | --- | --- |
+| **O 3D 门面深度遮挡、默认透明无蓝膜、贴脸不闪断与顶部零黑边** | ① 在主世界用连接器（3 点或门框方块路径）建一对连接至另一处的同维门，在门前 1–2 格处立一根黑曜石柱；② 默认关闭 F3 观察门面：绕柱子左右移动并用第一人称手持物品划过门前；③ 贴近门面至 `< 0.25` 格观察门面是否闪烁；④ 按 F3 打开调试覆盖层再观察；⑤ 观察门内画面顶部与门框内孔边缘 | ② 黑曜石柱与玩家手臂自然遮挡门内画面，无 2D 悬空矩形与蓝天透底，门面 100% 透明无默认蓝膜也无红/青/黄调试线；③ 贴近 `< 0.25` 格走过时无闪断；④ 开启 F3 后重新显示调试边框/半透明指示与黄色中线；⑤ 门面紧贴黑曜石框内孔且门内顶部无黑曜石残留死黑边 | `PortalRenderFrameBuffer`、`PortalRenderShaders`（`portal_draw_fb_in_area`）、`MinecraftMixin`、`PortalSurfaceRenderer#renderFramebufferQuad`（`GL_DEPTH_TEST` + `GL_DEPTH_CLAMP`）、`PortalRenderHook#obliqueProjection`（`+0.08` 法向前推）、`PortalPointSelection#resolveWallAwareLook`；单测 `ObliqueProjectionTest`、`PortalPointSelectionTest`；CI `Client (Xvfb)` |

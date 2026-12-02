@@ -100,9 +100,14 @@ public final class PortalPointSelection {
             }
             // 平面在"第二次点击"这一刻定下：此刻玩家正对着想建的那面，视线方向才有意义。
             // 放到第三点才取视线会把墙算成地板（点上方时玩家必然抬头）。
+            // 但当玩家正对竖直墙面点击门框底部两个水平角点时（俯仰角在 ±45° 内且两点等高），
+            // 眼睛高于地面会产生约 20~35° 俯角；若直接把带 Y 分量的视线当法向会让整扇门向后斜仰切进门框顶梁。
+            // 因此水平墙边在合理平视范围内先把视线投影到水平面，保持轴竖直；低头看地面/斜点仍走完整 3D 推导。
             Vec3 look = player.getLookAngle();
-            PortalPlaneMath.Attempt attempt = PortalPlaneMath.fromTwoPointsDetailed(
+            Vector3d adjustedLook = resolveWallAwareLook(
                     first, point, new Vector3d(look.x, look.y, look.z));
+            PortalPlaneMath.Attempt attempt = PortalPlaneMath.fromTwoPointsDetailed(
+                    first, point, adjustedLook);
             if (!attempt.ok()) {
                 // 失败保留第 1 点：玩家换个位置/角度再点第二下即可，不需要从头来
                 tellReject(player, attempt.reason());
@@ -150,6 +155,31 @@ public final class PortalPointSelection {
                 com.aeroportal.AeroPortals.LOGGER.warn("{} rejected a valid door plane", com.aeroportal.AeroPortals.MODID);
             }
         }
+    }
+
+    /**
+     * 当两点近似水平且视线未超过 ±45° 仰俯角时，将视线压平为纯水平方向，
+     * 避免玩家低头点地面角点时将竖直门框算成向后倾斜的斜面。
+     */
+    public static Vector3d resolveWallAwareLook(Vector3d first, Vector3d second, Vector3d rawLook) {
+        if (first == null || second == null || rawLook == null) {
+            return rawLook == null ? new Vector3d() : new Vector3d(rawLook);
+        }
+        if (Math.abs(second.y - first.y) <= 1.0e-4 && Math.abs(rawLook.y) < 0.70710678) {
+            Vector3d horiz = new Vector3d(rawLook.x, 0.0, rawLook.z);
+            double horizLenSq = horiz.lengthSquared();
+            Vector3d edge = new Vector3d(second).sub(first);
+            double edgeLenSq = edge.lengthSquared();
+            if (horizLenSq > 1.0e-6 && edgeLenSq > 1.0e-6) {
+                horiz.div(Math.sqrt(horizLenSq));
+                edge.div(Math.sqrt(edgeLenSq));
+                Vector3d perp = new Vector3d(horiz).fma(-horiz.dot(edge), edge);
+                if (perp.lengthSquared() > 1.0e-6) {
+                    return horiz;
+                }
+            }
+        }
+        return new Vector3d(rawLook);
     }
 
     /** 聊天里给人看的坐标：半格对齐后仍可能是 .5，所以不取整。 */
