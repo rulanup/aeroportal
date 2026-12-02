@@ -52,6 +52,9 @@ public final class ClientSmokeHarness {
     private static final int ASSERT_AT_TICK = 300;
     private static final int GIVE_UP_AT_TICK = 1800;
 
+    /** 斜视角留证前等待画面稳定的 tick 数（区块编译 + 遮挡图更新）。 */
+    private static final int POSE_CAPTURE_SETTLE_TICKS = 40;
+
     /** 船载冒烟的开关：-Daeroportal.shipSmoke=true。默认关闭，它断言的是解析链路而不是世界内容。 */
     private static final String SHIP_SMOKE_PROPERTY = "aeroportal.shipSmoke";
 
@@ -67,6 +70,21 @@ public final class ClientSmokeHarness {
     private static int idleTicks;
     private static boolean finished;
     private static boolean subscribed;
+
+    /**
+     * 断言全过之后的"斜视角留证"阶段。
+     *
+     * <p><b>为什么要在冒烟里多拍一张</b>：现有像素断言只覆盖**轴对齐、正对门心**的门
+     * （洋红塔在门洞里可见）。而实机反馈的缺陷全部出现在**低头 + 偏离门心**的工况：
+     * 门内被右上角一大块黑曜石切掉、只剩左下角一道亮缝。那种工况在自动测试里从未留下过画面，
+     * 所以只能靠人工复现。这里把玩家搬到"侧上方 + 俯视门心"，等画面稳定后拍一张，
+     * 让每次 CI 都留下一张可以直接看的斜视角证据。
+     *
+     * <p><b>为什么放在断言之后</b>：搬动玩家会破坏洋红塔的像素判据，所以它必须是最后一步，
+     * 且不参与任何断言——它的产物是截图与 marker 里的相机姿态，不是通过/失败。
+     */
+    private static int poseCaptureTick = -1;
+    private static boolean poseCaptureStarted;
 
     private ClientSmokeHarness() {
     }
@@ -118,6 +136,11 @@ public final class ClientSmokeHarness {
             return;
         }
 
+        if (poseCaptureTick >= 0) {
+            advancePoseCapture(minecraft);
+            return;
+        }
+
         ticks++;
         // 门同步的到达时间不确定，订阅要等它到了再发；固定 tick 会在缓存还空的时候白试一次
         if (!subscribed && ticks >= PILLAR_AT_TICK) {
@@ -155,10 +178,59 @@ public final class ClientSmokeHarness {
                     + " oblique=" + PortalRenderHook.lastObliqueApplied
                     + " camera=" + PortalRenderHook.lastCamera
                     + " ship=" + ship);
-            finish(minecraft, null);
+            // 断言已全过：转入斜视角留证阶段（不参与断言，产物是截图）
+            poseCaptureTick = 0;
         } catch (Throwable t) {
             finish(minecraft, t);
         }
+    }
+
+    /**
+     * 斜视角留证：第 0 tick 把玩家搬到门的侧上方并俯视门心，等 {@value #POSE_CAPTURE_SETTLE_TICKS}
+     * tick 让区块/光照/遮挡图稳定后截图，然后把虚拟相机诊断写进 marker 并结束。
+     */
+    private static void advancePoseCapture(Minecraft minecraft) {
+        poseCaptureTick++;
+        PortalLink link = sameDimensionLink(minecraft);
+        if (link == null) {
+            finish(minecraft, new IllegalStateException("pose capture: no same-dimension portal"));
+            return;
+        }
+        PortalGeometry g = resolveEndpoint(link.a());
+        Vector3d center = new Vector3d(g.origin())
+                .fma(g.width() * 0.5, g.axisW())
+                .fma(g.height() * 0.5, g.axisH());
+
+        if (!poseCaptureStarted) {
+            poseCaptureStarted = true;
+            // 侧上方偏移 + 俯视门心：这正是实机反馈里出问题的工况
+            Vector3d eye = new Vector3d(center)
+                    .fma(-1.2, g.axisW())
+                    .fma(0.8, g.axisH())
+                    .fma(1.5, g.normal());
+            Vector3d toCenter = new Vector3d(center).sub(eye);
+            float yaw = (float) Math.toDegrees(Math.atan2(-toCenter.x, toCenter.z));
+            float pitch = (float) Math.toDegrees(-Math.asin(Math.max(-1.0, Math.min(1.0,
+                    new Vector3d(toCenter).normalize().y))));
+            minecraft.player.setPos(eye.x, eye.y - 1.62, eye.z);
+            minecraft.player.setYRot(yaw);
+            minecraft.player.setXRot(pitch);
+            minecraft.player.setOldPosAndRot();
+            LOGGER.info("pose capture: eye=({},{},{}) yaw={} pitch={}", eye.x, eye.y, eye.z, yaw, pitch);
+            return;
+        }
+        if (poseCaptureTick < POSE_CAPTURE_SETTLE_TICKS) {
+            return;
+        }
+        try {
+            Screenshot.grab(new File("."), minecraft.getMainRenderTarget(), message -> { });
+        } catch (Throwable t) {
+            LOGGER.warn("pose capture screenshot failed", t);
+        }
+        LOGGER.info("pose capture: camera={} bounds={} poseExact={} oblique={}",
+                PortalRenderHook.lastCamera, PortalRenderHook.lastBounds,
+                PortalRenderHook.lastPoseExact, PortalRenderHook.lastObliqueApplied);
+        finish(minecraft, null);
     }
 
     /**
