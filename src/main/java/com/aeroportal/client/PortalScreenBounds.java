@@ -44,6 +44,36 @@ public final class PortalScreenBounds {
         return new Bounds(x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
     }
 
+    /**
+     * 把矩形向内侧收缩 {@code pixels} 像素（保持不小于 1×1）。
+     *
+     * <h2>为什么嵌套子门要内缩</h2>
+     * <p>包围盒用 {@code floor/ceil} 取整，天生<b>多覆盖</b>最多 1 个像素（这是正确的保守方向：
+     * 少覆盖会切掉门洞边缘）。但把同一个矩形再当<b>裁剪窗口</b>去裁内层门洞时，多覆盖的那 1 像素
+     * 就把内层内容画到了外层门洞之外——正是门框边缘那条"细线/亮边"。所以：
+     * 采样门面四边形用它自己精确的投影矩形（不内缩），而<b>给内层当 scissor</b> 时内缩 1 像素。
+     *
+     * @param pixels 收缩量；{@code <= 0} 时原样返回
+     */
+    public static Bounds inset(Bounds bounds, int pixels) {
+        if (bounds == null || pixels <= 0) {
+            return bounds;
+        }
+        int x = bounds.x() + pixels;
+        int y = bounds.y() + pixels;
+        int width = bounds.width() - pixels * 2;
+        int height = bounds.height() - pixels * 2;
+        if (width < 1) {
+            width = 1;
+            x = bounds.x() + Math.max(0, (bounds.width() - 1) / 2);
+        }
+        if (height < 1) {
+            height = 1;
+            y = bounds.y() + Math.max(0, (bounds.height() - 1) / 2);
+        }
+        return new Bounds(x, y, width, height);
+    }
+
     /** 近平面阈值：w 比它还小的点在相机后面（或正落在相机平面上），不能直接做齐次除法。 */
     private static final float NEAR_W_EPSILON = 1e-6f;
 

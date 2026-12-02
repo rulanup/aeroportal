@@ -76,6 +76,31 @@ public final class PortalRenderHook {
      * 只看到 yaw/pitch。像素断言和人工验收都可以先看这一位。
      */
     public static volatile boolean lastPoseExact;
+    /**
+     * 模板测试的读/写端。
+     *
+     * <p>这里<b>只能</b>用裸 {@code GL11}：NeoForge 21.1 的 {@code GlStateManager} 只包了
+     * {@code _stencilFunc/_stencilMask/_stencilOp/_clearStencil}，<b>没有</b> stencil 的
+     * enable/disable 包装（实测 {@code _enableStencilTest()} 不存在）。它内部的能力缓存也不跟踪
+     * {@code GL_STENCIL_TEST}，所以裸调用不会让它的缓存与真实 GL 状态脱节——
+     * Immersive Portals 走的同样是裸 GL，两边口径一致。
+     */
+    private static final PortalGlStateGuard.StencilState STENCIL_STATE = new PortalGlStateGuard.StencilState() {
+        @Override
+        public boolean isEnabled() {
+            return GL11.glIsEnabled(GL11.GL_STENCIL_TEST);
+        }
+
+        @Override
+        public void setEnabled(boolean enabled) {
+            if (enabled) {
+                GL11.glEnable(GL11.GL_STENCIL_TEST);
+            } else {
+                GL11.glDisable(GL11.GL_STENCIL_TEST);
+            }
+        }
+    };
+
     /** 最近一次 scissor 矩形（像素断言用）。 */
     public static volatile PortalScreenBounds.Bounds lastBoundsRect;
     /**
@@ -420,23 +445,27 @@ public final class PortalRenderHook {
             return;
         }
         withScissor(scissor, () -> {
-            if (GameRenderer.getPositionColorShader() != null) {
-                Matrix4f modelView = event.getModelViewMatrix();
-                Matrix4f projection = event.getProjectionMatrix();
-                for (PortalGeometry geometry : portals) {
-                    PortalSurfaceRenderer.renderVoidQuad(geometry, cameraPos, modelView, projection);
+            // 纯黑兜底必须是"无论如何都盖满"的一块面：模板测试若还开着（IP 遗留），
+            // 这块遮罩会被整块丢弃，门里就透出后面的世界而不是纯黑。
+            try (PortalGlStateGuard ignored = PortalGlStateGuard.suspendStencil(STENCIL_STATE)) {
+                if (GameRenderer.getPositionColorShader() != null) {
+                    Matrix4f modelView = event.getModelViewMatrix();
+                    Matrix4f projection = event.getProjectionMatrix();
+                    for (PortalGeometry geometry : portals) {
+                        PortalSurfaceRenderer.renderVoidQuad(geometry, cameraPos, modelView, projection);
+                    }
+                    return;
                 }
-                return;
+                PoseStack poseStack = event.getPoseStack();
+                MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
+                poseStack.pushPose();
+                poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
+                for (PortalGeometry geometry : portals) {
+                    PortalSurfaceRenderer.renderFallbackInlay(buffers, poseStack, geometry,
+                            PortalSurfaceRenderer.FALLBACK_INLAY_RGB);
+                }
+                poseStack.popPose();
             }
-            PoseStack poseStack = event.getPoseStack();
-            MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
-            poseStack.pushPose();
-            poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
-            for (PortalGeometry geometry : portals) {
-                PortalSurfaceRenderer.renderFallbackInlay(buffers, poseStack, geometry,
-                        PortalSurfaceRenderer.FALLBACK_INLAY_RGB);
-            }
-            poseStack.popPose();
         });
     }
 
@@ -734,7 +763,10 @@ public final class PortalRenderHook {
             PortalScreenBounds.Bounds thisBounds = PortalScreenBounds.compute(
                     event.getProjectionMatrix(), cameraPos, event.getCamera().rotation(),
                     portal, screenW, screenH).orElse(null);
-            PortalScreenBounds.Bounds childScissor = PortalScreenBounds.intersect(parentScissor, thisBounds);
+            // 内层裁剪窗口内缩 1 像素：包围盒取整是多覆盖的（floor/ceil），直接拿它裁内层内容
+            // 会让内层像素画到外层门洞之外，表现为门框边缘一条细亮边。
+            PortalScreenBounds.Bounds childScissor =
+                    PortalScreenBounds.inset(PortalScreenBounds.intersect(parentScissor, thisBounds), 1);
             if (!isOuterDepth && childScissor != null && (childScissor.width() <= 0 || childScissor.height() <= 0)) {
                 return false;
             }
@@ -885,6 +917,10 @@ public final class PortalRenderHook {
                 GlStateManager._clearColor(0.0f, 0.0f, 0.0f, 1.0f);
                 GlStateManager._clearDepth(1.0);
                 GlStateManager._clear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX);
+                // 模板隔离：Immersive Portals 用模板缓冲做它自己的门洞遮罩，而它同样在这条管线里挂钩子。
+                // 若它留下"模板测试开启 + 引用值非零"，我们离屏通道画的地形/实体/门面会被整块筛掉
+                // （实机表现为门旁多一块悬空黑块）。这里在离屏渲染期间挂起模板测试，退出时恢复原值。
+                PortalGlStateGuard stencilGuard = PortalGlStateGuard.suspendStencil(STENCIL_STATE);
 
                 Frustum standardFrustum = new Frustum(view, baseProjection);
                 standardFrustum.prepare(eye.x, eye.y, eye.z);
@@ -916,6 +952,8 @@ public final class PortalRenderHook {
                     cameraMovedRenders++;
                     viewRendered = true;
                 } finally {
+                    // 先恢复别人的 GL 状态，再还原我们自己的渲染目标
+                    stencilGuard.close();
                     SectionListLock.clearDepth(renderDepth);
                     PortalRenderContext.pop();
                     minecraftAccess.aeroportal$setMainRenderTarget(oldMainTarget);
@@ -1087,7 +1125,10 @@ public final class PortalRenderHook {
         if (plane == null) {
             return projection;
         }
-        Matrix4f validated = ObliqueProjection.applyValidatedOrNull(baseProjection, plane);
+        // 除前向射线外，还要校验"出口门槛前方地面"：微俯视时被斜近平面切穿的正是这几格草地，
+        // 而它们不在相机视线方向上，前向采样抓不到（见 ObliqueProjection 的重载注释）。
+        Matrix4f validated = ObliqueProjection.applyValidatedOrNull(baseProjection, plane, viewRotation,
+                cameraEye, ObliqueProjection.thresholdGroundSamples(destination));
         if (validated == null) {
             return projection;
         }

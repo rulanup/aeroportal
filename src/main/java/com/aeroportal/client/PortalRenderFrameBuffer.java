@@ -2,6 +2,8 @@ package com.aeroportal.client;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.pipeline.TextureTarget;
+import com.mojang.blaze3d.platform.GlStateManager;
+import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.Minecraft;
 
 /**
@@ -43,11 +45,28 @@ public final class PortalRenderFrameBuffer {
             target = new TextureTarget(width, height, true, Minecraft.ON_OSX);
             target.checkStatus();
             this.targets[index] = target;
+            applyColorFilter(target);
         } else if (target.width != width || target.height != height) {
             target.resize(width, height, Minecraft.ON_OSX);
             target.checkStatus();
+            // resize 会重建纹理对象，过滤参数随之丢失，必须重新写一遍
+            applyColorFilter(target);
         }
         return target;
+    }
+
+    /**
+     * 把离屏颜色纹理的过滤/环绕参数写成"一对一采样"。
+     *
+     * <p>{@code TextureTarget} 建纹理时用的是引擎默认的 {@code GL_LINEAR}，而本通道是
+     * <b>同分辨率屏幕空间</b>采样（一个屏幕像素对应一个纹素），双线性插值只会在门洞边缘
+     * 把邻居纹素（门框外侧的背景色）混进来——这就是门框顶边那条 1 像素亮线。
+     * 具体取舍见 {@link PortalTextureFilter}。
+     */
+    private static void applyColorFilter(TextureTarget target) {
+        RenderSystem.bindTexture(target.getColorTextureId());
+        PortalTextureFilter.apply((pname, param) ->
+                GlStateManager._texParameter(PortalTextureFilter.TEXTURE_2D, pname, param));
     }
 
     /** 最近一次 {@link #prepare} 用到的第 0 层（兼容旧调用点）。 */

@@ -605,4 +605,70 @@ class PortalRigidViewInvarianceTest {
                     topology.label() + ": 不同姿态下的画面偏移必须不同（静态偏移不会随姿态变化）; maxΔ=" + maxShift);
         }
     }
+
+    // ------------------------------------------------------------------ 契约 5：本地玩家影像的方位
+
+    /**
+     * 门内本地玩家影像的<b>方位</b>：玩家站在门的哪一侧，影像就落在门框的哪一侧；绝不左右/上下翻转。
+     *
+     * <h2>为什么这条值得单独钉</h2>
+     * <p>实机反馈"人在门左边、门里显示在右边"。这条断言把它拆成两个可判定的量：
+     * 影像相对<b>门框中心在该眼位下的屏幕位置</b>的偏移 {@code (dx, dy)}，与玩家相对门心的
+     * 局部偏移 {@code (du, dv)} 必须<b>同号</b>。
+     *
+     * <p>注意：这里量的是"相对门框"而不是"相对屏幕"。斜着看门时门框本身在屏幕上会偏，
+     * 拿屏幕中心当参考会把"门框偏了"误判成"影像翻转"——这正是这类误报的常见来源。
+     *
+     * <p>同时钉住第二条：<b>实体影像必须与"洞"影像逐位一致</b>（{@code NDC_offscreen(E) == NDC_main(T⁻¹(E))}）。
+     * 只要这一条成立，就说明本地玩家走的是和世界同一条变换链，不存在"实体被额外翻了一次"。
+     *
+     * <p>拓扑：面对面双门（两门轴同向 ⇒ {@code R = 180° 绕 axisH}），也就是玩家最容易看到自己身体的那种摆法。
+     */
+    @Test
+    void localPlayerImageKeepsItsSideInsideThePortalFrame() {
+        PortalGeometry src = unitDoor(new Vector3d(0, 0, 0), new Vector3d(1, 0, 0));
+        PortalGeometry dst = unitDoor(new Vector3d(0, 0, -4), new Vector3d(1, 0, 0));
+        // yaw=180 ⇒ 朝 -Z，正对门（Minecraft 的 yaw=0 朝 +Z，写错就变成背对门，探针会给出无意义的读数）
+        Quaternionf camRot = camera(180.0f, 0.0f, 0.0f);
+        Vector3d center = faceCenter(src);
+        Vector3d base = new Vector3d(center).add(0, 0, 3);
+
+        double[][] offsets = {{0.8, 0.0}, {-0.8, 0.0}, {0.0, 0.9}, {0.0, -0.9}};
+        String[] labels = {"门右", "门左", "门上", "门下"};
+        for (int k = 0; k < offsets.length; k++) {
+            Vector3d eye = new Vector3d(base).add(offsets[k][0], offsets[k][1], 0);
+            Pose virt = PortalCameraMath.virtualCamera(src, dst, new Pose(eye, new Quaterniond(camRot)));
+            assertNotNull(virt, "眼位在进入侧，虚拟相机必须存在; " + labels[k]);
+            Vector4f image = ndc(new Quaternionf(virt.rotation()), virt.position(), eye);
+            Vector4f rect = ndc(camRot, eye, center);
+            double dx = image.x() - rect.x();
+            double dy = image.y() - rect.y();
+            if (Math.abs(offsets[k][0]) > 1e-6) {
+                assertTrue(dx * offsets[k][0] > 0,
+                        "玩家在" + labels[k] + "时影像必须落在门框同一侧（不得左右翻转）; du=" + offsets[k][0]
+                                + " dx=" + dx);
+            }
+            if (Math.abs(offsets[k][1]) > 1e-6) {
+                assertTrue(dy * offsets[k][1] > 0,
+                        "玩家在" + labels[k] + "时影像必须落在门框同一侧（不得上下翻转）; dv=" + offsets[k][1]
+                                + " dy=" + dy);
+            }
+            // 实体影像 == 洞影像：本地玩家与其它实体走同一条变换链，没有额外翻转
+            Vector4f hole = ndc(camRot, eye, PortalTransform.mapPosition(dst, src, eye));
+            assertEquals(hole.x(), image.x(), 1e-4,
+                    "实体影像必须等于「洞」影像（x）; " + labels[k]);
+            assertEquals(hole.y(), image.y(), 1e-4,
+                    "实体影像必须等于「洞」影像（y）; " + labels[k]);
+        }
+
+        // 世界量不随主相机朝向漂移：虚拟眼位只由 T(E) 决定，与相机旋转无关
+        Pose facing = PortalCameraMath.virtualCamera(src, dst,
+                new Pose(base, new Quaterniond(camera(180.0f, 0.0f, 0.0f))));
+        Pose turned = PortalCameraMath.virtualCamera(src, dst,
+                new Pose(base, new Quaterniond(camera(135.0f, 12.0f, 25.0f))));
+        assertNotNull(facing);
+        assertNotNull(turned);
+        assertEquals(0.0, facing.position().distance(turned.position()), 1e-9,
+                "虚拟眼位 = T(E)，必须与主相机朝向无关（转视角不该让门内世界整体漂移）");
+    }
 }

@@ -1,6 +1,8 @@
 package com.aeroportal.client;
 
 import com.aeroportal.portal.PortalGeometry;
+import java.util.ArrayList;
+import java.util.List;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector3d;
@@ -148,6 +150,24 @@ public final class ObliqueProjection {
      * </ul>
      */
     public static Matrix4f applyValidatedOrNull(Matrix4f baseProjection, Vector4f plane) {
+        return applyValidatedOrNull(baseProjection, plane, null, null, null);
+    }
+
+    /**
+     * 在 {@link #applyValidatedOrNull(Matrix4f, Vector4f)} 之外，额外校验<b>出口门槛前方地面</b>的 NDC 深度。
+     *
+     * <h2>为什么前向射线（5m/20m/65m）不够</h2>
+     * <p>那三个点取的是<b>相机视线</b>上的点。微俯视时视线打在地面上，但门槛正后方那几格草地
+     * 在视线的<b>下方</b>——斜近平面把它们推到 {@code z_ndc < -0.95} 时，前向采样依然全部合格，
+     * 玩家看到的却是"门槛后面被切出一道空带"。门槛（{@code exitBottomY - 0.05}）与前方
+     * {@code 0.5m ~ 8m} 正是这条空带出现的位置。
+     *
+     * @param groundSamples 世界坐标采样点（用 {@link #thresholdGroundSamples} 生成）；{@code null}/空表示跳过该校验
+     * @return 通过全部校验的斜投影矩阵；任一采样越界则返回 {@code null}（调用方回退标准对称透视）
+     */
+    public static Matrix4f applyValidatedOrNull(Matrix4f baseProjection, Vector4f plane,
+                                                Quaternionf viewRotation, Vector3d eye,
+                                                List<Vector3d> groundSamples) {
         if (!PortalFrustumGuard.isFiniteMatrix(baseProjection) || !PortalFrustumGuard.isFiniteVector(plane)) {
             lastFarScale = 1.0f;
             return null;
@@ -155,11 +175,101 @@ public final class ObliqueProjection {
         Matrix4f candidate = new Matrix4f(baseProjection);
         if (!applyIfPossible(candidate, plane)
                 || !isForwardDepthValid(candidate, plane)
-                || !isFarPlaneWithinDepthRange(baseProjection, candidate)) {
+                || !isFarPlaneWithinDepthRange(baseProjection, candidate)
+                || !isGroundDepthValid(candidate, viewRotation, eye, groundSamples)) {
             lastFarScale = 1.0f;
             return null;
         }
         return candidate;
+    }
+
+    /** 门槛下沿再往下探的距离：门框方块自身厚 1 格、门面在中轴平面上，取 0.05 只吃掉亚像素级误差。 */
+    public static final double THRESHOLD_GROUND_DROP = 0.05;
+
+    /** 门槛前方地面的最近采样距离（格）。再近就是门框方块本身。 */
+    public static final double THRESHOLD_GROUND_MIN_DISTANCE = 0.5;
+
+    /** 门槛前方地面的最远采样距离（格）：8 格之外已由雾与视距主导，切不切看不出差别。 */
+    public static final double THRESHOLD_GROUND_MAX_DISTANCE = 8.0;
+
+    /**
+     * 出口门槛前方地面的采样点（世界坐标）。
+     *
+     * <p>高度取门的四个角里<b>最低</b>那个再减 {@link #THRESHOLD_GROUND_DROP}——不直接用
+     * {@code origin.y}：门可以是斜的，也可以是 Sable 子层级里被旋转过的，只有"最低角点"才真是门槛下沿。
+     *
+     * <p>水平方向取门法向在水平面上的投影。法向竖直（地板门/顶棚门）时没有"门槛前方"可言，
+     * 返回空列表跳过该校验——那种门的地面关系由前向射线覆盖。
+     */
+    public static List<Vector3d> thresholdGroundSamples(PortalGeometry destination) {
+        if (destination == null) {
+            return List.of();
+        }
+        double minY = Double.POSITIVE_INFINITY;
+        double centerX = 0.0;
+        double centerZ = 0.0;
+        for (int i = 0; i < 4; i++) {
+            double u = (i == 1 || i == 2) ? destination.width() : 0.0;
+            double v = (i >= 2) ? destination.height() : 0.0;
+            Vector3d corner = new Vector3d(destination.origin())
+                    .fma(u, destination.axisW())
+                    .fma(v, destination.axisH());
+            minY = Math.min(minY, corner.y);
+            centerX += corner.x * 0.25;
+            centerZ += corner.z * 0.25;
+        }
+        Vector3d normal = destination.normal();
+        Vector3d horizontal = new Vector3d(normal.x, 0.0, normal.z);
+        if (!(horizontal.lengthSquared() > 1.0e-8)) {
+            return List.of();
+        }
+        horizontal.normalize();
+        double groundY = minY - THRESHOLD_GROUND_DROP;
+        double[] distances = {THRESHOLD_GROUND_MIN_DISTANCE, 1.0, 2.0, 4.0, THRESHOLD_GROUND_MAX_DISTANCE};
+        List<Vector3d> samples = new ArrayList<>(distances.length);
+        for (double t : distances) {
+            samples.add(new Vector3d(centerX, groundY, centerZ).fma(t, horizontal));
+        }
+        return samples;
+    }
+
+    /**
+     * 校验一组世界坐标采样点经 {@code projection} 变换后的 NDC 深度。
+     *
+     * <p>只查<b>相机前方</b>的点（{@code w > 0}）：相机背后的点被近平面裁掉是正确的，
+     * 对它要求深度范围没有意义（与 {@link #isForwardDepthValid} 里"下界只对保留侧生效"同一口径）。
+     */
+    public static boolean isGroundDepthValid(Matrix4f projection, Quaternionf viewRotation, Vector3d eye,
+                                             List<Vector3d> groundSamples) {
+        if (groundSamples == null || groundSamples.isEmpty()) {
+            return true;
+        }
+        if (!PortalFrustumGuard.isFiniteMatrix(projection) || viewRotation == null || eye == null) {
+            return false;
+        }
+        Quaternionf view = new Quaternionf(viewRotation);
+        for (Vector3d sample : groundSamples) {
+            if (sample == null || !Double.isFinite(sample.x) || !Double.isFinite(sample.y) || !Double.isFinite(sample.z)) {
+                return false;
+            }
+            Vector3d viewSpace = view.transform(new Vector3d(sample).sub(eye), new Vector3d());
+            Vector4f clip = projection.transform(new Vector4f(
+                    (float) viewSpace.x, (float) viewSpace.y, (float) viewSpace.z, 1.0f));
+            if (!Float.isFinite(clip.z) || !Float.isFinite(clip.w)) {
+                return false;
+            }
+            if (clip.w <= 1.0e-6f) {
+                continue; // 相机背后：被近平面裁掉是正确行为
+            }
+            double zNdc = clip.z / clip.w;
+            if (!Double.isFinite(zNdc)) {
+                return false;
+            }
+            if (zNdc < FORWARD_SAMPLE_MIN_Z_NDC || zNdc > FORWARD_SAMPLE_MAX_Z_NDC) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
