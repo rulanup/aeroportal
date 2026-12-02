@@ -66,6 +66,18 @@ public final class ObliqueProjection {
         }
 
         Vector4f c = new Vector4f(plane).mul(2.0f / dot);
+        // Lengyel 只在「裁剪面与近平面平行」时保证远平面不变。裁剪面一倾斜，z_ndc=+1 那个面
+        // 也跟着倾斜，于是远处几何会越过 z_ndc=1 被**远平面**截断——实机表现就是平视门洞时
+        // 几十格外的草地整片消失（实测：距门 1 格、pitch=2°、前方 65 格的地面 zNdc=1.0027）。
+        // 抬头/低头改变了裁剪面与视线的夹角，截断位置随之移动，所以看起来像"抬头就恢复"。
+        //
+        // 修法：按原始视锥远平面四角求 max((c·p)/w)，超过 2 就把 c 等比缩小，
+        // 把 z=+1 面推到原始远平面之外。近平面仍精确落在给定平面上——那里 c·p 恒为 0，
+        // 等比缩放不改变它；代价只是深度分辨率变粗（远比"远景被切掉"可接受）。
+        float farScale = farPlaneSafeScale(projection, c);
+        if (farScale < 1.0f) {
+            c.mul(farScale);
+        }
         float m02 = c.x - projection.m03();
         float m12 = c.y - projection.m13();
         float m22 = c.z - projection.m23();
@@ -80,6 +92,49 @@ public final class ObliqueProjection {
         projection.m22(m22);
         projection.m32(m32);
         return true;
+    }
+
+    /**
+     * 让远平面不被斜裁剪面"拉进来"的缩放系数（1.0 表示无需调整）。
+     *
+     * <p>推导：替换第三行后 {@code z_ndc = (c·p)/w - 1}。近平面处 {@code c·p = 0} 恒为 -1；
+     * 远平面处要求 {@code (c·p)/w <= 2}。{@code (c·p)/w} 在远平面矩形上是线性的，
+     * 极值必在四角，所以取四角最大值即可。
+     *
+     * <p>远平面距离从投影矩阵反解：{@code far = m32 / (m22 + 1)}，横向半宽/半高由
+     * {@code 1/m00}、{@code 1/m11} 得到。矩阵不标准（例如 bob 被折进来）时宁可不动，
+     * 也不要用一个错的比例去改深度映射。
+     */
+    private static float farPlaneSafeScale(Matrix4f projection, Vector4f c) {
+        if (Math.abs(projection.m00()) < 1e-9f || Math.abs(projection.m11()) < 1e-9f) {
+            return 1.0f;
+        }
+        float tanX = 1.0f / projection.m00();
+        float tanY = 1.0f / projection.m11();
+        float denom = projection.m22() + 1.0f;
+        if (!Float.isFinite(tanX) || !Float.isFinite(tanY) || Math.abs(denom) < 1e-6f) {
+            return 1.0f;
+        }
+        float far = projection.m32() / denom;
+        if (!Float.isFinite(far) || far <= 0.0f) {
+            return 1.0f;
+        }
+        float maxRatio = Float.NEGATIVE_INFINITY;
+        for (int sx = -1; sx <= 1; sx += 2) {
+            for (int sy = -1; sy <= 1; sy += 2) {
+                float px = sx * far * tanX;
+                float py = sy * far * tanY;
+                float ratio = (c.x * px + c.y * py + c.z * (-far) + c.w) / far;
+                if (Float.isFinite(ratio)) {
+                    maxRatio = Math.max(maxRatio, ratio);
+                }
+            }
+        }
+        if (!Float.isFinite(maxRatio) || maxRatio <= 2.0f) {
+            return 1.0f;
+        }
+        // 下限 0.05：极端斜角下宁可保留一点深度精度，也不让缩放把深度范围压成一条线
+        return Math.max(0.05f, 2.0f / maxRatio);
     }
 
     /**

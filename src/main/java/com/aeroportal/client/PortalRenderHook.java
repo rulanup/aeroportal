@@ -621,6 +621,13 @@ public final class PortalRenderHook {
                 // 这一步即便随后 setupRender 里的 update 又收一遍也无害（幂等、同一视锥）。
                 if (levelRendererState != null) {
                     probeCollectedSections = levelRendererState.aeroportal$collectPortalSections();
+                    // 诊断语义修正：frustumApplied 表达的是"离屏通道用虚拟相机视锥驱动了区段列表"，
+                    // 而不是"原版那处按旋转变化触发的 applyFrustum 分支跑了"。后者受
+                    // consumeFrustumUpdate 与旋转阈值门控，平视站立时天然为 false，
+                    // 被误读成"视锥没生效"已经浪费过一轮排查。这里以显式收集为准。
+                    if (probeCollectedSections >= 0) {
+                        probeFrustumApplied = true;
+                    }
                 }
                 PortalRenderContext.push(portal, mirrorTarget, eye);
 

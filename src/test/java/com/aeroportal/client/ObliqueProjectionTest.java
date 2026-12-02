@@ -174,6 +174,64 @@ class ObliqueProjectionTest {
     }
 
     /**
+     * 平视 / 微俯仰、低眼位、贴近门时，斜裁剪面**不许**把前方远景地面截断。
+     *
+     * <p>这条用例按实机工况取值：超平坦地形 {@code Y=-60}、虚拟相机眼位 {@code Y=-58.38}
+     * （眼高 1.62）、离目标门 1.0~5.0 格、pitch ∈ [-5°, +5°]。断言前方 5~120 格的草地顶点
+     * 全部满足 {@code z_ndc >= -1}（没被近平面裁掉），并且 {@code z_ndc <= 1}（没被远平面截断）。
+     *
+     * <p>它同时把"斜裁剪会不会劈断远景"这个问题从观感变成可计算的事实：一旦有人调整前推量
+     * 或改回把 bob 折进投影的写法，这里会先红。
+     */
+    @Test
+    void testObliqueClipNeverCutsDistantGroundWhenLookingLevel() {
+        double groundY = -60.0;
+        double eyeY = -58.38;
+        PortalGeometry dst = new PortalGeometry(new Vector3d(0, -59, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+
+        int checked = 0;
+        for (double distance : new double[]{1.0, 2.0, 3.0, 5.0}) {
+            for (double pitchDeg = -5.0; pitchDeg <= 5.0; pitchDeg += 1.0) {
+                // 虚拟相机在目标门背面 distance 格处，看向 +Z（穿过门）
+                // 虚拟相机在目标门背面（z = -distance），看向 +Z 穿过门洞；
+                // MC 约定 yaw=0 时前向就是 +Z（yaw=180 会朝 -Z，那样地面点全在身后）。
+                Vector3d eye = new Vector3d(0, eyeY, -distance);
+                Quaternionf camRot = PortalCameraOrientation.toRotation(
+                        new PortalCameraOrientation.YawPitchRoll(0.0f, (float) pitchDeg, 0.0f));
+                Quaternionf viewRot = new Quaternionf(camRot).conjugate();
+                Matrix4f proj = new Matrix4f(perspective());
+
+                Vector4f plane = ObliqueProjection.destinationClipPlane(dst, eye, viewRot, 0.56);
+                assertNotNull(plane);
+                assertTrue(ObliqueProjection.applyIfPossible(proj, plane));
+
+                for (double ahead = 5.0; ahead <= 120.0; ahead += 2.5) {
+                    for (double lateral = -20.0; lateral <= 20.0; lateral += 10.0) {
+                        Vector3d world = new Vector3d(lateral, groundY, ahead);
+                        Vector3d view = new Quaternionf(viewRot)
+                                .transform(new Vector3d(world).sub(eye), new Vector3d());
+                        Vector4f clip = proj.transform(
+                                new Vector4f((float) view.x, (float) view.y, (float) view.z, 1.0f));
+                        if (clip.w <= 1e-4f) {
+                            continue;
+                        }
+                        float zNdc = clip.z / clip.w;
+                        checked++;
+                        assertTrue(zNdc >= -1.0f - 1e-3f,
+                                "前方 " + ahead + " 格的地面被近平面裁掉了：distance=" + distance
+                                        + " pitch=" + pitchDeg + " zNdc=" + zNdc);
+                        assertTrue(zNdc <= 1.0f + 1e-3f,
+                                "前方 " + ahead + " 格的地面被远平面截断了：distance=" + distance
+                                        + " pitch=" + pitchDeg + " zNdc=" + zNdc);
+                    }
+                }
+            }
+        }
+        assertTrue(checked > 1000, "采样量不足，断言没有区分力: " + checked);
+    }
+
+    /**
      * 斜投影会把 {@code Frustum} 的"视锥偏移方向"从视线方向拧到裁剪平面法向上。
      *
      * <p><b>这条用例钉的是一台真机缺陷的根因：</b>平视门洞时远景草地整片消失，
