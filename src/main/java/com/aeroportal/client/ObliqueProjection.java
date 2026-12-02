@@ -23,10 +23,38 @@ public final class ObliqueProjection {
     public static volatile float lastFarScale = 1.0f;
 
     /**
-     * 斜投影前向深度合法性下界：若相机前方 20m / 65m 的采样点落到 {@code z_ndc < -0.95}
-     * （例如地面被斜近平面裁空成纯蓝天），立即判定斜投影退化并回退标准透视。
+     * 斜投影前向深度合法性下界：若相机前方 5m / 20m / 65m 的采样点<b>落在裁剪面保留侧</b>
+     * 却仍被压到 {@code z_ndc < -0.95}（例如地面被斜近平面裁空成纯蓝天），
+     * 立即判定斜投影退化并回退标准透视。
+     *
+     * <p>为什么强调"保留侧"：相机在出口门后方 8 格时，视线 5 格处的点还在门平面背后，
+     * 被裁掉是正确行为；对它套这条下界会把正常姿态误判成退化（实测 420 组常规姿态里 168 组中招）。
      */
     public static final double FORWARD_SAMPLE_MIN_Z_NDC = -0.95;
+
+    /**
+     * 斜投影前向深度合法性上界：采样点落到 {@code z_ndc > 0.98} 说明斜投影把<b>远平面</b>也带斜了，
+     * 20~65 格外本该可见的远景会被 GPU 远裁剪面整片切掉（实机表现：门内只剩近处约 6.5 格孤岛
+     * 悬在蓝天里，远景草地全没了）。
+     *
+     * <p>为什么是 0.98 而不是 1.0：{@code z_ndc = 1} 就是远裁剪面本身，顶点在浮点里稍微超一点
+     * 就会被裁掉，贴着 1 判定等于没有余量；0.02 与下界的 0.05 余量是同一套保守口径。
+     */
+    public static final double FORWARD_SAMPLE_MAX_Z_NDC = 0.98;
+
+    /**
+     * 远平面安全缩放系数的下限。撞到它说明这个裁剪面已经把可用深度范围压到底，
+     * 再怎么压也换不来"远平面不越界"——此时整条斜投影必须判定为退化
+     * （{@link #applyValidatedOrNull} 返回 {@code null}），而不是输出一个必然越界的矩阵。
+     */
+    public static final float MIN_FAR_SCALE = 0.05f;
+
+    /**
+     * 远平面安全缩放的<b>目标</b> {@code (c·p)/w} 上界：{@code z_ndc = (c·p)/w - 1}，
+     * 所以 1.98 对应 {@code z_ndc = 0.98}，与 {@link #FORWARD_SAMPLE_MAX_Z_NDC} 是同一个数。
+     * 把缩放目标定在校验线上（而不是 1.0），才能让"通过校验"等价于"远平面不越界"。
+     */
+    private static final float FAR_RATIO_LIMIT = (float) (1.0 + FORWARD_SAMPLE_MAX_Z_NDC);
 
     private ObliqueProjection() {
     }
@@ -83,9 +111,11 @@ public final class ObliqueProjection {
         // 几十格外的草地整片消失（实测：距门 1 格、pitch=2°、前方 65 格的地面 zNdc=1.0027）。
         // 抬头/低头改变了裁剪面与视线的夹角，截断位置随之移动，所以看起来像"抬头就恢复"。
         //
-        // 修法：按原始视锥远平面四角求 max((c·p)/w)，超过 2 就把 c 等比缩小，
-        // 把 z=+1 面推到原始远平面之外。近平面仍精确落在给定平面上——那里 c·p 恒为 0，
-        // 等比缩放不改变它；代价只是深度分辨率变粗（远比"远景被切掉"可接受）。
+        // 修法：按原始视锥求 max((c·p)/w)，超过目标就把 c 等比缩小，把 z=+1 面推到原始远平面之外。
+        // 近平面仍精确落在给定平面上——那里 c·p 恒为 0，等比缩放不改变它；
+        // 代价只是深度分辨率变粗（远比"远景被切掉"可接受）。
+        // 注意：缩放有下限，所以"缩了之后仍然越界"是可能的——那种平面必须整条判退化，
+        // 不能把矩阵交出去（见 applyValidatedOrNull / isFarPlaneWithinDepthRange）。
         float farScale = farPlaneSafeScale(projection, c);
         lastFarScale = farScale;
         if (farScale < 1.0f) {
@@ -111,8 +141,10 @@ public final class ObliqueProjection {
      * 按输出矩阵实测前向 NDC 深度合法性，替代纯几何阈值猜测：
      * <ul>
      *   <li>仅当矩阵合法且 {@link #applyIfPossible} 成功写入后，采样相机前方 5m、20m、65m；</li>
-     *   <li>若任一采样出现 {@code NaN}/非有限、{@code zNdc20 < -0.95}、{@code zNdc65 < -0.95}
-     *       或发生深度反转（{@code zNdc65 <= zNdc20}），返回 {@code null} 以回退标准透视投影。</li>
+     *   <li>若任一采样出现 {@code NaN}/非有限、越过 {@code [-0.95, 0.98]} 深度区间
+     *       或深度不再随距离递增，返回 {@code null} 以回退标准透视投影；</li>
+     *   <li>还要额外校验视锥<b>角点</b>的深度极值（{@link #isFarPlaneWithinDepthRange}），
+     *       否则缩放撞到下限时"已经压到最小却仍然越界"的矩阵会被当成合法输出。</li>
      * </ul>
      */
     public static Matrix4f applyValidatedOrNull(Matrix4f baseProjection, Vector4f plane) {
@@ -121,15 +153,38 @@ public final class ObliqueProjection {
             return null;
         }
         Matrix4f candidate = new Matrix4f(baseProjection);
-        if (!applyIfPossible(candidate, plane) || !isForwardDepthValid(candidate)) {
+        if (!applyIfPossible(candidate, plane)
+                || !isForwardDepthValid(candidate, plane)
+                || !isFarPlaneWithinDepthRange(baseProjection, candidate)) {
             lastFarScale = 1.0f;
             return null;
         }
         return candidate;
     }
 
-    /** 校验视图空间前向射线（5m / 20m / 65m）经 {@code projection} 变换后的 NDC 深度是否合法且单调递增。 */
+    /**
+     * 校验视图空间前向射线（5m / 20m / 65m）经 {@code projection} 变换后的 NDC 深度是否
+     * 落在 {@code [-0.95, 0.98]} 内，且随距离单调递增。
+     *
+     * <p>没有裁剪平面信息时按"三个采样点都在保留侧"的保守口径处理（与旧实现一致）；
+     * 渲染主路径用带平面信息的重载 {@link #isForwardDepthValid(Matrix4f, Vector4f)}。
+     */
     public static boolean isForwardDepthValid(Matrix4f projection) {
+        return isForwardDepthValid(projection, null);
+    }
+
+    /**
+     * 校验前向 NDC 深度：下界只对<b>落在裁剪面保留侧</b>的采样点生效，上界对所有采样点生效。
+     *
+     * <p><b>为什么下界必须区分保留侧</b>：相机在出口门后方 8 格时，视线 5 格处的点本来就在
+     * 门平面背后——相机与门之间的一切都该被斜近平面裁掉，对它要求 {@code z_ndc >= -0.95}
+     * 会把这种<b>完全正常</b>的姿态误判成退化（实测：420 组常规姿态里有 168 组因此被误拒，
+     * 等于把 40% 的门内画面退回标准透视、重新露出目标门框的黑曜石）。
+     * 只有保留侧的点才有资格要求 {@code z_ndc >= -0.95}：那里被压到 -1 以下才说明斜投影裁错了。
+     *
+     * @param plane 视图空间斜裁剪平面（{@code n·p + d >= 0} 为保留侧）；{@code null} 表示全部按保留侧处理
+     */
+    private static boolean isForwardDepthValid(Matrix4f projection, Vector4f plane) {
         if (!PortalFrustumGuard.isFiniteMatrix(projection)) {
             return false;
         }
@@ -139,10 +194,38 @@ public final class ObliqueProjection {
         if (!Double.isFinite(z5) || !Double.isFinite(z20) || !Double.isFinite(z65)) {
             return false;
         }
-        if (z20 < FORWARD_SAMPLE_MIN_Z_NDC || z65 < FORWARD_SAMPLE_MIN_Z_NDC) {
+        // 下界：只查保留侧的点（见方法注释里的 8 格反例）。
+        if (onKeepSide(plane, 5.0) && z5 < FORWARD_SAMPLE_MIN_Z_NDC) {
             return false;
         }
-        return z65 > z20;
+        if (onKeepSide(plane, 20.0) && z20 < FORWARD_SAMPLE_MIN_Z_NDC) {
+            return false;
+        }
+        if (onKeepSide(plane, 65.0) && z65 < FORWARD_SAMPLE_MIN_Z_NDC) {
+            return false;
+        }
+        // 上界：旧实现完全没查，于是"斜投影把 20m/65m 地面推到 z_ndc = 5.29 / 5.69"这种矩阵
+        // 被判为合法——远景被远裁剪面整片切掉，门里只剩近处孤岛悬在蓝天里。
+        // 被裁掉的点 z_ndc < -1，不可能越过 +0.98，所以上界不必区分保留侧。
+        if (z20 > FORWARD_SAMPLE_MAX_Z_NDC || z65 > FORWARD_SAMPLE_MAX_Z_NDC) {
+            return false;
+        }
+        // 5m 不得比 20m 更远：那说明深度随距离**递减**，远的东西反而更靠近近平面、会被近平面裁掉。
+        // 20m→65m 用严格递增：退化平面（c.w == 0）会让三点深度完全相同，深度映射变成常数、
+        // 完全失去区分度，必须回退——ObliqueProjectionNearRangeTest 钉着这条回归。
+        return z5 <= z20 && z65 > z20;
+    }
+
+    /**
+     * 视图空间前向 {@code distance} 格处的点 {@code (0, 0, -distance)} 是否落在裁剪面保留侧
+     * （{@code n·p + d >= 0}）。{@code plane == null} 时按保留侧处理。
+     */
+    private static boolean onKeepSide(Vector4f plane, double distance) {
+        if (plane == null) {
+            return true;
+        }
+        double value = -plane.z * distance + plane.w;
+        return !Double.isFinite(value) || value >= 0.0;
     }
 
     /** 计算视图空间前向 {@code (0, 0, -distance, 1)} 经 {@code projection} 投影后的 {@code z_ndc}。 */
@@ -161,12 +244,17 @@ public final class ObliqueProjection {
      * 让远平面不被斜裁剪面"拉进来"的缩放系数（1.0 表示无需调整）。
      *
      * <p>推导：替换第三行后 {@code z_ndc = (c·p)/w - 1}。近平面处 {@code c·p = 0} 恒为 -1；
-     * 远平面处要求 {@code (c·p)/w <= 2}。{@code (c·p)/w} 在远平面矩形上是线性的，
-     * 极值必在四角，所以取四角最大值即可。
+     * 视锥内要求 {@code (c·p)/w <= FAR_RATIO_LIMIT}（即 {@code z_ndc <= 0.98}）。
+     * {@code (c·p)/w} 在任一固定深度上是线性的（极值在四角），且沿射线只由 {@code c.w/t} 随距离单调，
+     * 所以视锥内的极值必在 {@code t = far} 或 {@code t → 1} 的某个角点上。
      *
      * <p>远平面距离从投影矩阵反解：{@code far = m32 / (m22 + 1)}，横向半宽/半高由
      * {@code 1/m00}、{@code 1/m11} 得到。矩阵不标准（例如 bob 被折进来）时宁可不动，
      * 也不要用一个错的比例去改深度映射。
+     *
+     * <p>返回值的下限是 {@link #MIN_FAR_SCALE}：撞到下限时返回下限（而不是 0 或异常），
+     * 由调用方 {@link #applyValidatedOrNull} 用 {@link #isFarPlaneWithinDepthRange} 判成退化。
+     * 这样 {@link #applyIfPossible} 的既有语义（能写就写、如实回报）不受影响。
      */
     private static float farPlaneSafeScale(Matrix4f projection, Vector4f c) {
         if (Math.abs(projection.m00()) < 1e-9f || Math.abs(projection.m11()) < 1e-9f) {
@@ -182,39 +270,75 @@ public final class ObliqueProjection {
         if (!Float.isFinite(far) || far <= 0.0f) {
             return 1.0f;
         }
-        // 沿 4 条角射线在**多个距离**上采样，而不是只看远平面。
+        // 解析求视锥内 (c·p)/w 的极值，而不是按距离列表采样。
         //
-        // 为什么只采远平面不够：沿一条射线（视图空间 eye 在原点，p = t·d，w = t）有
-        //   ratio(t) = (c·p)/w = c.x·dx + c.y·dy + c.z·dz + c.w/t
-        // 最后一项随 t 变化——它**不是**常数。远平面上 t 最大、该项最小，于是
-        // "最大值在远平面"只在 c.w <= 0 时成立。近距离微俯视（实机 D≈1.4、pitch≈-3°）
-        // 恰好让 c.w > 0 且 t 小，ratio 在 20 格处冲到 1.58，z_ndc > 1 被远平面切掉，
-        // 表现就是"只剩门下孤岛"。
-        //
-        // 采样下限取 1 格：比这更近的几何已经在相机附近，本来就会被近平面/玩家头部挡住，
-        // 为它把整个深度范围压扁不划算。
-        float maxRatio = Float.NEGATIVE_INFINITY;
-        float[] distances = {1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 32.0f, far};
-        for (float t : distances) {
-            if (t <= 0.0f || t > far) {
-                continue;
-            }
-            for (int sx = -1; sx <= 1; sx += 2) {
-                for (int sy = -1; sy <= 1; sy += 2) {
-                    float px = sx * t * tanX;
-                    float py = sy * t * tanY;
-                    float ratio = (c.x * px + c.y * py + c.z * (-t) + c.w) / t;
-                    if (Float.isFinite(ratio)) {
-                        maxRatio = Math.max(maxRatio, ratio);
-                    }
-                }
-            }
-        }
-        if (!Float.isFinite(maxRatio) || maxRatio <= 2.0f) {
+        // 沿一条角射线（视图空间 eye 在原点，p = (sx·t·tanX, sy·t·tanY, -t)，w = t）有
+        //   ratio(t) = c.x·sx·tanX + c.y·sy·tanY - c.z + c.w/t
+        // 前两项与 t 无关，只有 c.w/t 随 t 单调：c.w <= 0 时极值在 t = far，c.w > 0 时极值在 t → 1。
+        // 所以**极值只可能落在这两个端点**，按 {1,2,4,8,16,32,far} 采样是白跑（而且一旦有人
+        // 改动采样表就会漏掉真实极值）。取 |c.x| / |c.y| 即等价于选让两项同号的那个角点。
+        float corner = Math.abs(c.x) * tanX + Math.abs(c.y) * tanY - c.z;
+        float extreme = c.w <= 0.0f ? c.w / far : c.w;
+        float maxRatio = corner + extreme;
+        if (!Float.isFinite(maxRatio) || maxRatio <= FAR_RATIO_LIMIT) {
             return 1.0f;
         }
-        // 下限 0.05：极端斜角下宁可保留一点深度精度，也不让缩放把深度范围压成一条线
-        return Math.max(0.05f, 2.0f / maxRatio);
+        // 目标不是 z_ndc = 1，而是 FORWARD_SAMPLE_MAX_Z_NDC：校验用的正是 0.98 这条线，
+        // 若只把极值压到 1.0，一个**其实没被裁**的矩阵（贴近门的正面门，极值 0.985）会被校验拒掉，
+        // "通过校验"与"远平面不越界"就变成两件不同的事。按 0.98 求缩放让两者重合。
+        float required = FAR_RATIO_LIMIT / maxRatio;
+        if (required >= 1.0f) {
+            return 1.0f;
+        }
+        // 撞到下限说明这个平面已经换不到安全的深度映射。这里返回下限而不是 0/异常，
+        // 是为了不改变 applyIfPossible"尽量写、如实报告"的既有语义；退化判定交给
+        // applyValidatedOrNull 里的 isFarPlaneWithinDepthRange（它会看到极值仍然越界）。
+        return Math.max(MIN_FAR_SCALE, required);
+    }
+
+    /**
+     * 校验输出矩阵的<b>远平面极端角点</b>也没有越过 {@code z_ndc = FORWARD_SAMPLE_MAX_Z_NDC}。
+     *
+     * <p>为什么光查前向射线不够：{@code farPlaneSafeScale} 撞到下限 {@link #MIN_FAR_SCALE} 时，
+     * 输出矩阵本身就是自相矛盾的——"已经压到最小了，却仍然越界"。此时前向射线上那三个点
+     * <b>可能</b>恰好还在范围内（越界发生在视锥角点），{@link #isForwardDepthValid} 于是放行，
+     * 玩家看到的却是画面边缘的远景被整片切掉。这里直接查极值，把"压到下限仍然越界"判成退化。
+     *
+     * <p>极值从输出矩阵反解：第三行 = c - 第四行，而第四行没有被替换，
+     * 所以 {@code c = row2 + row3}；{@code tanX / tanY / far} 取基准投影（输出矩阵的 m22/m32 已被改写，
+     * 不能再用它反解远平面距离）。
+     *
+     * <p>基准矩阵不是标准透视（反解不出 tan/far）时返回 {@code false}（fail-closed）：
+     * Lengyel 行替换本身就假定标准透视，这种输入宁可回退标准透视，也不要拿一个算不准的比例放行。
+     */
+    private static boolean isFarPlaneWithinDepthRange(Matrix4f baseProjection, Matrix4f obliqueProjection) {
+        if (!PortalFrustumGuard.isFiniteMatrix(baseProjection)
+                || !PortalFrustumGuard.isFiniteMatrix(obliqueProjection)) {
+            return false;
+        }
+        float tanX = 1.0f / baseProjection.m00();
+        float tanY = 1.0f / baseProjection.m11();
+        float denom = baseProjection.m22() + 1.0f;
+        if (!Float.isFinite(tanX) || !Float.isFinite(tanY) || Math.abs(denom) < 1e-6f) {
+            return false;
+        }
+        float far = baseProjection.m32() / denom;
+        if (!Float.isFinite(far) || far <= 0.0f) {
+            return false;
+        }
+        float cx = obliqueProjection.m02() + baseProjection.m03();
+        float cy = obliqueProjection.m12() + baseProjection.m13();
+        float cz = obliqueProjection.m22() + baseProjection.m23();
+        float cw = obliqueProjection.m32() + baseProjection.m33();
+        if (!Float.isFinite(cx) || !Float.isFinite(cy) || !Float.isFinite(cz) || !Float.isFinite(cw)) {
+            return false;
+        }
+        float corner = Math.abs(cx) * tanX + Math.abs(cy) * tanY - cz;
+        float extreme = cw <= 0.0f ? cw / far : cw;
+        float ratio = corner + extreme;
+        // 1e-2 的绝对容差对应 z_ndc 上 0.01 的余量（1.99 仍 < 1.0 的实际裁剪面），
+        // 用来吸收 float 往返误差，而不是给"越界"留后门。
+        return Float.isFinite(ratio) && ratio <= FAR_RATIO_LIMIT + 1.0e-2f;
     }
 
     /**

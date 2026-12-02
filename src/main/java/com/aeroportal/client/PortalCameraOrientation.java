@@ -99,6 +99,32 @@ public final class PortalCameraOrientation {
      * <p>与 {@code GameRenderer} 里的 {@code new Matrix4f().rotation(camera.rotation().conjugate())}
      * 完全同构：视图矩阵只有旋转，平移由 {@code LevelRenderer} 用相机位置抵消。
      * 独立成方法，是为了让渲染代码和单测都只走这一条构造路径。
+     *
+     * <h2>为什么只能取 {@code conj(q)}，不能取 {@code q}</h2>
+     * <p>{@code q} 是"相机局部 → 世界"的旋转（{@code Camera#setRotation} 正是拿它旋转
+     * {@code FORWARDS/UP/LEFT} 得到世界方向），视图矩阵是它的逆，所以只能共轭。
+     * 写成 {@code q} 等价于把视图矩阵换成转置：门内画面整体反向旋转，实机表现就是
+     * "主相机往右转、门里往左漂"。锚点：
+     * {@code PortalRigidViewInvarianceTest#viewMatrixIsTheInverseOfTheCameraRotation}。
+     *
+     * <h2>门内画面为什么能"锁"在门框上（与虚拟相机旋转的配合）</h2>
+     * <p>设门两侧的刚体变换为 {@code T(x) = R·x + t}（{@link com.aeroportal.portal.PortalTransform#mapPosition}），
+     * 主相机为 {@code (E, Q)}，虚拟相机取 {@code (T(E), R·Q)}。把两者代进视图矩阵：
+     * <pre>
+     *   V  = rotation(conj(Q))     = R_Qᵀ
+     *   V' = rotation(conj(R·Q))   = (R_R·R_Q)ᵀ = R_Qᵀ·R_Rᵀ = V·R_Rᵀ = V·T⁻¹(线性部分)
+     * </pre>
+     * 于是对任意世界点 {@code q} 都有
+     * {@code NDC_offscreen(q) == NDC_main(T⁻¹(q))}——门内每一个像素都落在"这扇门如果是洞、
+     * 你会看到同一个东西"的位置上，也就是画面与门框严格锁定、零镜像漂移。
+     *
+     * <p>这条推导里有两个"只能这样"：
+     * <ol>
+     *   <li>虚拟相机的旋转必须是 {@code R·Q}，不能是 {@code Q·R}——两者只在 {@code R} 与 {@code Q}
+     *       可交换时相同；门斜 45° 或相机带俯仰时立刻分道扬镳。</li>
+     *   <li>旋转与位置必须<b>同源</b>：位置用 {@code T(E)}、旋转却用别的变换，会让画面在门框里
+     *       滑动（这正是 {@code PortalRigidViewInvarianceTest} 的整类断言在守的东西）。</li>
+     * </ol>
      */
     public static Matrix4f viewMatrix(Quaternionfc cameraRotation) {
         return new Matrix4f().rotation(new Quaternionf(cameraRotation).conjugate());

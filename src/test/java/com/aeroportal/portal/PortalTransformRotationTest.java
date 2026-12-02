@@ -246,6 +246,52 @@ class PortalTransformRotationTest {
     }
 
     /**
+     * {@code mapPosition} 必须<b>就是</b> {@code rotationBetween} 对应的那个刚体变换：
+     * 存在与 {@code p} 无关的平移 {@code t}，使 {@code mapPosition(p) == R·p + t}。
+     *
+     * <p><b>为什么这条比"往返可逆""两点等距"都强</b>：后两条对镜像反射同样成立
+     * （反射也是等距、也可能对合），所以它们抓不到"位置映射与旋转映射不是同一个变换"这类错。
+     * 而渲染侧正是用 {@code mapPosition} 算虚拟眼位、用 {@code rotationBetween} 算虚拟相机旋转——
+     * 两者差一次转置/共轭，虚拟相机就"位置对、朝向反"，门内画面在主相机转动时朝反方向漂。
+     *
+     * <p>覆盖四类门对：同规格平移、宽度不同（2 → 4）、互相垂直、偏航 45°，且双向都查
+     * （{@code a→b} 与 {@code b→a}）。宽度不同的门对不是等距映射，但"R 加常数平移"仍必须成立，
+     * 因为 {@code w − u} 只把 {@code u} 的系数取 −1。
+     */
+    @Test
+    void mapPositionIsTheRigidTransformOfRotationBetween() {
+        PortalGeometry a = unit();
+        PortalGeometry[] partners = {unit(), wideDst(), perpendicularDst(), yaw45Dst()};
+        int checked = 0;
+        for (PortalGeometry b : partners) {
+            assertSameRigidTransform(a, b);
+            assertSameRigidTransform(b, a);
+            checked += 2;
+        }
+        assertTrue(checked >= 8, "门对覆盖不足; checked=" + checked);
+    }
+
+    /** 断言 {@code mapPosition(src,dst,·)} 与 {@code rotationBetween(src,dst)} 是同一个刚体变换。 */
+    private static void assertSameRigidTransform(PortalGeometry src, PortalGeometry dst) {
+        Quaterniond r = PortalTransform.rotationBetween(src, dst);
+        Vector3d reference = new Vector3d(0.3, 1.1, 2.2);
+        // 平移量只能从一次映射反解，然后必须对**所有** p 都成立——t 与 p 无关才是刚体
+        Vector3d translation = new Vector3d(PortalTransform.mapPosition(src, dst, reference))
+                .sub(r.transform(new Vector3d(reference)));
+        for (double x = -6.0; x <= 6.01; x += 1.5) {
+            for (double y = -2.0; y <= 6.01; y += 2.0) {
+                for (double z = -8.0; z <= 8.01; z += 2.0) {
+                    Vector3d p = new Vector3d(x, y, z);
+                    Vector3d expected = r.transform(new Vector3d(p)).add(translation);
+                    assertEquals(0.0, expected.distance(PortalTransform.mapPosition(src, dst, p)), 1e-9,
+                            "mapPosition 必须等于 R·p + t（t 与 p 无关）; src=" + src.origin()
+                                    + " dst=" + dst.origin() + " p=" + p);
+                }
+            }
+        }
+    }
+
+    /**
      * 断言 {@code rotationBetween} 给出的是一个合法旋转：det = +1（不是镜像）、
      * 三列正交归一、四元数单位长度。方向映射的逐轴语义不在这里断言（见类注释）。
      */

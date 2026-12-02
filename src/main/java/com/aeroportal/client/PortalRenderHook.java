@@ -37,6 +37,7 @@ import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
+import org.joml.Quaterniond;
 import org.joml.Quaternionf;
 import org.joml.Vector3d;
 import org.slf4j.Logger;
@@ -772,14 +773,14 @@ public final class PortalRenderHook {
             // 只有朝向的老分解：幽灵实体那条通道没有 roll，仅作反射不可用时的退路与诊断显示。
             PortalCameraOrientation.YawPitchRoll flat =
                     PortalCameraOrientation.yawPitchFromForward(virtualRotation);
-            Vector3d forward = virtual.rotate(new Vector3d(0, 0, -1));
+            Vector3d virtualForward = virtual.rotate(new Vector3d(0, 0, -1));
 
             if (isOuterDepth) {
                 lastCamera = String.format(
                         "pos=(%.2f,%.2f,%.2f) yaw=%.2f pitch=%.2f roll=%.2f fwd=(%.2f,%.2f,%.2f)",
                         virtual.position().x, virtual.position().y, virtual.position().z,
                         angles.yaw(), angles.pitch(), angles.roll(),
-                        forward.x, forward.y, forward.z);
+                        virtualForward.x, virtualForward.y, virtualForward.z);
                 // 诊断快照：源门/目标门几何 + 虚拟相机完整姿态（含 fov，用主投影反解）
                 probeSource = portal;
                 probeDestination = mirrorTarget;
@@ -812,16 +813,28 @@ public final class PortalRenderHook {
             if (isOuterDepth) {
                 lastPoseExact = poseExact;
             }
+            // 视图矩阵的旋转必须与相机位置**同源**。
+            // poseExact 为 true 时相机位置 = T(E)、旋转 = R·Q，两者来自同一个虚拟姿态，画面与门框严格锁定；
+            // 反射不可用时相机位置退回 setup 的结果（T(E) 再叠一个眼高）、旋转只剩 yaw/pitch——
+            // 此时若仍拿 R·Q 构造视图矩阵，世界平移与旋转就来自两个**不同**姿态：转动视角时
+            // 门内画面会整块相对门框滑动，看起来就是"主相机往右转、门里往左漂"。
+            // 宁可按相机对象的实际姿态渲染（少一点 roll、眼位差一个眼高），
+            // 也不要交出一对不一致的 (eye, view)——不一致的代价是画面滑动，而这两个代价都是静态的。
+            Quaternionf poseRotation = poseExact
+                    ? new Quaternionf(virtualRotation)
+                    : new Quaternionf(camera.rotation());
+            Vector3d forward = new Quaterniond(poseRotation).transform(new Vector3d(0, 0, -1));
             TextureTarget portalFb = null;
             boolean viewRendered = false;
             try {
                 if (!isFinite(camera.getPosition()) || !Float.isFinite(camera.rotation().x)) {
                     return false;
                 }
-                // 视图矩阵与斜裁剪面必须用**同一个**旋转，且都取完整四元数：
-                // 反射失败时相机对象只剩 yaw/pitch，但画面本身不该跟着歪。
-                Quaternionf viewRotation = new Quaternionf(virtualRotation).conjugate();
-                Matrix4f view = PortalCameraOrientation.viewMatrix(virtualRotation);
+                // 视图矩阵与斜裁剪面必须用**同一个**旋转：poseRotation 已按"与眼位同源"的规则选好，
+                // 这里只做一次共轭（世界→观察空间）。两者吃同一个姿态才自洽——只让其中一个用完整四元数、
+                // 另一个用相机对象的残姿态，就是上面注释里那种"画面滑动"的来源。
+                Quaternionf viewRotation = new Quaternionf(poseRotation).conjugate();
+                Matrix4f view = PortalCameraOrientation.viewMatrix(poseRotation);
                 // 嵌套门（renderDepth > 1）继承最外层的未斜裁剪标准对称投影矩阵，防止把外层的斜裁剪投影传进内层视锥构造
                 Matrix4f inheritedBase = PortalRenderContext.standardProjection();
                 Matrix4f baseProjection = inheritedBase != null ? inheritedBase : new Matrix4f(savedProjection);

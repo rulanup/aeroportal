@@ -15,6 +15,28 @@ public final class PortalTransform {
     private PortalTransform() {
     }
 
+    /**
+     * 位置映射：{@code p} 经门 {@code src} 进、从门 {@code dst} 出。
+     *
+     * <p><b>它与 {@link #rotationBetween} 是同一个刚体变换</b>，这一点是整个渲染链路的地基：
+     * 把局部坐标写成列向量后有
+     * <pre>
+     *   T(p) = R·(p − src.origin) + dst.origin + dst.width·W′
+     *   R    = [−W′ H′ −N′]·[W H N]ᵀ = rotationBetween(src, dst)
+     * </pre>
+     * 平移量 {@code dst.origin + dst.width·W′ − R·src.origin} 与 {@code p} 无关，
+     * 所以 {@code mapPosition} 就是"R 加一个常数平移"。宽度不同的门对也成立
+     * （{@code w − u} 只是把 {@code u} 的系数取 −1，仍是刚体）。
+     *
+     * <p><b>为什么必须成立</b>：渲染侧拿 {@code mapPosition} 算虚拟眼位、拿 {@code rotationBetween}
+     * 算虚拟相机旋转。两者一旦不是同一个变换（转置、共轭方向反了、{@code (u,v,-d)} 少了
+     * {@code w − u}），虚拟相机就会"位置对、朝向反"，门内画面在主相机转动时朝反方向漂。
+     * 钉住这条的是 {@code PortalTransformRotationTest#mapPositionIsTheRigidTransformOfRotationBetween}
+     * 与 {@code PortalRigidViewInvarianceTest}（前者查代数一致性，后者查屏幕上的后果）。
+     *
+     * <p>注意 {@code w − u} 不能省成 {@code u}：那样线性部分行列式变成 −1，是镜像反射，
+     * 玩家过门后左右手互换，而且 {@code rotationBetween} 的 R 再也解释不了位置映射。
+     */
     public static Vector3d mapPosition(PortalGeometry src, PortalGeometry dst, Vector3d p) {
         Vector3d local = src.toLocal(p);
         return dst.fromLocal(new Vector3d(dst.width() - local.x, local.y, -local.z));
