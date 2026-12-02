@@ -364,3 +364,13 @@ pwsh scripts/sync-remote.ps1
 | 验收项 | 步骤 | 期望（【推断】，无实测依据） | 判据来源 |
 | --- | --- | --- | --- |
 | **M 双向返回门、出口朝向与成对清理** | ① 用连接器（或 `/aeroportal create`）建立一扇跨维度或同维度传送门；② 从 A 侧走入到达 B 侧，观察落点位置、朝向与是否发生往返乒乓；③ 在 B 侧转身回看 B 门面，再走入 B 门返回 A 侧；④ 用 `/aeroportal remove <短码>` 删除其中任意一端，观察另一端与 `/aeroportal list` | ② 到达 B 侧后站在入口外侧、面向出口方向，10 tick 冷却内不会弹回 A 侧；③ 在 B 侧可直接看见透视/线框并走回 A 侧，返回后面向 A 侧外法线、不卡墙也不二次回弹；④ 删除任意一端后，共享同一 `pairId` 的正/反两条 Link 成对清除，客户端同步消失（F3 `synced portals` 归零/减二） | `PortalLink`（`pairId`）、`PortalLinkManager#createPair`/`#removePair`、`PortalLinkBuilder#build`、`AeroPortalsCommand#remove`、`PortalTeleportService`（冷却期跳过检测）；单测 `PortalBidirectionalPairTest`、`TeleportCooldownTest`；GameTest `LivingEntityTeleportGameTest#testZombieCrossesBidirectionalPairWithoutPingPong` |
+
+---
+
+## 14. 本阶段新增人工验收项：同维度近距离/斜门重入渲染防卡死与状态隔离（无实测依据）
+
+> **无实测依据**：已在纯函数单测验证斜视锥有界退出与退化向量回滚，但本整合包（含 Flywheel / Sable / Veil / Create 等）真机创建紧邻双向同维门后的实时帧率与画面表现需进游戏实测确认。
+
+| 验收项 | 步骤 | 期望（【推断】，无实测依据） | 判据来源 |
+| --- | --- | --- | --- |
+| **N 同维度紧邻/不同尺寸斜门重入渲染不卡死** | ① 在主世界紧邻位置（相距 1–2 格、甚至不同尺寸如 `2x1` 与 `1x2` 并呈角度）开启同维配对模式并潜行右键创建双向门；② 正面与斜角观察两扇门门面，走入传出并按 F3 切换实体/区块 Debug 边框或捕获视锥后继续看门 | ① 建门瞬间客户端 `Render thread` 保持流畅不卡死；② 门内透视画面正常且外层半透明/天气/粒子/已捕获视锥不被内层重入覆盖，与 Flywheel/Sable/Veil 共存无状态串扰 | `PortalRenderHook`（`isRenderingPortalView`、`baseProjection` 传入 `prepareCullFrustum`、GL FBO 保护）、`PortalFrustumGuard#offsetBounded`、`FrustumMixin`、`SectionOcclusionGraphMixin`、`LevelRendererMixin`（`PortalLevelRendererState`）；单测 `PortalFrustumGuardTest` |

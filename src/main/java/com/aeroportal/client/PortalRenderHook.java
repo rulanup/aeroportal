@@ -7,8 +7,10 @@ import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalLinkManager;
 import com.aeroportal.portal.Pose;
 import com.aeroportal.portal.PortalTransform;
+import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
+import org.lwjgl.opengl.GL30;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import java.util.List;
 import java.util.Optional;
@@ -79,6 +81,11 @@ public final class PortalRenderHook {
             !"false".equals(System.getProperty("aeroportal.portalView"));
 
     private PortalRenderHook() {
+    }
+
+    /** 当前是否正处于传送门透视重入渲染期间（供客户端 Mixin 隔离视锥与遮挡图状态）。 */
+    public static boolean isRenderingPortalView() {
+        return renderDepth > 0;
     }
 
     @SubscribeEvent
@@ -363,6 +370,10 @@ public final class PortalRenderHook {
                 // 反射失败时相机对象只剩 yaw/pitch，但画面本身不该跟着歪。
                 Quaternionf viewRotation = new Quaternionf(virtualRotation).conjugate();
                 Matrix4f view = PortalCameraOrientation.viewMatrix(virtualRotation);
+                Matrix4f baseProjection = new Matrix4f(event.getProjectionMatrix());
+                if (!PortalFrustumGuard.isFiniteMatrix(view) || !PortalFrustumGuard.isFiniteMatrix(baseProjection)) {
+                    return;
+                }
                 // 视锥与斜裁剪面的原点取**实际**写进相机的位置：三者不一致就会裁错。
                 Vec3 eye = camera.getPosition();
                 Vector3d renderEye = new Vector3d(eye.x, eye.y, eye.z);
@@ -370,11 +381,23 @@ public final class PortalRenderHook {
                 boolean useOblique = !"false".equals(System.getProperty("aeroportal.oblique"));
                 Matrix4f projection = useOblique
                         ? obliqueProjection(event, mirrorTarget, renderEye, viewRotation)
-                        : new Matrix4f(event.getProjectionMatrix());
+                        : new Matrix4f(baseProjection);
+                if (!PortalFrustumGuard.isFiniteMatrix(projection)) {
+                    projection = new Matrix4f(baseProjection);
+                }
 
-                // renderLevel 不自己算视锥，用的是主相机预先准备好的 cullingFrustum。
-                // 不重算的话，从虚拟相机看得见的区块会全部被剔除，只剩天空。
-                minecraft.levelRenderer.prepareCullFrustum(eye, view, projection);
+                // 保护外层 LevelRenderer 共享状态（visibleSections / capturedFrustum / prevCam* 等）
+                // 与 GL FBO 绑定，避免重入以及 Veil/Flywheel/Sable 在渲染阶段末段产生状态串扰；
+                // prepareCullFrustum 必须使用未斜切的常规对称透视矩阵，防止斜近平面扭曲 Frustum.viewVector
+                // 导致 offsetToFullyIncludeCameraCube 无限循环。
+                PortalLevelRendererState levelRendererState =
+                        minecraft.levelRenderer instanceof PortalLevelRendererState s ? s : null;
+                PortalLevelRendererState.Snapshot savedLevelState =
+                        levelRendererState != null ? levelRendererState.aeroportal$pushPortalRenderState() : null;
+                int savedDrawFbo = GL30.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+                int savedReadFbo = GL30.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+
+                minecraft.levelRenderer.prepareCullFrustum(eye, view, baseProjection);
 
                 try {
                     minecraft.levelRenderer.renderLevel(
@@ -388,6 +411,11 @@ public final class PortalRenderHook {
                     reentrantRenders++;
                     cameraMovedRenders++;
                 } finally {
+                    GlStateManager._glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, savedDrawFbo);
+                    GlStateManager._glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, savedReadFbo);
+                    if (levelRendererState != null) {
+                        levelRendererState.aeroportal$popPortalRenderState(savedLevelState);
+                    }
                     minecraft.levelRenderer.prepareCullFrustum(savedCameraPos, savedView, savedProjection);
                 }
             } finally {

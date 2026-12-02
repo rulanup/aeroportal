@@ -19,6 +19,15 @@ public final class ObliqueProjection {
 
     /** 原地修改并返回 {@code projection}。 */
     public static Matrix4f apply(Matrix4f projection, Vector4f plane) {
+        if (!PortalFrustumGuard.isFiniteMatrix(projection) || !PortalFrustumGuard.isFiniteVector(plane)) {
+            return projection;
+        }
+        if (Math.abs(projection.m00()) < 1e-9f
+                || Math.abs(projection.m11()) < 1e-9f
+                || Math.abs(projection.m23()) < 1e-9f) {
+            return projection;
+        }
+
         float sign = Math.signum(plane.w);
         if (sign == 0.0f) {
             sign = 1.0f;
@@ -32,17 +41,24 @@ public final class ObliqueProjection {
                 (1.0f + projection.m22()) / projection.m23());
 
         float dot = plane.x * q.x + plane.y * q.y + plane.z * q.z + plane.w * q.w;
-        if (Math.abs(dot) < 1e-9f) {
-            return projection; // 退化：平面与近平面平行且过原点，保持原样
+        if (!Float.isFinite(dot) || Math.abs(dot) < 1e-9f) {
+            return projection; // 退化：平面与近平面平行且过原点，或产生非有限值，保持原样
         }
 
         Vector4f c = new Vector4f(plane).mul(2.0f / dot);
+        float m02 = c.x - projection.m03();
+        float m12 = c.y - projection.m13();
+        float m22 = c.z - projection.m23();
+        float m32 = c.w - projection.m33();
+        if (!Float.isFinite(m02) || !Float.isFinite(m12) || !Float.isFinite(m22) || !Float.isFinite(m32)) {
+            return projection;
+        }
 
         // 第三行 = c - 第四行：P[3][0]=m03, P[3][1]=m13, P[3][2]=m23, P[3][3]=m33
-        projection.m02(c.x - projection.m03());
-        projection.m12(c.y - projection.m13());
-        projection.m22(c.z - projection.m23());
-        projection.m32(c.w - projection.m33());
+        projection.m02(m02);
+        projection.m12(m12);
+        projection.m22(m22);
+        projection.m32(m32);
         return projection;
     }
 }
