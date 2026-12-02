@@ -376,6 +376,19 @@ class PayloadCodecTest {
         assertEquals(40, decoded.durationTicks());
     }
 
+    @Test
+    void connectorActionRoundTrip() {
+        PortalConnectorActionPayload drag = PortalConnectorActionPayload.startDrag(
+                true, 1.5, 64.0, -3.5, 0.0, 0.0, 1.0);
+        PortalConnectorActionPayload dragDecoded = roundTrip(PortalConnectorActionPayload.STREAM_CODEC, drag);
+        assertEquals(drag, dragDecoded);
+
+        PortalConnectorActionPayload obs = PortalConnectorActionPayload.activateObsidian(
+                false, new net.minecraft.core.BlockPos(-10, 65, 22), net.minecraft.core.Direction.EAST);
+        PortalConnectorActionPayload obsDecoded = roundTrip(PortalConnectorActionPayload.STREAM_CODEC, obs);
+        assertEquals(obs, obsDecoded);
+    }
+
     // ------------------------------------------------------------ 协议 id
 
     @Test
@@ -393,5 +406,7 @@ class PayloadCodecTest {
                 PortalSelectPointPayload.TYPE.id(), "PortalSelectPointPayload 注册 id");
         assertEquals(ResourceLocation.fromNamespaceAndPath("aeroportal", "suppress_loading"),
                 PortalSuppressLoadingPayload.TYPE.id(), "PortalSuppressLoadingPayload 注册 id");
+        assertEquals(ResourceLocation.fromNamespaceAndPath("aeroportal", "connector_action"),
+                PortalConnectorActionPayload.TYPE.id(), "PortalConnectorActionPayload 注册 id");
     }
 }

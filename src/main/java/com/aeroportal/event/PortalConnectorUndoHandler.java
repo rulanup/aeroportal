@@ -1,11 +1,14 @@
 package com.aeroportal.event;
 
 import com.aeroportal.AeroPortals;
+import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.item.PortalConnectorItem;
 import com.aeroportal.item.PortalConnectorState;
+import com.aeroportal.net.PortalConnectorActionPayload;
 import com.aeroportal.portal.PortalLinkBuilder;
 import net.minecraft.ChatFormatting;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -83,5 +86,23 @@ public final class PortalConnectorUndoHandler {
             PortalLinkBuilder.tell(serverPlayer, ChatFormatting.GRAY,
                     "message.aeroportal.connector.undo");
         }
+    }
+
+    @SubscribeEvent
+    public static void onLeftClickEmpty(PlayerInteractEvent.LeftClickEmpty event) {
+        Player player = event.getEntity();
+        if (!player.level().isClientSide()) {
+            return;
+        }
+        ItemStack stack = player.getItemInHand(event.getHand());
+        if (!(stack.getItem() instanceof PortalConnectorItem)) {
+            return;
+        }
+        PortalConnectorState state = PortalConnectorItem.stateOf(stack);
+        if (state.isEmpty()) {
+            return;
+        }
+        AeroPortalsNetwork.sendConnectorAction(PortalConnectorActionPayload.undo(
+                event.getHand() == InteractionHand.OFF_HAND, player.isShiftKeyDown()));
     }
 }

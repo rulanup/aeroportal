@@ -3,8 +3,10 @@ package com.aeroportal;
 import com.aeroportal.client.ClientPortalCache;
 import com.aeroportal.client.LoadingScreenSuppression;
 import com.aeroportal.item.PortalConnectorItem;
+import com.aeroportal.item.PortalConnectorState;
 import com.aeroportal.item.PortalPointSelection;
 import com.aeroportal.net.PortalChunkPayload;
+import com.aeroportal.net.PortalConnectorActionPayload;
 import com.aeroportal.net.PortalSelectPointPayload;
 import com.aeroportal.net.PortalSuppressLoadingPayload;
 import com.aeroportal.net.PortalTerrainPayload;
@@ -12,7 +14,9 @@ import com.aeroportal.client.RemoteTerrainCache;
 import com.aeroportal.net.PortalLinkSyncPayload;
 import com.aeroportal.net.PortalViewSubscribePayload;
 import com.aeroportal.client.RemoteChunkStorage;
+import com.aeroportal.portal.ObsidianFrameScanner;
 import com.aeroportal.portal.PortalLinkBuilder;
+import net.minecraft.ChatFormatting;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.InteractionHand;
@@ -72,6 +76,9 @@ public final class AeroPortalsNetwork {
         // 服务端只有 PortalPointSelection（选点）与 PortalLinkBuilder（配对）两件事。
         registrar.playToServer(PortalSelectPointPayload.TYPE, PortalSelectPointPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() -> handleSelectPoint(payload, context.player())));
+
+        registrar.playToServer(PortalConnectorActionPayload.TYPE, PortalConnectorActionPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> handleConnectorAction(payload, context.player())));
     }
 
     /**
@@ -110,6 +117,63 @@ public final class AeroPortalsNetwork {
     public static void sendSelection(Player player, InteractionHand hand, Vector3d point, boolean confirm) {
         PacketDistributor.sendToServer(new PortalSelectPointPayload(confirm,
                 hand == InteractionHand.OFF_HAND, point.x, point.y, point.z));
+    }
+
+    /** 发送连接器双模式建门与空中撤销包（仅客户端调用）。 */
+    public static void sendConnectorAction(PortalConnectorActionPayload payload) {
+        PacketDistributor.sendToServer(payload);
+    }
+
+    private static void handleConnectorAction(PortalConnectorActionPayload payload, Player player) {
+        if (!(player instanceof ServerPlayer serverPlayer)) {
+            return;
+        }
+        InteractionHand hand = payload.offhand() ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+        ItemStack stack = serverPlayer.getItemInHand(hand);
+        if (!(stack.getItem() instanceof PortalConnectorItem)) {
+            return;
+        }
+        switch (payload.action()) {
+            case START_DRAG -> PortalPointSelection.startDrag(serverPlayer, stack,
+                    new Vector3d(payload.x(), payload.y(), payload.z()),
+                    new Vector3d(payload.nx(), payload.ny(), payload.nz()));
+            case COMMIT_DRAG -> PortalPointSelection.commitDrag(serverPlayer, stack,
+                    new Vector3d(payload.x(), payload.y(), payload.z()));
+            case ACTIVATE_OBSIDIAN -> {
+                ServerLevel level = serverPlayer.serverLevel();
+                if (!level.isLoaded(payload.blockPos())) {
+                    return;
+                }
+                net.minecraft.world.phys.Vec3 eye = serverPlayer.getEyePosition();
+                net.minecraft.world.phys.Vec3 look = serverPlayer.getLookAngle();
+                var match = ObsidianFrameScanner.scan(
+                        level, level.dimension(), payload.blockPos(), payload.face(),
+                        new Vector3d(eye.x, eye.y, eye.z), new Vector3d(look.x, look.y, look.z));
+                if (match.isPresent()) {
+                    PortalLinkBuilder.activateObsidianFrame(
+                            serverPlayer.server, serverPlayer, stack, match.get().door());
+                } else {
+                    PortalLinkBuilder.tellActionBar(serverPlayer, ChatFormatting.RED,
+                            "message.aeroportal.obsidian.not_closed");
+                }
+            }
+            case UNDO -> {
+                PortalConnectorState state = PortalConnectorItem.stateOf(stack);
+                if (!state.isEmpty()) {
+                    PortalConnectorItem.setState(stack, state.undo());
+                    PortalLinkBuilder.tellActionBar(serverPlayer, ChatFormatting.GRAY,
+                            "message.aeroportal.connector.undo");
+                }
+            }
+            case CLEAR -> {
+                PortalConnectorState state = PortalConnectorItem.stateOf(stack);
+                if (!state.isEmpty()) {
+                    PortalConnectorItem.setState(stack, PortalConnectorState.EMPTY);
+                    PortalLinkBuilder.tellActionBar(serverPlayer, ChatFormatting.GREEN,
+                            "message.aeroportal.connector.cleared");
+                }
+            }
+        }
     }
 
     /** 客户端订阅某扇门的目标侧区块：把目标维度半径内的区块序列化发过去。 */

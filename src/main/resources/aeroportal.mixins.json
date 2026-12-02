@@ -3,6 +3,7 @@
   "package": "com.aeroportal.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
+    "client.EntityRenderDispatcherMixin",
     "client.FrustumMixin",
     "client.LevelRendererMixin",
     "client.MinecraftMixin",

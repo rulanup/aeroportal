@@ -88,25 +88,38 @@ public record PortalConnectorState(BlockPos cornerA, ResourceKey<Level> cornerDi
      * 为什么定了平面还要留着第一个点：撤销（左键）要能退回"只点了第一个点"的状态，
      * 而平面本身记的是矩形原点，未必等于第一个点（符号归一时原点会被换到另一端）。
      */
-    public record PendingSide(ResourceKey<Level> dimension, Vector3d firstPoint, DoorPlane plane) {
+    public record PendingSide(ResourceKey<Level> dimension, Vector3d firstPoint, DoorPlane plane, Vector3d normal) {
 
         private static final String DIMENSION = "dim";
         private static final String FIRST_POINT = "p1";
         private static final String PLANE = "plane";
+        private static final String NORMAL = "n";
 
         public PendingSide {
             if (firstPoint != null) {
                 firstPoint = new Vector3d(firstPoint);
             }
+            if (normal != null) {
+                normal = new Vector3d(normal);
+            }
+        }
+
+        public PendingSide(ResourceKey<Level> dimension, Vector3d firstPoint, DoorPlane plane) {
+            this(dimension, firstPoint, plane, null);
+        }
+
+        /** 是否处于平面锁定两点拉框的中间态（已锁起点与锁定法向量）。 */
+        public boolean hasLockedDrag() {
+            return firstPoint != null && normal != null && plane == null;
         }
 
         /** 只剩第一个点（撤销掉平面）；第一个点也可能没有，就退化成"这一个点保留"。 */
         public PendingSide withoutPlane() {
-            return new PendingSide(dimension, firstPoint, null);
+            return new PendingSide(dimension, firstPoint, null, normal);
         }
 
         public PendingSide withPlane(DoorPlane newPlane) {
-            return new PendingSide(dimension, firstPoint, newPlane);
+            return new PendingSide(dimension, firstPoint, newPlane, normal);
         }
 
         public CompoundTag toTag() {
@@ -119,6 +132,11 @@ public record PortalConnectorState(BlockPos cornerA, ResourceKey<Level> cornerDi
             }
             if (plane != null) {
                 tag.put(PLANE, plane.toTag());
+            }
+            if (normal != null) {
+                tag.putDouble(NORMAL + "x", normal.x);
+                tag.putDouble(NORMAL + "y", normal.y);
+                tag.putDouble(NORMAL + "z", normal.z);
             }
             return tag;
         }
@@ -145,10 +163,15 @@ public record PortalConnectorState(BlockPos cornerA, ResourceKey<Level> cornerDi
                     plane = null;
                 }
             }
+            Vector3d normal = null;
+            if (tag.contains(NORMAL + "x")) {
+                normal = new Vector3d(tag.getDouble(NORMAL + "x"),
+                        tag.getDouble(NORMAL + "y"), tag.getDouble(NORMAL + "z"));
+            }
             if (firstPoint == null && plane == null) {
                 return null;
             }
-            return new PendingSide(dimension, firstPoint, plane);
+            return new PendingSide(dimension, firstPoint, plane, normal);
         }
     }
 

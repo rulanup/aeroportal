@@ -1,6 +1,8 @@
 package com.aeroportal.item;
 
 import com.aeroportal.AeroPortalsNetwork;
+import com.aeroportal.net.PortalConnectorActionPayload;
+import com.aeroportal.portal.ObsidianFrameScanner;
 import com.aeroportal.portal.PortalDoorGeometry;
 import com.aeroportal.portal.PortalLinkBuilder;
 import com.aeroportal.portal.PortalPlaneMath;
@@ -84,9 +86,11 @@ public class PortalConnectorItem extends Item {
     public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
         ItemStack stack = player.getItemInHand(hand);
         if (level.isClientSide) {
-            // 只有客户端发：服务端那条 use() 不需要做任何事（判定全在收包侧），
-            // 两端各自推进一次状态会让"一次点击 = 走两步"。
-            AeroPortalsNetwork.sendSelection(player, hand, aimPoint(player), player.isShiftKeyDown());
+            if (player.isShiftKeyDown()) {
+                AeroPortalsNetwork.sendSelection(player, hand, new Vector3d(), true);
+            } else {
+                sendDragClick(player, hand, stack);
+            }
             return InteractionResultHolder.sidedSuccess(stack, true);
         }
         return InteractionResultHolder.sidedSuccess(stack, false);
@@ -94,16 +98,7 @@ public class PortalConnectorItem extends Item {
 
     /**
      * 右键方块（不含门框方块——那种情况被 {@code PortalFrameBlock#useItemOn} 先接住了）：
-     * 把点击落点交给服务端选点。
-     *
-     * <p>为什么连方块点击也走包、而不是让服务端直接用自己的 {@code UseOnContext}：
-     * 那会变成"方块由服务端算、空气由客户端算"两条链路，落点对齐规则、潜行判断各写一遍，
-     * 迟早会出现"同一次点击两条路给出不同结果"。现在两端都只有一件事——
-     * 客户端把点算好发出去，服务端只认包。
-     *
-     * <p>返回值必须是 {@link InteractionResult#SUCCESS}（consumesAction）：
-     * 否则原版 {@code Minecraft#startUseItem} 会继续调 {@code Item#use}，
-     * 同一次右键就发两个包——玩家看到的是"点一下跳了两步"。
+     * 支持闭合黑曜石门框一键激活与网格吸附+平面锁定两点拉框。
      */
     @Override
     public InteractionResult useOn(UseOnContext context) {
@@ -112,11 +107,65 @@ public class PortalConnectorItem extends Item {
             return InteractionResult.PASS;
         }
         if (context.getLevel().isClientSide) {
-            Vec3 hit = context.getClickLocation();
-            AeroPortalsNetwork.sendSelection(player, context.getHand(),
-                    PortalPlaneMath.align(new Vector3d(hit.x, hit.y, hit.z)), player.isShiftKeyDown());
+            InteractionHand hand = context.getHand();
+            ItemStack stack = context.getItemInHand();
+            if (player.isShiftKeyDown()) {
+                AeroPortalsNetwork.sendSelection(player, hand, new Vector3d(), true);
+            } else {
+                PortalConnectorState state = stateOf(stack);
+                PortalConnectorState.PendingSide pending = state.pending();
+                boolean sameDimPending = pending != null && player.level().dimension().equals(pending.dimension());
+                if (sameDimPending && pending.hasLockedDrag()) {
+                    Vector3d end = PortalSelectionCursor.resolveDragEnd(
+                            player, pending.firstPoint(), pending.normal());
+                    AeroPortalsNetwork.sendConnectorAction(PortalConnectorActionPayload.commitDrag(
+                            hand == InteractionHand.OFF_HAND, end.x, end.y, end.z));
+                } else if (!sameDimPending && ObsidianFrameScanner.scan(
+                        context.getLevel(), context.getLevel().dimension(),
+                        context.getClickedPos(), context.getClickedFace(),
+                        new Vector3d(player.getEyePosition().x, player.getEyePosition().y, player.getEyePosition().z),
+                        new Vector3d(player.getLookAngle().x, player.getLookAngle().y, player.getLookAngle().z))
+                        .isPresent()) {
+                    AeroPortalsNetwork.sendConnectorAction(PortalConnectorActionPayload.activateObsidian(
+                            hand == InteractionHand.OFF_HAND, context.getClickedPos(), context.getClickedFace()));
+                } else {
+                    sendDragClick(player, hand, stack);
+                }
+            }
         }
         return InteractionResult.SUCCESS;
+    }
+
+    private static void sendDragClick(Player player, InteractionHand hand, ItemStack stack) {
+        PortalConnectorState state = stateOf(stack);
+        PortalConnectorState.PendingSide pending = state.pending();
+        boolean sameDimPending = pending != null && player.level().dimension().equals(pending.dimension());
+        boolean offhand = hand == InteractionHand.OFF_HAND;
+        if (sameDimPending && pending.hasLockedDrag()) {
+            Vector3d end = PortalSelectionCursor.resolveDragEnd(
+                    player, pending.firstPoint(), pending.normal());
+            AeroPortalsNetwork.sendConnectorAction(PortalConnectorActionPayload.commitDrag(
+                    offhand, end.x, end.y, end.z));
+            return;
+        }
+        if (sameDimPending && pending.firstPoint() != null) {
+            // 兼容旧 3 点半成品状态
+            AeroPortalsNetwork.sendSelection(player, hand, aimPoint(player), false);
+            return;
+        }
+        PortalSelectionCursor.CursorTarget target = PortalSelectionCursor.resolveIdleCursor(player);
+        if (target.obsidianMatch() != null) {
+            HitResult hit = player.pick(player.blockInteractionRange(), 1.0F, false);
+            if (hit instanceof net.minecraft.world.phys.BlockHitResult blockHit) {
+                AeroPortalsNetwork.sendConnectorAction(PortalConnectorActionPayload.activateObsidian(
+                        offhand, blockHit.getBlockPos(), blockHit.getDirection()));
+                return;
+            }
+        }
+        AeroPortalsNetwork.sendConnectorAction(PortalConnectorActionPayload.startDrag(
+                offhand,
+                target.point().x, target.point().y, target.point().z,
+                target.normal().x, target.normal().y, target.normal().z));
     }
 
     /**

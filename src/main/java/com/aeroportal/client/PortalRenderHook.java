@@ -83,8 +83,8 @@ public final class PortalRenderHook {
     /** 门到相机的最小/最大渲染距离（方块）。下限贴近平面 0.02 配合深度钳制避免近距离闪断。 */
     private static final double MIN_RENDER_DISTANCE = 0.02;
     private static final double MAX_RENDER_DISTANCE = 128.0;
-    /** 出口斜裁剪平面沿外法线前推距离：消除目的地黑曜石/门框自身共面或内缘残留的顶部黑边。 */
-    private static final double OBLIQUE_CLIP_FORWARD_OFFSET = 0.08;
+    /** 出口斜裁剪平面沿外法线前推距离：越过 1.0 格厚黑曜石门框中心（0.5）前侧剩余厚度，彻底裁掉对面黑曜石隧道。 */
+    private static final double OBLIQUE_CLIP_FORWARD_OFFSET = 0.52;
     /** 跨维度地形每列向下画的裙边高度（方块）。 */
     private static final double SKIRT_DEPTH = 6.0;
     private static final boolean PORTAL_VIEW_ENABLED =
@@ -427,6 +427,7 @@ public final class PortalRenderHook {
                 GlStateManager._clear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX);
 
                 minecraft.levelRenderer.prepareCullFrustum(eye, view, baseProjection);
+                PortalRenderContext.push(portal, mirrorTarget, eye);
 
                 try {
                     minecraft.levelRenderer.renderLevel(
@@ -441,6 +442,7 @@ public final class PortalRenderHook {
                     cameraMovedRenders++;
                     viewRendered = true;
                 } finally {
+                    PortalRenderContext.pop();
                     minecraftAccess.aeroportal$setMainRenderTarget(oldMainTarget);
                     oldMainTarget.bindWrite(true);
                     GlStateManager._glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, savedDrawFbo);
@@ -456,6 +458,9 @@ public final class PortalRenderHook {
                     // detached 用原来的值：第三人称时真实相机是 detached 的，
                     // 一律传 false 会让这一帧剩下的渲染看到一个"第一人称"的相机。
                     camera.setup(minecraft.level, player, wasDetached, false, partialTick);
+                    // 同步还原 EntityRenderDispatcher 的主相机朝向，避免后续粒子/轮廓与实体广告牌朝向闪烁
+                    minecraft.getEntityRenderDispatcher().prepare(
+                            minecraft.level, camera, minecraft.crosshairPickEntity);
                 }
             }
 

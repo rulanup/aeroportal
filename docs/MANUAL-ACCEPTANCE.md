@@ -384,3 +384,15 @@ pwsh scripts/sync-remote.ps1
 | 验收项 | 步骤 | 期望（【推断】，无实测依据） | 判据来源 |
 | --- | --- | --- | --- |
 | **O 3D 门面深度遮挡、默认透明无蓝膜、贴脸不闪断与顶部零黑边** | ① 在主世界用连接器（3 点或门框方块路径）建一对连接至另一处的同维门，在门前 1–2 格处立一根黑曜石柱；② 默认关闭 F3 观察门面：绕柱子左右移动并用第一人称手持物品划过门前；③ 贴近门面至 `< 0.25` 格观察门面是否闪烁；④ 按 F3 打开调试覆盖层再观察；⑤ 观察门内画面顶部与门框内孔边缘 | ② 黑曜石柱与玩家手臂自然遮挡门内画面，无 2D 悬空矩形与蓝天透底，门面 100% 透明无默认蓝膜也无红/青/黄调试线；③ 贴近 `< 0.25` 格走过时无闪断；④ 开启 F3 后重新显示调试边框/半透明指示与黄色中线；⑤ 门面紧贴黑曜石框内孔且门内顶部无黑曜石残留死黑边 | `PortalRenderFrameBuffer`、`PortalRenderShaders`（`portal_draw_fb_in_area`）、`MinecraftMixin`、`PortalSurfaceRenderer#renderFramebufferQuad`（`GL_DEPTH_TEST` + `GL_DEPTH_CLAMP`）、`PortalRenderHook#obliqueProjection`（`+0.08` 法向前推）、`PortalPointSelection#resolveWallAwareLook`；单测 `ObliqueProjectionTest`、`PortalPointSelectionTest`；CI `Client (Xvfb)` |
+
+---
+
+## 16. 本阶段新增人工验收项：内孔零天缝、出口隧道裁剪、门内第三人称自身与双模式 3D 预览（无实测依据）
+
+> **无实测依据**：以下渲染细节与手柄/鼠标建门交互已在纯函数单测验证，尚未在真机客户端内完成实景截帧与操作手感确认。
+
+| 验收项 | 步骤 | 期望（【推断】，无实测依据） | 判据来源 |
+| --- | --- | --- | --- |
+| **P 门面外扩 0.002 零天缝 & 出口 `+0.52` 无黑曜石隧道** | ① 用黑曜石搭两座闭合门框，手持连接器各右键一次自动绑定；② 绕门框左/右大斜角观察门面与黑曜石立柱接缝，再正视门内顶部/四周 | ② 左右/上下接缝处无任何漏天像素细缝；门内再也看不到对面黑曜石框自身半格厚的"黑曜石隧道" | `PortalSurfaceRenderer#quadCornersWithMargin`（`+0.002`）、`PortalRenderHook#OBLIQUE_CLIP_FORWARD_OFFSET`（`0.52`）、`ObsidianFrameScanner#buildCenteredGeometry`（`+0.5` 中心平面）；单测 `PortalSurfaceRendererTest`、`ObliqueProjectionTest` |
+| **Q 门内显示本地玩家第三人称自身 & 防贴脸** | ① 建一对面对面传送门；② 站在两门之间 2–4 格远处观察门内，再贴近门面至 `< 1.0` 格观察；③ 确认第一人称主画面与手持手臂 | ② > 1.0 格时门内完整显示本地玩家第三人称模型（含披风/装备与正常动作）；< 1.0 格贴脸时自动隐藏防穿帮；③ 主画面第一人称视角与手持手臂完全正常 | `PortalRenderContext`、`EntityRenderDispatcherMixin`、`PortalRenderHook`（退出重入后还原 `EntityRenderDispatcher.prepare`）；单测 `PortalRenderContextTest` |
+| **R 双模式建门（闭合黑曜石一键激活 + 平面锁定拉框）与 3D 预览** | ① 对准闭合黑曜石门框预览并连续右键两扇门框；② 对准普通墙面/地面右键起点，移动鼠标观察 3D 预览并再右键终点；③ 用空中/方块左键撤销一步 | ① 准星掠过闭合黑曜石框时高亮整数内孔轮廓与外法线箭头，两次右键直接自动双向绑定；② 拉框时角点小立方框、`8×8` 矩形网格、外法线箭头与 ActionBar 提示实时同步，且终边严格共面不歪斜；③ 空中左键也可正常撤销 | `ObsidianFrameScanner`、`PortalPlaneMath#fromDiagonalOnPlane`/`snapOnLockedPlane`、`PortalSelectionCursor`、`ClientPortalCreationPreview`、`PortalConnectorActionPayload`、`PortalConnectorUndoHandler#onLeftClickEmpty`；单测 `ObsidianFrameScannerTest`、`PortalPlaneMathTest`、`PayloadCodecTest` |

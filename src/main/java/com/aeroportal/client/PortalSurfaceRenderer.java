@@ -48,6 +48,9 @@ public final class PortalSurfaceRenderer {
      */
     public static final float FACE_ALPHA = 0.35F;
 
+    /** 3D FBO 门面四边向门框实心内缘外扩 0.002 格，配合深度测试消除左右/上下漏天缝。 */
+    public static final double PORTAL_QUAD_EDGE_MARGIN = 0.002;
+
     /** 中线颜色：偏暖的黄色，与门面填充的冷色调错开，肉眼一眼能分出哪条是中线。 */
     private static final int CENTER_LINE_RGB = 0xFFD24A;
     private static final float CENTER_LINE_ALPHA = 0.85F;
@@ -141,7 +144,7 @@ public final class PortalSurfaceRenderer {
             }
             shader.apply();
 
-            Vector3d[] corners = quadCorners(geometry);
+            Vector3d[] corners = quadCornersWithMargin(geometry, PORTAL_QUAD_EDGE_MARGIN);
             Tesselator tesselator = RenderSystem.renderThreadTesselator();
             BufferBuilder builder = tesselator.begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
             addRelativeVertex(builder, corners[0], cameraPos);
@@ -179,14 +182,28 @@ public final class PortalSurfaceRenderer {
      * 一旦按法向着色或排查朝向就会显示成反面，白花时间。
      */
     public static Vector3d[] quadCorners(PortalGeometry geometry) {
+        return quadCornersWithMargin(geometry, 0.0);
+    }
+
+    /**
+     * 按给定边缘外扩量 {@code margin}（格）展开门面四角，绕序保持「左下 → 右下 → 右上 → 左上」。
+     *
+     * <p>用于 3D FBO 门面绘制：把门面四边嵌入四周实心门框内侧 {@value #PORTAL_QUAD_EDGE_MARGIN} 格，
+     * 靠主帧缓冲深度测试遮住多余边缘，彻底消除光栅化子像素误差导致的左右漏天细缝。
+     */
+    public static Vector3d[] quadCornersWithMargin(PortalGeometry geometry, double margin) {
         Vector3d origin = geometry.origin();
-        Vector3d across = new Vector3d(geometry.axisW()).mul(geometry.width());
-        Vector3d up = new Vector3d(geometry.axisH()).mul(geometry.height());
+        Vector3d w = geometry.axisW();
+        Vector3d h = geometry.axisH();
+        double u0 = -margin;
+        double v0 = -margin;
+        double u1 = geometry.width() + margin;
+        double v1 = geometry.height() + margin;
         return new Vector3d[]{
-                new Vector3d(origin),
-                new Vector3d(origin).add(across),
-                new Vector3d(origin).add(across).add(up),
-                new Vector3d(origin).add(up)
+                new Vector3d(origin).fma(u0, w).fma(v0, h),
+                new Vector3d(origin).fma(u1, w).fma(v0, h),
+                new Vector3d(origin).fma(u1, w).fma(v1, h),
+                new Vector3d(origin).fma(u0, w).fma(v1, h)
         };
     }
 

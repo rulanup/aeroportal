@@ -241,4 +241,143 @@ public final class PortalPlaneMath {
     public static String format(double value) {
         return String.format(Locale.ROOT, "%.2f", value);
     }
+
+    /**
+     * 将方块表面命中点按给定步长吸附到网格，同时保持所在方块表面深度坐标不变。
+     */
+    public static Vector3d snapToBlockSurfaceGrid(Vector3d hitLocation, Vector3d faceNormal, double gridStep) {
+        if (hitLocation == null) {
+            return new Vector3d();
+        }
+        double step = gridStep > 0.0 ? gridStep : ALIGNMENT;
+        if (faceNormal == null || faceNormal.lengthSquared() < MIN_SEGMENT) {
+            return new Vector3d(
+                    Math.round(hitLocation.x / step) * step,
+                    Math.round(hitLocation.y / step) * step,
+                    Math.round(hitLocation.z / step) * step);
+        }
+        Vector3d n = new Vector3d(faceNormal).normalize();
+        // 轴对齐方块表面：锁定法向那一轴的精确坐标，仅吸附面内两轴，确保顶点严丝合缝贴合墙面
+        if (Math.abs(n.x) > 0.99) {
+            return new Vector3d(
+                    hitLocation.x,
+                    Math.round(hitLocation.y / step) * step,
+                    Math.round(hitLocation.z / step) * step);
+        }
+        if (Math.abs(n.y) > 0.99) {
+            return new Vector3d(
+                    Math.round(hitLocation.x / step) * step,
+                    hitLocation.y,
+                    Math.round(hitLocation.z / step) * step);
+        }
+        if (Math.abs(n.z) > 0.99) {
+            return new Vector3d(
+                    Math.round(hitLocation.x / step) * step,
+                    Math.round(hitLocation.y / step) * step,
+                    hitLocation.z);
+        }
+        Vector3d snapped = new Vector3d(
+                Math.round(hitLocation.x / step) * step,
+                Math.round(hitLocation.y / step) * step,
+                Math.round(hitLocation.z / step) * step);
+        double offset = new Vector3d(snapped).sub(hitLocation).dot(n);
+        return snapped.fma(-offset, n);
+    }
+
+    /**
+     * 计算射线与锁定平面的前向交点；几乎平行、在相机背后或超出最大拉框距离时返回 {@code null}。
+     */
+    public static Vector3d projectRayOntoPlane(Vector3d rayOrigin, Vector3d rayDir,
+                                               Vector3d planePoint, Vector3d planeNormal) {
+        if (rayOrigin == null || rayDir == null || planePoint == null || planeNormal == null) {
+            return null;
+        }
+        if (rayDir.lengthSquared() < MIN_SEGMENT || planeNormal.lengthSquared() < MIN_SEGMENT) {
+            return null;
+        }
+        Vector3d dir = new Vector3d(rayDir).normalize();
+        Vector3d n = new Vector3d(planeNormal).normalize();
+        double denom = dir.dot(n);
+        if (Math.abs(denom) < 1.0e-5) {
+            return null;
+        }
+        double t = new Vector3d(planePoint).sub(rayOrigin).dot(n) / denom;
+        if (!(t > 0.05 && t <= 64.0)) {
+            return null;
+        }
+        return new Vector3d(rayOrigin).fma(t, dir);
+    }
+
+    /**
+     * 根据单位法向量构造正交面内切向量 {@code outU}、{@code outV}，满足 {@code outU × outV == unitNormal}。
+     * 当平面偏竖直墙面时固定 {@code outV} 朝上，保证拉框与水平/垂直方向直觉一致。
+     */
+    public static void tangentBasis(Vector3d unitNormal, Vector3d outU, Vector3d outV) {
+        Vector3d n = new Vector3d(unitNormal).normalize();
+        if (Math.abs(n.y) < 0.70710678) {
+            Vector3d worldUp = new Vector3d(0.0, 1.0, 0.0);
+            outV.set(worldUp).fma(-worldUp.dot(n), n).normalize();
+            outU.set(outV).cross(n).normalize();
+        } else {
+            Vector3d refX = Math.abs(n.x) < 0.9 ? new Vector3d(1.0, 0.0, 0.0) : new Vector3d(0.0, 0.0, 1.0);
+            outU.set(refX).fma(-refX.dot(n), n).normalize();
+            outV.set(n).cross(outU).normalize();
+        }
+    }
+
+    /**
+     * 将平面上的投影点按面内正交基底吸附到 {@code gridStep} 网格（绝不偏离锁定平面）。
+     */
+    public static Vector3d snapOnLockedPlane(Vector3d pointOnPlane, Vector3d anchor,
+                                             Vector3d unitNormal, double gridStep) {
+        if (pointOnPlane == null || anchor == null || unitNormal == null) {
+            return anchor == null ? new Vector3d() : new Vector3d(anchor);
+        }
+        double step = gridStep > 0.0 ? gridStep : ALIGNMENT;
+        Vector3d uAxis = new Vector3d();
+        Vector3d vAxis = new Vector3d();
+        tangentBasis(unitNormal, uAxis, vAxis);
+        Vector3d delta = new Vector3d(pointOnPlane).sub(anchor);
+        double u = clampSpan(Math.round(delta.dot(uAxis) / step) * step);
+        double v = clampSpan(Math.round(delta.dot(vAxis) / step) * step);
+        return new Vector3d(anchor).fma(u, uAxis).fma(v, vAxis);
+    }
+
+    private static double clampSpan(double val) {
+        return Math.max(-MAX_SPAN, Math.min(MAX_SPAN, val));
+    }
+
+    /**
+     * 由锁定平面上的对角两点与锁定法向量生成严格共面的矩形门面（防止拉框歪斜）。
+     */
+    public static Attempt fromDiagonalOnPlane(Vector3d firstPoint, Vector3d secondPoint, Vector3d lockedNormal) {
+        if (firstPoint == null || secondPoint == null || lockedNormal == null
+                || lockedNormal.lengthSquared() < MIN_SEGMENT) {
+            return Attempt.failure(Reason.POINTS_TOO_CLOSE);
+        }
+        Vector3d uAxis = new Vector3d();
+        Vector3d vAxis = new Vector3d();
+        tangentBasis(lockedNormal, uAxis, vAxis);
+
+        Vector3d delta = new Vector3d(secondPoint).sub(firstPoint);
+        double du = delta.dot(uAxis);
+        double dv = delta.dot(vAxis);
+        double width = Math.abs(du);
+        double height = Math.abs(dv);
+
+        if (!(width > MIN_SEGMENT) && !(height > MIN_SEGMENT)) {
+            return Attempt.failure(Reason.POINTS_TOO_CLOSE);
+        }
+        if (!(width >= MIN_SPAN && width <= MAX_SPAN)) {
+            return Attempt.failure(Reason.WIDTH_OUT_OF_RANGE);
+        }
+        if (!(height >= MIN_SPAN && height <= MAX_SPAN)) {
+            return Attempt.failure(Reason.HEIGHT_OUT_OF_RANGE);
+        }
+
+        double minU = Math.min(0.0, du);
+        double minV = Math.min(0.0, dv);
+        Vector3d origin = new Vector3d(firstPoint).fma(minU, uAxis).fma(minV, vAxis);
+        return Attempt.success(new DoorPlane(origin, uAxis, vAxis, width, height));
+    }
 }

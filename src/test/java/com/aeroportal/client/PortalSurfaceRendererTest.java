@@ -180,4 +180,21 @@ class PortalSurfaceRendererTest {
         assertEquals(0xFF102030, PortalSurfaceRenderer.withAlpha(0xFF102030, 2.0F));
         assertEquals(0x00102030, PortalSurfaceRenderer.withAlpha(0xFF102030, -1.0F));
     }
+
+    @Test
+    void quadCornersWithMarginExpandsInPlaneWithoutTilting() {
+        double margin = PortalSurfaceRenderer.PORTAL_QUAD_EDGE_MARGIN;
+        for (PortalGeometry g : new PortalGeometry[]{axisAligned(), oblique()}) {
+            Vector3d[] expanded = PortalSurfaceRenderer.quadCornersWithMargin(g, margin);
+            assertEquals(4, expanded.length);
+            for (Vector3d corner : expanded) {
+                assertEquals(0.0, g.signedDistance(corner), EPS, "外扩角点仍必须严格共面");
+            }
+            assertVectorEquals(g.normal(), windingNormal(expanded));
+            double expectedArea = (g.width() + 2.0 * margin) * (g.height() + 2.0 * margin);
+            assertEquals(expectedArea, quadArea(expanded), EPS);
+            assertVectorEquals(new Vector3d(-margin, -margin, 0.0), g.toLocal(expanded[0]));
+            assertVectorEquals(new Vector3d(g.width() + margin, g.height() + margin, 0.0), g.toLocal(expanded[2]));
+        }
+    }
 }

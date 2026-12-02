@@ -361,6 +361,36 @@ class PortalPlaneMathTest {
         assertEquals(0, door.a().getY() - 64, "a 落在门的下沿那一层");
     }
 
+    @Test
+    void lockedPlaneDragNeverTiltsOutOfBlockFacePlane() {
+        // 锁定 Z=10.0 竖直墙面，玩家从低头视角向远处斜看投影点，落点仍必须在 Z=10.0 平面内且对齐 0.5 网格
+        Vector3d faceNormal = new Vector3d(0.0, 0.0, 1.0);
+        Vector3d first = PortalPlaneMath.snapToBlockSurfaceGrid(
+                new Vector3d(1.24, 64.26, 10.0), faceNormal, 0.5);
+        assertEquals(1.0, first.x, 1e-9);
+        assertEquals(64.5, first.y, 1e-9);
+        assertEquals(10.0, first.z, 1e-9, "Z 墙面表面坐标必须锁定不动");
+
+        Vector3d rayOrigin = new Vector3d(0.0, 66.2, 15.0);
+        Vector3d rayDir = new Vector3d(3.4, -0.7, -5.0).normalize();
+        Vector3d hitOnPlane = PortalPlaneMath.projectRayOntoPlane(rayOrigin, rayDir, first, faceNormal);
+        assertTrue(hitOnPlane != null);
+        assertEquals(10.0, hitOnPlane.z, 1e-9);
+
+        Vector3d second = PortalPlaneMath.snapOnLockedPlane(hitOnPlane, first, faceNormal, 0.5);
+        assertEquals(10.0, second.z, 1e-9, "网格吸附后仍必须严格共面");
+        assertEquals(0.0, second.x % 0.5, 1e-9);
+        assertEquals(0.0, second.y % 0.5, 1e-9);
+
+        PortalPlaneMath.Attempt attempt = PortalPlaneMath.fromDiagonalOnPlane(first, second, faceNormal);
+        assertTrue(attempt.ok(), "两点拉框应合法: " + attempt.reason());
+        DoorPlane plane = attempt.plane();
+        assertVec("锁定墙面法向", faceNormal, plane.normal(), 1e-9);
+        assertEquals(0.0, plane.axisH().x, 1e-9);
+        assertEquals(1.0, plane.axisH().y, 1e-9);
+        assertEquals(0.0, plane.axisH().z, 1e-9);
+    }
+
     /** 纯 JUnit 里不能用 {@code Level.OVERWORLD}（会触发 Bootstrap），现造一个维度键。 */
     private static ResourceKey<Level> dimension() {
         return ResourceKey.create(Registries.DIMENSION, ResourceLocation.withDefaultNamespace("overworld"));

@@ -131,6 +131,53 @@ public final class PortalPointSelection {
         PortalLinkBuilder.recordDoor(player, stack, state, door);
     }
 
+    /** 平面锁定两点拉框第 1 步：锁定起点与点击表面法向量。 */
+    public static void startDrag(ServerPlayer player, ItemStack stack, Vector3d firstPoint, Vector3d lockedNormal) {
+        Vec3 eye = player.getEyePosition();
+        if (!(new Vector3d(eye.x, eye.y, eye.z).distanceSquared(firstPoint) <= MAX_CLICK_DISTANCE * MAX_CLICK_DISTANCE)) {
+            return;
+        }
+        if (lockedNormal == null || lockedNormal.lengthSquared() < 1.0e-6) {
+            return;
+        }
+        Vector3d unitNormal = new Vector3d(lockedNormal).normalize();
+        PortalConnectorState state = PortalConnectorItem.stateOf(stack);
+        ResourceKey<Level> dimension = player.level().dimension();
+        PortalConnectorItem.setState(stack, state.withPending(
+                new PortalConnectorState.PendingSide(dimension, firstPoint, null, unitNormal)));
+        PortalLinkBuilder.tellActionBar(player, ChatFormatting.YELLOW,
+                "message.aeroportal.drag.started", coordinates(firstPoint));
+    }
+
+    /** 平面锁定两点拉框第 2 步：在锁定平面内按对角两点生成共面门面并推进连接器状态。 */
+    public static void commitDrag(ServerPlayer player, ItemStack stack, Vector3d secondPoint) {
+        Vec3 eye = player.getEyePosition();
+        if (!(new Vector3d(eye.x, eye.y, eye.z).distanceSquared(secondPoint) <= 64.0 * 64.0)) {
+            return;
+        }
+        PortalConnectorState state = PortalConnectorItem.stateOf(stack);
+        ResourceKey<Level> dimension = player.level().dimension();
+        PortalConnectorState.PendingSide pending = state.pending();
+        if (pending == null || !dimension.equals(pending.dimension()) || !pending.hasLockedDrag()) {
+            // 若旧状态没有锁定法向，退回标准选点流程
+            selectPoint(player, stack, secondPoint);
+            return;
+        }
+        if (pending.firstPoint().distance(secondPoint) < SAME_POINT) {
+            PortalLinkBuilder.tellActionBar(player, ChatFormatting.RED, "message.aeroportal.point.same");
+            return;
+        }
+        PortalPlaneMath.Attempt attempt = PortalPlaneMath.fromDiagonalOnPlane(
+                pending.firstPoint(), secondPoint, pending.normal());
+        if (!attempt.ok()) {
+            tellReject(player, attempt.reason());
+            return;
+        }
+        DoorPlane plane = attempt.plane();
+        PortalDoorGeometry door = PortalDoorGeometry.fromPlane(dimension, plane);
+        PortalLinkBuilder.recordDoor(player, stack, state, door);
+    }
+
     /** 把失败原因翻译成玩家的操作提示。 */
     private static void tellReject(ServerPlayer player, PortalPlaneMath.Reason reason) {
         // 失败时 Attempt 里没有门面（plane == null），所以这里不敢打印"你算出来的尺寸是 X"，

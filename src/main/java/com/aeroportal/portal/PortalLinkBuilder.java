@@ -56,6 +56,40 @@ public final class PortalLinkBuilder {
     }
 
     /**
+     * 闭合黑曜石门框一键激活：第 1 次右键锁定门 A，第 2 次右键另一扇闭合黑曜石门框直接自动双向绑定（含同维）。
+     */
+    public static void activateObsidianFrame(MinecraftServer server, ServerPlayer player,
+                                             ItemStack stack, PortalDoorGeometry door) {
+        PortalConnectorState state = PortalConnectorItem.stateOf(stack);
+        PortalDoorGeometry awaiting = state.awaiting();
+        if (awaiting == null || state.fresh() != null) {
+            PortalConnectorState next = new PortalConnectorState(null, null, door, null, null, true);
+            PortalConnectorItem.setState(stack, next);
+            tell(player, ChatFormatting.YELLOW, "message.aeroportal.obsidian.first_locked",
+                    dimensionName(door.dimension()), (int) door.width(), (int) door.height());
+            tellActionBar(player, ChatFormatting.AQUA, "message.aeroportal.obsidian.actionbar_first",
+                    (int) door.width(), (int) door.height());
+            return;
+        }
+        if (isSameDoorCenter(awaiting, door)) {
+            tellActionBar(player, ChatFormatting.RED, "message.aeroportal.obsidian.same_frame");
+            return;
+        }
+        build(server, player, stack, door, awaiting);
+    }
+
+    private static boolean isSameDoorCenter(PortalDoorGeometry a, PortalDoorGeometry b) {
+        if (!a.dimension().equals(b.dimension())) {
+            return false;
+        }
+        org.joml.Vector3d ca = new org.joml.Vector3d(a.origin())
+                .fma(a.width() * 0.5, a.axisW()).fma(a.height() * 0.5, a.axisH());
+        org.joml.Vector3d cb = new org.joml.Vector3d(b.origin())
+                .fma(b.width() * 0.5, b.axisW()).fma(b.height() * 0.5, b.axisH());
+        return ca.distanceSquared(cb) < 0.25;
+    }
+
+    /**
      * 潜行右键：确认配对建门，或在「已锁定第一扇门」时切换同维配对模式。
      *
      * <ul>

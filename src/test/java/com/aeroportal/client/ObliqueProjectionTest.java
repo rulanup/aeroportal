@@ -75,4 +75,39 @@ class ObliqueProjectionTest {
         assertTrue(Math.abs(frontNdcZ) <= 1.0f + 1e-3f,
                 "world ahead of destination portal should survive clipping, got ndcZ=" + frontNdcZ);
     }
+
+    @Test
+    void testForwardOffsetPastHalfBlockThicknessClipsDestinationObsidianTunnel() {
+        // 闭合黑曜石门框方块占 [z=0, z=1]，门面中心在 z=0.5，外法线 +Z；虚拟相机在 z=-3.0 看向 +Z
+        PortalGeometry dst = new PortalGeometry(
+                new Vector3d(0.0, 0.0, 0.5),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+        Vector3d camEye = new Vector3d(1.0, 1.5, -3.0);
+        Quaternionf camRot = new Quaternionf().rotationY((float) Math.PI);
+        Quaternionf viewRot = new Quaternionf(camRot).conjugate();
+
+        // 前推 0.52 格（越过中心 0.5 到前方 0.5 的黑曜石剩余厚度 -> z=1.02）
+        Vector4f plane = ObliqueProjection.destinationClipPlane(dst, camEye, viewRot, 0.52);
+        Matrix4f m = ObliqueProjection.apply(perspective(), plane);
+
+        // 目的地黑曜石内框最前沿（z=1.0，紧贴出口侧表面）必须被彻底裁掉（|ndcZ| > 1）
+        Vector3d frameFrontWorld = new Vector3d(1.0, 3.0, 1.0);
+        Vector3d frameFrontView = new Quaternionf(viewRot).transform(new Vector3d(frameFrontWorld).sub(camEye));
+        Vector4f frameFrontClip = m.transform(new Vector4f(
+                (float) frameFrontView.x, (float) frameFrontView.y, (float) frameFrontView.z, 1.0f));
+        float frameFrontNdcZ = frameFrontClip.z / frameFrontClip.w;
+        assertTrue(Math.abs(frameFrontNdcZ) > 1.0f,
+                "destination obsidian front face at z=1.0 should be clipped cleanly, got ndcZ=" + frameFrontNdcZ);
+
+        // 出口门外 1 格处的世界景物（z=1.5）保留可见
+        Vector3d worldAhead = new Vector3d(1.0, 1.5, 1.5);
+        Vector3d worldAheadView = new Quaternionf(viewRot).transform(new Vector3d(worldAhead).sub(camEye));
+        Vector4f worldAheadClip = m.transform(new Vector4f(
+                (float) worldAheadView.x, (float) worldAheadView.y, (float) worldAheadView.z, 1.0f));
+        float worldAheadNdcZ = worldAheadClip.z / worldAheadClip.w;
+        assertTrue(Math.abs(worldAheadNdcZ) <= 1.0f + 1e-3f,
+                "world beyond exit obsidian frame should survive clipping, got ndcZ=" + worldAheadNdcZ);
+    }
 }
