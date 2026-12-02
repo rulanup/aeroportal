@@ -186,15 +186,41 @@ public final class ObliqueProjection {
     }
 
     /**
+     * 观察空间斜裁剪平面 {@code C} 分量（朝向相机前向 {@code -Z}）的最小绝对值阈值：
+     * 低于该值说明裁剪面几乎与视线平行（掠射退化），应跳过斜裁剪避免远平面比例爆炸。
+     */
+    public static final float GRAZING_PLANE_Z_EPSILON = 1.0e-3f;
+
+    /**
+     * 校验并修正观察空间斜裁剪平面方向，确保其始终朝向虚拟相机前方可视半空间（{@code C < 0}）：
+     * <ul>
+     *   <li>若平面非有限或 {@code |C| < 1e-3}（接近掠射），返回 {@code null} 以跳过斜裁剪；</li>
+     *   <li>若 {@code C > 0}（法线算反），自动将四元组 {@code (A, B, C, D)} 整体取反使 {@code C < 0}。</li>
+     * </ul>
+     */
+    public static Vector4f ensureForwardHalfSpace(Vector4f plane) {
+        if (!PortalFrustumGuard.isFiniteVector(plane)) {
+            return null;
+        }
+        if (Math.abs(plane.z) < GRAZING_PLANE_Z_EPSILON) {
+            return null;
+        }
+        if (plane.z > 0.0f) {
+            return new Vector4f(-plane.x, -plane.y, -plane.z, -plane.w);
+        }
+        return new Vector4f(plane);
+    }
+
+    /**
      * 计算目标侧出口门在视图空间下的斜裁剪平面方程 {@code n·p + d = 0}，
      * 并沿出口外法线前推 {@code forwardOffset} 格，彻底裁掉与出口平面共面或微突出
      * 门框内缘的黑曜石/门框方块（消除门内画面顶部的死黑边）。
      *
      * <p>保留侧是 {@code n·p + d >= 0}，即<b>沿出口外法线那一侧</b>——也就是"出口门前方的目标世界"。
-     * 虚拟相机永远落在出口门的<b>背面</b>（{@code d < 0}），所以这条平面同时做到两件事：
-     * 裁掉相机与出口平面之间的门框/墙体，保留透过门洞能看到的目标世界。
+     * 通过 {@link #ensureForwardHalfSpace(Vector4f)} 保证观察空间 {@code C < 0}，
+     * 并在掠射退化（{@code |C| < 1e-3}）时返回 {@code null} 跳过斜裁剪。
      *
-     * @return 视图空间平面；几何退化（非有限值、法向为零）时返回 {@code null}，
+     * @return 视图空间平面；几何退化或掠射时返回 {@code null}，
      *         调用方必须据此跳过斜裁剪而不是拿一个坏平面去改投影矩阵
      */
     public static Vector4f destinationClipPlane(PortalGeometry destination,
@@ -211,6 +237,6 @@ public final class ObliqueProjection {
                 .transform(clipOrigin.sub(cameraEye), new Vector3d());
         double d = -normalView.dot(pointView);
         Vector4f plane = new Vector4f((float) normalView.x, (float) normalView.y, (float) normalView.z, (float) d);
-        return PortalFrustumGuard.isFiniteVector(plane) ? plane : null;
+        return ensureForwardHalfSpace(plane);
     }
 }

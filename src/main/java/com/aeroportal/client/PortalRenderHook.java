@@ -18,7 +18,9 @@ import com.mojang.blaze3d.vertex.VertexConsumer;
 import java.util.List;
 import java.util.Optional;
 import net.minecraft.client.Camera;
+import net.minecraft.client.CameraType;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ShaderInstance;
@@ -84,8 +86,10 @@ public final class PortalRenderHook {
      */
     public static volatile boolean lastObliqueApplied;
 
-    /** 当前重入深度：nestedRenderDepth 控制「门里看门」能画几层。 */
+    /** 当前重入深度：由配置上限与 FPS 自适应控制器共同决定「门里看门」允许画几层。 */
     private static int renderDepth;
+    private static final AdaptiveRecursionController ADAPTIVE_RECURSION = new AdaptiveRecursionController();
+    private static int frameMaxRenderDepth = com.aeroportal.config.AeroPortalsConfig.DEFAULT_NESTED_RENDER_DEPTH;
 
     // ------------------------------------------------------------------
     // 单帧诊断探针状态（只读消费方是 PortalRenderDebugLogger）
@@ -94,9 +98,9 @@ public final class PortalRenderHook {
     private static long frameCounter;
     /** 本帧真正做了离屏透视的门数量。 */
     private static int probeRenderedPortals;
-    /** 本帧因达到递归上限而跳过重入的嵌套门数量。 */
+    /** 本帧因达到递归上限或降级而绘制纯黑虚空兜底的嵌套门数量。 */
     private static int probeNestedSkipped;
-    /** 嵌套回退填充模式（none / fog）。 */
+    /** 嵌套回退填充模式（none / void）。 */
     private static String probeNestedFallback = "none";
     private static PortalGeometry probeSource;
     private static PortalGeometry probeDestination;
@@ -221,14 +225,6 @@ public final class PortalRenderHook {
         if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
             return;
         }
-        // 重入守卫：默认 nestedRenderDepth=1，只画一层；调大后门里能看见门。
-        // 达到上限时**不再直接 return**：那样内层门面什么都不画，门洞里会留下一个
-        // 纯黑矩形（FBO 未写入的区域）。改为用目标维度的天空/雾色填一块不透明底面。
-        boolean depthLimit = renderDepth >= nestedRenderDepth();
-        if (renderDepth == 0) {
-            // 每帧（主画面通道）清空一次分层探针与单帧字段：上一帧的读数不许冒充本帧。
-            resetFrameProbes();
-        }
         List<PortalLink> links = ClientPortalCache.links();
         lastLinkCount = links.size();
         if (links.isEmpty()) {
@@ -238,6 +234,15 @@ public final class PortalRenderHook {
         if (minecraft.level == null) {
             return;
         }
+        if (renderDepth == 0) {
+            // 每帧（主画面通道）清空一次分层探针与单帧字段：上一帧的读数不许冒充本帧。
+            resetFrameProbes();
+            frameMaxRenderDepth = ADAPTIVE_RECURSION.sample(
+                    nestedRenderDepth(), minecraft.getFps(), adaptiveMinFps());
+        }
+        // 重入守卫：支持配置默认多层套娃；达到有效深度上限（含低 FPS 自适应降级至 1 层）时，
+        // 不再重入离屏渲染，而是绘制不透明纯黑（#000000）虚空门面彻底遮挡子门背后世界。
+        boolean depthLimit = renderDepth >= frameMaxRenderDepth;
 
         // 端点几何必须走 frame provider：船载门的 space 是 SubLevel，
         // 之前这里写死恒等姿态，等于把"门跟着船动"这条路彻底断掉。
@@ -308,16 +313,21 @@ public final class PortalRenderHook {
         if (candidates.size() > 1) {
             candidates.sort(java.util.Comparator.comparingDouble(PortalCandidate::distSq));
         }
+        List<PortalGeometry> voidFallbackPortals = new java.util.ArrayList<>();
         int drawn = 0;
         for (PortalCandidate candidate : candidates) {
-            if (drawn >= maxPortals) {
-                break;
-            }
             PortalLink link = candidate.link();
             PortalGeometry geometry = candidate.geometry();
             PortalGeometry mirror = candidate.mirror();
             boolean sameDim = candidate.sameDim();
             boolean useFbPortal = candidate.useFbPortal();
+
+            if (drawn >= maxPortals) {
+                if (renderDepth >= 1 && sameDim) {
+                    voidFallbackPortals.add(geometry);
+                }
+                continue;
+            }
 
             if (!sameDim) {
                 crossDimLinks.add(link);
@@ -326,11 +336,13 @@ public final class PortalRenderHook {
             } else if (useFbPortal) {
                 viewPortals.add(geometry);
                 viewMirrors.add(mirror);
+            } else if (renderDepth >= 1) {
+                voidFallbackPortals.add(geometry);
             }
 
             // 正常连接的同维度传送门默认 100% 透明无染色、无调试边框；
             // 仅在开启 F3 调试覆盖层，或跨维度/透视不可用降级时才绘制半透明遮罩与调试线框。
-            if (showDebugOverlay || !useFbPortal) {
+            if (showDebugOverlay || (!useFbPortal && renderDepth == 0)) {
                 overlayPortals.add(geometry);
                 overlayColors.add(drawn);
             }
@@ -342,10 +354,13 @@ public final class PortalRenderHook {
         }
 
         if (depthLimit) {
-            // 递归到顶：门面不重入，改用天空/雾色底面，避免远处出现纯黑矩形
-            probeNestedSkipped = viewPortals.size();
-            probeNestedFallback = viewPortals.isEmpty() ? "none" : "fog";
-            drawNestedFallback(minecraft, event, viewPortals, cameraPos);
+            // 递归到顶（或低 FPS 降级至上限）：停止重入并绘制纯黑（#000000）不透明虚空遮罩，严禁透出子门背后世界
+            voidFallbackPortals.addAll(viewPortals);
+            if (!voidFallbackPortals.isEmpty()) {
+                probeNestedSkipped += voidFallbackPortals.size();
+                probeNestedFallback = "void";
+                drawNestedFallback(minecraft, event, voidFallbackPortals, cameraPos);
+            }
             publishProbe(minecraft, event, cameraPos);
             return;
         }
@@ -353,10 +368,19 @@ public final class PortalRenderHook {
         // 先用离屏 FBO + 深度测试 3D 门面渲染同维度透视画面，前景黑曜石柱与玩家实体自然遮挡门面
         if (!viewPortals.isEmpty() && fbPipelineReady) {
             for (int i = 0; i < viewPortals.size(); i++) {
-                if (renderPortalView(minecraft, event, viewPortals.get(i), viewMirrors.get(i), fbShader)) {
+                PortalGeometry portal = viewPortals.get(i);
+                if (renderPortalView(minecraft, event, portal, viewMirrors.get(i), fbShader)) {
                     probeRenderedPortals++;
+                } else if (renderDepth >= 1) {
+                    voidFallbackPortals.add(portal);
                 }
             }
+        }
+
+        if (!voidFallbackPortals.isEmpty()) {
+            probeNestedSkipped += voidFallbackPortals.size();
+            probeNestedFallback = "void";
+            drawNestedFallback(minecraft, event, voidFallbackPortals, cameraPos);
         }
 
         // 仅在需要调试叠加或降级占位时绘制边框与半透明指示层（绘制在 FBO 门面之后以免被覆盖）
@@ -388,18 +412,20 @@ public final class PortalRenderHook {
     }
 
     /**
-     * 嵌套到顶时的门面底面：用目标维度的天空/雾色填一块不透明四边形。
-     *
-     * <p><b>为什么需要：</b>达到 {@code nestedRenderDepth} 之后不再重入离屏渲染，内层门面
-     * 就什么都不画——而它背后可能是未加载区块或 FBO 未写入的区域，远处看起来就是一个
-     * 纯黑矩形。填成雾色之后它读起来是"门通向很远的地方"，而不是"一个坏掉的洞"。
-     *
-     * <p>雾色取自 {@code RenderSystem.getShaderFogColor()}，也就是这一帧雾真正用的颜色，
-     * 所以底面与门内远处的地形自然过渡，不需要再猜一个常量。
+     * 嵌套到顶或低 FPS 降级时的门面虚空兜底：在子门洞绘制一块完全不透明的纯黑（{@code #000000}）遮罩，
+     * 彻底挡住子门背后的原世界方块与天空雾色，保持空间沉浸感。
      */
     private static void drawNestedFallback(Minecraft minecraft, RenderLevelStageEvent event,
                                            List<PortalGeometry> portals, Vec3 cameraPos) {
         if (portals.isEmpty()) {
+            return;
+        }
+        if (GameRenderer.getPositionColorShader() != null) {
+            Matrix4f modelView = event.getModelViewMatrix();
+            Matrix4f projection = event.getProjectionMatrix();
+            for (PortalGeometry geometry : portals) {
+                PortalSurfaceRenderer.renderVoidQuad(geometry, cameraPos, modelView, projection);
+            }
             return;
         }
         PoseStack poseStack = event.getPoseStack();
@@ -532,6 +558,14 @@ public final class PortalRenderHook {
             return com.aeroportal.config.AeroPortalsConfig.MAX_VISIBLE_PORTALS.get();
         } catch (IllegalStateException notLoadedYet) {
             return 4;
+        }
+    }
+
+    private static int adaptiveMinFps() {
+        try {
+            return com.aeroportal.config.AeroPortalsConfig.ADAPTIVE_RECURSION_MIN_FPS.get();
+        } catch (IllegalStateException notLoadedYet) {
+            return com.aeroportal.config.AeroPortalsConfig.DEFAULT_ADAPTIVE_RECURSION_MIN_FPS;
         }
     }
 
@@ -699,8 +733,8 @@ public final class PortalRenderHook {
             ghost.setOldPosAndRot();
 
             float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);
-            // 还原真实相机时要用原版的 detached 语义（第三人称时是 true），先记下来
-            boolean wasDetached = camera.isDetached();
+            // 还原真实相机时直接按玩家视角模式取 detached 语义，避免嵌套重入期间被 CameraMixin 污染
+            boolean wasDetached = minecraft.options.getCameraType() != CameraType.FIRST_PERSON;
             // detached 传 false：detached=true 是第三人称分支，setup 会把相机沿视线向后推
             // 最多 4 格（move(-getMaxZoom(4.0))），虚拟相机不能有这种偏移。
             camera.setup(minecraft.level, ghost, false, false, partialTick);
@@ -962,9 +996,10 @@ public final class PortalRenderHook {
         }
         double dist = Math.abs(destination.signedDistance(cameraEye));
         double effectiveOffset = ObliqueProjection.safeForwardOffset(OBLIQUE_CLIP_FORWARD_OFFSET, dist);
-        Vector4f plane = ObliqueProjection.destinationClipPlane(
+        Vector4f rawPlane = ObliqueProjection.destinationClipPlane(
                 destination, cameraEye, viewRotation, effectiveOffset);
-        // 诊断快照：内裁剪平面方程与实际前推量（即便后面 apply 失败，也要能看到"本来要用的平面"）
+        Vector4f plane = ObliqueProjection.ensureForwardHalfSpace(rawPlane);
+        // 诊断快照：内裁剪平面方程与实际前推量（确保 C < 0，掠射时跳过）
         if (recordProbe) {
             probeClipPlane = PortalRenderDebug.plane(plane);
             probeClipOffset = effectiveOffset;

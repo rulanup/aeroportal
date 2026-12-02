@@ -1,6 +1,7 @@
 package com.aeroportal.client;
 
 import com.aeroportal.portal.PortalGeometry;
+import com.aeroportal.portal.Pose;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector3d;
@@ -9,6 +10,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -132,5 +134,47 @@ class ObliqueProjectionNearRangeTest {
         double ndcAhead = ndcAlongRay(projection, viewRotation, eye, new Vector3d(0, 0, 1), 0.5);
         assertTrue(ndcAhead >= -1.0 && ndcAhead <= 1.0 + 1e-3,
                 "贴脸距离 < 0.56 时收紧 forwardOffset 必须保留前方世界，实测 z_ndc=" + ndcAhead);
+    }
+
+    @Test
+    void positiveCPlaneIsFlippedToNegativeCAndGrazingPlaneIsSkipped() {
+        // 实机日志 21:29:25 翻转异常样本：C > 0 会把整个前方世界裁成 z_ndc=-42.5
+        Vector4f badPlane = new Vector4f(-0.72006f, 0.19371f, 0.66633f, -2.21002f);
+        Vector4f fixed = ObliqueProjection.ensureForwardHalfSpace(badPlane);
+        assertNotNull(fixed);
+        assertTrue(fixed.z < 0.0f, "观察空间裁剪平面必须满足 C < 0，实测 C=" + fixed.z);
+        assertEquals(0.72006f, fixed.x, 1e-5f);
+        assertEquals(-0.19371f, fixed.y, 1e-5f);
+        assertEquals(-0.66633f, fixed.z, 1e-5f);
+        assertEquals(2.21002f, fixed.w, 1e-5f);
+
+        Matrix4f projection = new Matrix4f(perspective());
+        assertTrue(ObliqueProjection.applyIfPossible(projection, fixed));
+        Vector4f clip20 = projection.transform(new Vector4f(0.0f, 0.0f, -20.0f, 1.0f));
+        float zNdc20 = clip20.z / clip20.w;
+        assertTrue(zNdc20 >= -1.0f && zNdc20 <= 1.0f + 1e-3f,
+                "修正方向后前方 20 格必须留在可视深度范围内，实测 z_ndc=" + zNdc20);
+
+        // 接近掠射（|C| < 1e-3）或非有限输入：返回 null 跳过斜裁剪
+        assertNull(ObliqueProjection.ensureForwardHalfSpace(new Vector4f(0.9999f, 0.0f, 5.0e-4f, -1.0f)));
+        assertNull(ObliqueProjection.ensureForwardHalfSpace(new Vector4f(0.9999f, 0.0f, -5.0e-4f, -1.0f)));
+        assertNull(ObliqueProjection.ensureForwardHalfSpace(new Vector4f(0.0f, 0.0f, Float.NaN, -1.0f)));
+
+        // 双面翻转从背面观察：destinationClipPlane 输出必须始终满足 C < 0
+        PortalGeometry rawSrc = new PortalGeometry(new Vector3d(0, 0, 5.5),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0);
+        PortalGeometry rawDst = new PortalGeometry(new Vector3d(10, 0, 15.5),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0);
+        PortalGeometry flippedSrc = rawSrc.flipped();
+        PortalGeometry flippedDst = rawDst.flipped();
+        Vector3d backEye = new Vector3d(1.0, 1.5, 2.5);
+        Quaternionf lookAtFlipped = new Quaternionf().rotationY((float) Math.PI); // 朝 +Z 看向背面门
+        Pose virtual = PortalCameraMath.virtualCamera(flippedSrc, flippedDst,
+                new Pose(backEye, new org.joml.Quaterniond(lookAtFlipped)));
+        assertNotNull(virtual);
+        Quaternionf viewRot = new Quaternionf(virtual.rotation()).conjugate();
+        Vector4f backPlane = ObliqueProjection.destinationClipPlane(flippedDst, virtual.position(), viewRot, 0.56);
+        assertNotNull(backPlane);
+        assertTrue(backPlane.z < 0.0f, "双面翻转后观察空间裁剪平面 C 必须 < 0，实测 C=" + backPlane.z);
     }
 }

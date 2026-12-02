@@ -12,6 +12,7 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.Tesselator;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.blaze3d.vertex.VertexFormat;
+import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ShaderInstance;
@@ -261,29 +262,81 @@ public final class PortalSurfaceRenderer {
     }
 
     /**
-     * 递归到顶时门面用的"暗色内衬"颜色与不透明度。
+     * 递归到顶或降级停止递归时门面用的纯黑虚空兜底色（{@code #000000}）与完全不透明度（{@code Alpha = 255}）。
      *
-     * <p><b>为什么不是雾色：</b>上一版直接用 {@code RenderSystem.getShaderFogColor()} 填不透明面，
-     * 实机上表现为一块刺眼的淡蓝实心大白板——雾色是"远处大气"的颜色，被搬到近处当实体面涂上去，
-     * 既没有光照过渡也没有明暗，看着像贴错材质。这里改用<b>偏深的石板色 + 高但不全的不透明度</b>：
-     * 深色在门洞里读作"门后面有东西但看不透"，而不是"门坏了"。
-     *
-     * <p><b>为什么不前推：</b>回退面不是透视画面，前推到门框前表面反而会盖住门框内缘、
-     * 让门洞看起来比实际大。所以它固定在门平面上（{@code normalOffset = 0}），
-     * 由门框的深度测试正常遮挡。
+     * <p>必须彻底遮挡子门背后的方块与天空雾色，避免"门套门"到达递归上限或低 FPS 降级时
+     * 透过子门直接看到子门背后的原世界，破坏空间沉浸感。
      */
-    public static final int FALLBACK_INLAY_RGB = 0x1A2230;
+    public static final int FALLBACK_INLAY_RGB = 0x000000;
 
-    /** 回退内衬的不透明度：够深、能盖住背后的天空，又保留一点"有东西在里面"的暗示。 */
-    public static final float FALLBACK_INLAY_ALPHA = 0.82F;
+    /** 纯黑虚空兜底不透明度：完全不透明（Alpha = 255）。 */
+    public static final float FALLBACK_INLAY_ALPHA = 1.0F;
 
     /**
-     * 画一块**暗色半透明内衬**（无中线），给"递归到顶不再重入"的嵌套门用。
+     * 在主/当前目标帧缓冲上绘制一块完全不透明的纯黑（{@code RGB = 0, 0, 0, Alpha = 255}）3D 门面遮罩，
+     * 开启深度测试与深度写入并禁用混合，用于递归到顶或低 FPS 降级时的虚空兜底。
+     */
+    public static void renderVoidQuad(PortalGeometry geometry,
+                                      Vec3 cameraPos,
+                                      Matrix4f modelView,
+                                      Matrix4f projection) {
+        if (geometry == null || cameraPos == null || modelView == null || projection == null) {
+            return;
+        }
+        ShaderInstance shader = GameRenderer.getPositionColorShader();
+        if (shader == null) {
+            return;
+        }
+        GlStateManager._colorMask(true, true, true, true);
+        GlStateManager._enableDepthTest();
+        RenderSystem.depthFunc(GL11.GL_LEQUAL);
+        GlStateManager._depthMask(true);
+        RenderSystem.disableBlend();
+        GlStateManager._enableCull();
+        GL11.glEnable(GL32.GL_DEPTH_CLAMP);
+        try {
+            if (shader.MODEL_VIEW_MATRIX != null) {
+                shader.MODEL_VIEW_MATRIX.set(modelView);
+            }
+            if (shader.PROJECTION_MATRIX != null) {
+                shader.PROJECTION_MATRIX.set(projection);
+            }
+            shader.apply();
+
+            Vector3d[] corners = quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN, 0.0);
+            Tesselator tesselator = RenderSystem.renderThreadTesselator();
+            BufferBuilder builder = tesselator.begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
+            addRelativeColoredVertex(builder, corners[0], cameraPos, 0, 0, 0, 255);
+            addRelativeColoredVertex(builder, corners[1], cameraPos, 0, 0, 0, 255);
+            addRelativeColoredVertex(builder, corners[2], cameraPos, 0, 0, 0, 255);
+            addRelativeColoredVertex(builder, corners[0], cameraPos, 0, 0, 0, 255);
+            addRelativeColoredVertex(builder, corners[2], cameraPos, 0, 0, 0, 255);
+            addRelativeColoredVertex(builder, corners[3], cameraPos, 0, 0, 0, 255);
+            BufferUploader.draw(builder.buildOrThrow());
+
+            shader.clear();
+        } finally {
+            GL11.glDisable(GL32.GL_DEPTH_CLAMP);
+            RenderSystem.enableBlend();
+            RenderSystem.defaultBlendFunc();
+            GlStateManager._depthMask(true);
+            GlStateManager._enableCull();
+        }
+    }
+
+    private static void addRelativeColoredVertex(BufferBuilder builder, Vector3d corner, Vec3 cameraPos,
+                                                 int r, int g, int b, int a) {
+        builder.addVertex(
+                        (float) (corner.x - cameraPos.x),
+                        (float) (corner.y - cameraPos.y),
+                        (float) (corner.z - cameraPos.z))
+                .setColor(r, g, b, a);
+    }
+
+    /**
+     * 画一块纯黑不透明虚空内衬（无中线），用于无直接着色器上下文时作为 {@link #renderVoidQuad} 的后备。
      *
-     * <p>用 {@link RenderType#debugQuads()} 是因为它不需要纹理与光照，颜色与 alpha 完全由顶点给出，
-     * 且该批次本身是半透明的——正是"暗化一块面"需要的东西。
-     *
-     * @param argb 色调（alpha 会被 {@link #FALLBACK_INLAY_ALPHA} 覆盖）
+     * @param argb 色调（alpha 会被 {@link #FALLBACK_INLAY_ALPHA} 覆盖为 255）
      */
     public static void renderFallbackInlay(MultiBufferSource.BufferSource buffers, PoseStack poseStack,
                                            PortalGeometry geometry, int argb) {

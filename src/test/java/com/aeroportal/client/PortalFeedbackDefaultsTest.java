@@ -27,25 +27,24 @@ class PortalFeedbackDefaultsTest {
     }
 
     @Test
-    void testNestedRenderDepthDefaultsToTwo() {
-        // 1 层只画门外世界；2 层才有"门中之门"。配置定义与渲染兜底共用这一个常量。
-        assertEquals(2, AeroPortalsConfig.DEFAULT_NESTED_RENDER_DEPTH,
-                "默认递归深度必须是 2（门里能看见门）");
+    void testNestedRenderDepthDefaultsToThreeAndMinFpsToFortyFive() {
+        // 默认 3 层套娃递归；低于 45 FPS 时由自适应控制器逐级降至 1 层。
+        assertEquals(3, AeroPortalsConfig.DEFAULT_NESTED_RENDER_DEPTH,
+                "默认递归深度必须是 3（支持多层门套门）");
+        assertEquals(45, AeroPortalsConfig.DEFAULT_ADAPTIVE_RECURSION_MIN_FPS,
+                "默认自适应降级 FPS 阈值必须是 45");
     }
 
     @Test
-    void testFallbackInlayIsDarkAndTranslucent() {
-        // 上一版用雾色填不透明面，实机上是刺眼的淡蓝大白板。回退面必须是深色 + 半透明。
-        int rgb = PortalSurfaceRenderer.FALLBACK_INLAY_RGB;
-        int r = (rgb >> 16) & 0xFF;
-        int g = (rgb >> 8) & 0xFF;
-        int b = rgb & 0xFF;
-        assertTrue(r < 0x60 && g < 0x60 && b < 0x60,
-                "回退内衬必须是深色（每个通道 < 0x60），实测 r=" + r + " g=" + g + " b=" + b);
-        assertTrue(PortalSurfaceRenderer.FALLBACK_INLAY_ALPHA < 1.0F,
-                "回退内衬必须半透明，否则就是一块实心板");
-        assertTrue(PortalSurfaceRenderer.FALLBACK_INLAY_ALPHA > 0.5F,
-                "半透明不等于透明：它要能盖住背后的天空");
+    void testFallbackInlayIsOpaquePureBlackVoid() {
+        // 到达递归上限或低 FPS 降级时，子门必须绘制纯黑（#000000, Alpha=255）不透明虚空遮罩，
+        // 严禁半透明透出子门背后的方块或天空雾色。
+        assertEquals(0x000000, PortalSurfaceRenderer.FALLBACK_INLAY_RGB,
+                "虚空兜底颜色必须是纯黑 #000000");
+        assertEquals(1.0F, PortalSurfaceRenderer.FALLBACK_INLAY_ALPHA, 1e-6F,
+                "虚空兜底必须完全不透明（Alpha = 255）");
+        assertEquals(0xFF000000, PortalSurfaceRenderer.withAlpha(
+                PortalSurfaceRenderer.FALLBACK_INLAY_RGB, PortalSurfaceRenderer.FALLBACK_INLAY_ALPHA));
     }
 
     @Test

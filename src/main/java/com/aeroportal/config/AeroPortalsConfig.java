@@ -11,19 +11,19 @@ import net.neoforged.neoforge.common.ModConfigSpec;
 public final class AeroPortalsConfig {
 
     /**
-     * 门中门递归深度的默认值：2 层。
-     *
-     * <p>1 层只画"门外世界"，门里再看到门时那扇内层门没有任何画面；2 层才谈得上"门中之门"。
-     * 这个常量同时被配置定义与 {@code PortalRenderHook} 的"配置未加载"兜底使用——
-     * 两处各写一个数字就会在某个环境下悄悄分叉。
+     * 门中门递归深度的默认值：3 层（支持多层套娃递归；低 FPS 时由自适应控制器逐步降至 1 层）。
      */
-    public static final int DEFAULT_NESTED_RENDER_DEPTH = 2;
+    public static final int DEFAULT_NESTED_RENDER_DEPTH = 3;
+
+    /** 自适应降低递归深度的 FPS 阈值默认值：低于 45 FPS 时逐步降至 1 层并绘制纯黑虚空兜底。 */
+    public static final int DEFAULT_ADAPTIVE_RECURSION_MIN_FPS = 45;
 
     public static final ModConfigSpec SPEC;
     public static final ModConfigSpec.BooleanValue ENABLE_CROSS_DIMENSION;
     public static final ModConfigSpec.IntValue VIEW_RADIUS_CHUNKS;
     public static final ModConfigSpec.IntValue MAX_VISIBLE_PORTALS;
     public static final ModConfigSpec.IntValue NESTED_RENDER_DEPTH;
+    public static final ModConfigSpec.IntValue ADAPTIVE_RECURSION_MIN_FPS;
     public static final ModConfigSpec.IntValue TELEPORT_COOLDOWN_TICKS;
     public static final ModConfigSpec.BooleanValue PORTAL_FACE_PARTICLES;
     public static final ModConfigSpec.BooleanValue DEBUG_RENDER_LOG;
@@ -54,9 +54,14 @@ public final class AeroPortalsConfig {
                 .comment("Portal-in-portal recursion depth (M3).",
                         "读取方（归属）：客户端渲染 PortalRenderHook —— 门中门的重入层数。",
                         "服务端零引用：改它不会影响传送、门同步或区块订阅。",
-                        "默认 2：门里能看见门（一层门只画门外世界，两层才能看见「门中之门」）。",
-                        "0 = 完全不画门内透视；调高会让离屏重入次数按门数指数增长，实测前不要超过 3。")
+                        "默认 3：支持多层套娃递归；达上限或低 FPS 降级时渲染纯黑（#000000）虚空兜底。",
+                        "0 = 完全不画门内透视；调高会让离屏重入次数按门数指数增长。")
                 .defineInRange("nestedRenderDepth", DEFAULT_NESTED_RENDER_DEPTH, 0, 4);
+        ADAPTIVE_RECURSION_MIN_FPS = builder
+                .comment("Minimum client FPS before nested portal recursion depth steps down adaptively.",
+                        "读取方（归属）：客户端渲染 PortalRenderHook / AdaptiveRecursionController。",
+                        "默认 45：低于该 FPS 时逐级降低递归层数（最低降至 1 层，子门渲染纯黑虚空），回升后自动恢复；0 = 关闭自适应降级。")
+                .defineInRange("adaptiveRecursionMinFps", DEFAULT_ADAPTIVE_RECURSION_MIN_FPS, 0, 240);
         TELEPORT_COOLDOWN_TICKS = builder
                 .comment("Ticks during which the same entity cannot be teleported again.",
                         "读取方：服务端 AeroPortals（构造 TeleportCooldown 时读取，当前生效）。")

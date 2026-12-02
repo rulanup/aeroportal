@@ -53,4 +53,35 @@ class PortalRenderContextTest {
         assertFalse(PortalRenderContext.shouldRenderEntityInPortal(
                 dst, new AABB(0.5, 0.5, -1.5, 1.5, 2.0, -0.2), new Vec3(1.0, 0.5, -0.8)));
     }
+
+    @Test
+    void forceDetachedCameraIsActiveOnlyDuringOffscreenPortalPassAndNeverPollutesMainPass() {
+        PortalRenderContext.clear();
+        try {
+            // 主画面通道（堆栈为空，renderDepth == 0）：绝不干预第一人称与手臂渲染
+            assertFalse(PortalRenderContext.isRendering());
+            assertFalse(PortalRenderContext.shouldForceDetachedCamera());
+
+            PortalGeometry src = new PortalGeometry(new Vector3d(0, 0, 0),
+                    new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+            PortalGeometry dst = new PortalGeometry(new Vector3d(0, 0, 10),
+                    new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+
+            // depth=1 与嵌套 depth=2 离屏通道期间强制 detached，放开本地玩家渲染
+            PortalRenderContext.push(src, dst, new Vec3(1, 1.5, 12));
+            assertTrue(PortalRenderContext.shouldForceDetachedCamera());
+
+            PortalRenderContext.push(src, dst, new Vec3(1, 1.5, 22));
+            assertTrue(PortalRenderContext.shouldForceDetachedCamera());
+
+            PortalRenderContext.pop();
+            assertTrue(PortalRenderContext.shouldForceDetachedCamera(), "退出内层后外层离屏通道仍应保持 detached");
+
+            PortalRenderContext.pop();
+            assertFalse(PortalRenderContext.isRendering());
+            assertFalse(PortalRenderContext.shouldForceDetachedCamera(), "全部离屏通道结束后主画面必须恢复原状态");
+        } finally {
+            PortalRenderContext.clear();
+        }
+    }
 }

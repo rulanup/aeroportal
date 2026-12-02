@@ -46,6 +46,14 @@ public final class PortalRenderContext {
         return !STACK.isEmpty();
     }
 
+    /**
+     * 仅在离屏传送门渲染通道（{@code renderDepth >= 1}）中强制 {@code Camera#isDetached()} 返回 {@code true}，
+     * 放开原版对第一人称 {@code LocalPlayer} 的自剔除，同时完全不污染主画面第一人称与手臂渲染。
+     */
+    public static boolean shouldForceDetachedCamera() {
+        return isRendering();
+    }
+
     public static Layer current() {
         return STACK.peek();
     }
