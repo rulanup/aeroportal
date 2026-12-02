@@ -595,7 +595,9 @@ public final class PortalRenderHook {
 
                 PortalMinecraftAccess minecraftAccess = (PortalMinecraftAccess) minecraft;
                 RenderTarget oldMainTarget = minecraftAccess.aeroportal$getMainRenderTarget();
-                portalFb = PORTAL_FRAME_BUFFER.prepare(oldMainTarget);
+                // 按递归深度取独立目标：嵌套门会在本层离屏通道里再开一层，
+                // 共用同一个 FBO 会让内层覆盖外层的画面（默认深度提到 2 后必然发生）。
+                portalFb = PORTAL_FRAME_BUFFER.prepare(oldMainTarget, renderDepth - 1);
 
                 // 保护外层 LevelRenderer 共享状态（visibleSections / capturedFrustum / prevCam* 等）
                 // 与主 RenderTarget / GL FBO 绑定，避免重入与 Veil/Flywheel/Sable 产生状态串扰；
