@@ -23,6 +23,14 @@ dependencies {
     implementation 'org.joml:joml:1.10.5'
     // Sable Companion 是 JiJ 友好的兼容库：自带全部方法的"安全默认实现"，
     // 装了 Sable 时由 Sable 覆盖。所以即使没装 Sable，本依赖也只是多一个轻量 jar。
+    //
+    // 版本 1.6.0 不是随手取的，而是对**玩家实际安装的** sable-neoforge-1.21.1-1.2.2.jar
+    // 的 META-INF/jarjar/metadata.json 实读结果：它声明并内置
+    //   dev.ryanhcode.sable-companion:sable-companion-common-1.21.1
+    //   range=[1.6.0,), artifactVersion=1.6.0
+    // 也就是说 1.6.0 正是 Sable 1.2.2 要求的版本；把它降到 1.4.x/1.5.x 会让
+    // Sable 1.2.2 的 [1.6.0,) 约束不满足，SableCompat 反而会整体降级（船载门失效）。
+    // 结论：这里与下面 fetchSable 的 Sable 版本必须成对维护——Sable 1.2.2 ↔ companion 1.6.0。
     jarJar(api('dev.ryanhcode.sable-companion:sable-companion-common-1.21.1:1.6.0')) {
         version { prefer('1.6.0') }
     }
@@ -36,15 +44,22 @@ dependencies {
 // 而且把 jar 放进 run/mods 正好复现玩家的真实加载路径——验的就是这条路径。
 // Sable 自带 jarJar 的 Rapier / companion / Veil，create 与 flywheel 都是 optional，
 // 所以单独一个 jar 就能启动，不需要整个 Create 生态。
-def sableJar = layout.buildDirectory.file('sable/sable-neoforge-1.21.1-2.0.6.jar')
+//
+// 版本默认 1.2.2，而不是上游最新的 2.0.6：
+// 客户端整合包（aeronautics / simulated / offroad）硬性依赖 sable-neoforge-1.21.1-1.2.2，
+// 客户端无法升到 2.x。CI 若拿 2.0.6 跑船载场景，绿灯证明不了玩家环境能用——
+// 这正是“船载门在整合包里静默失效、CI 却全绿”的成因。默认值必须等于玩家装的那一版。
+// 需要试新版时用 -PsableVersion=2.0.6 显式覆盖，不要改默认值。
+def sableVersion = (project.findProperty('sableVersion') ?: '1.2.2').toString()
+def sableJar = layout.buildDirectory.file("sable/sable-neoforge-1.21.1-${sableVersion}.jar")
 tasks.register('fetchSable') {
     outputs.file(sableJar)
     doLast {
         def target = sableJar.get().asFile
         target.parentFile.mkdirs()
         if (!target.exists()) {
-            new URL('https://maven.ryanhcode.dev/releases/dev/ryanhcode/sable/sable-neoforge-1.21.1/2.0.6/sable-neoforge-1.21.1-2.0.6.jar')
-                    .withInputStream { input -> target.withOutputStream { it << input } }
+            def url = "https://maven.ryanhcode.dev/releases/dev/ryanhcode/sable/sable-neoforge-1.21.1/${sableVersion}/sable-neoforge-1.21.1-${sableVersion}.jar"
+            new URL(url).withInputStream { input -> target.withOutputStream { it << input } }
         }
     }
 }

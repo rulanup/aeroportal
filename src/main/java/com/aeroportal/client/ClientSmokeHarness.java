@@ -151,6 +151,9 @@ public final class ClientSmokeHarness {
                     // provider=real 表示 harness 拿到的是链接管理器的真 provider；
                     // 出现 identity-fallback 说明 links() 还是 null，三处解析会退化成恒等姿态
                     + " provider=" + (AeroPortals.links() != null ? "real" : "identity-fallback")
+                    + " poseExact=" + PortalRenderHook.lastPoseExact
+                    + " oblique=" + PortalRenderHook.lastObliqueApplied
+                    + " camera=" + PortalRenderHook.lastCamera
                     + " ship=" + ship);
             finish(minecraft, null);
         } catch (Throwable t) {
@@ -439,6 +442,19 @@ public final class ClientSmokeHarness {
         }
         if (PortalRenderHook.reentrantRenders <= 0) {
             throw new IllegalStateException("reentrant renderLevel never succeeded, bounds=" + bounds);
+        }
+        // 虚拟相机姿态必须是**精确**写入的那一条通道。false 意味着反射拿不到 Camera 的
+        // protected setter，于是相机位置会叠上玩家的 eyeHeight（1.62 格）、roll 也被丢掉：
+        // 门内画面整体偏高、斜门会歪，而且斜裁剪面的原点也跟着错。这种降级在游戏里
+        // 看起来像“俯仰角不对”，所以必须让它在 CI 里变成红灯，而不是靠人眼发现。
+        if (!PortalRenderHook.lastPoseExact) {
+            throw new IllegalStateException("virtual camera pose was not applied exactly "
+                    + "(Camera#setPosition/setRotation unavailable); camera=" + PortalRenderHook.lastCamera);
+        }
+        // 斜裁剪没生效时，出口门的黑曜石框会整块出现在门洞里。同样必须红灯。
+        if (!PortalRenderHook.lastObliqueApplied) {
+            throw new IllegalStateException("oblique near-plane was not applied; the destination frame "
+                    + "will be visible through the portal, bounds=" + bounds);
         }
 
         try {

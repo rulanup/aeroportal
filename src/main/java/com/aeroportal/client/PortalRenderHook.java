@@ -74,6 +74,14 @@ public final class PortalRenderHook {
     public static volatile boolean lastPoseExact;
     /** 最近一次 scissor 矩形（像素断言用）。 */
     public static volatile PortalScreenBounds.Bounds lastBoundsRect;
+    /**
+     * 最近一次斜裁剪是否真的被写进了投影矩阵。
+     *
+     * <p>false 的含义很具体：{@link ObliqueProjection} 走了退化出口，这一帧的近平面
+     * <b>仍是主相机的常规近平面</b>，于是出口门的黑曜石框会整块出现在门洞里。
+     * 没有这一位时，那种画面和"裁剪面算错"无法区分。
+     */
+    public static volatile boolean lastObliqueApplied;
 
     /** 当前重入深度：nestedRenderDepth 控制「门里看门」能画几层。 */
     private static int renderDepth;
@@ -83,8 +91,26 @@ public final class PortalRenderHook {
     /** 门到相机的最小/最大渲染距离（方块）。下限贴近平面 0.02 配合深度钳制避免近距离闪断。 */
     private static final double MIN_RENDER_DISTANCE = 0.02;
     private static final double MAX_RENDER_DISTANCE = 128.0;
-    /** 出口斜裁剪平面沿外法线前推距离：越过 1.0 格厚黑曜石门框中心（0.5）前侧剩余厚度，彻底裁掉对面黑曜石隧道。 */
-    private static final double OBLIQUE_CLIP_FORWARD_OFFSET = 0.52;
+    /**
+     * 出口斜裁剪平面沿外法线前推的距离（格）。
+     *
+     * <p><b>这个数不是调出来的，是几何推出来的。</b>两条建门路径给出的出口平面位置不同，
+     * 必须按更坏的一条取值：
+     * <ul>
+     *   <li>{@code ObsidianFrameScanner#buildCenteredGeometry} 把门面放在黑曜石层的<b>正中心</b>
+     *       （{@code planeCoord = nCoord + 0.5}），于是 1 格厚的门框方块<b>跨平面两侧各 0.5 格</b>：
+     *       它的内壁（jamb）与背面都落在 {@code d ∈ [-0.5, +0.5]}。要裁干净，前推必须
+     *       <b>大于 0.5</b>；</li>
+     *   <li>{@code PortalFrameBlock#deriveDoor} 把门面放在方块<b>边界</b>上，门框整体在 {@code d ∈ [-1, 0]}，
+     *       0.5 已足够，多推的部分只是把门内画面最前沿削掉同样多的空气。</li>
+     * </ul>
+     *
+     * <p><b>为什么是 0.56 而不是刚好 0.5 + ε：</b>0.5 正好落在门框方块前表面上，
+     * 两者共面时由光栅化与深度精度决定谁赢，表现为"门框内壁时隐时现的一圈黑边"。
+     * 留 0.06 格（约 3/4 个方块像素）让平面稳稳越过那一层表面，同时只削掉 0.06 格的出口空气——
+     * 肉眼不可见，也不会削到斜视角下的目标世界（斜看时那块屏幕区域本来就被门框前表面占着）。
+     */
+    public static final double OBLIQUE_CLIP_FORWARD_OFFSET = 0.56;
     /** 跨维度地形每列向下画的裙边高度（方块）。 */
     private static final double SKIRT_DEPTH = 6.0;
     private static final boolean PORTAL_VIEW_ENABLED =
@@ -500,12 +526,17 @@ public final class PortalRenderHook {
     private static Matrix4f obliqueProjection(Matrix4f baseProjection, PortalGeometry destination,
                                               Vector3d cameraEye, Quaternionf viewRotation) {
         Matrix4f projection = new Matrix4f(baseProjection);
+        lastObliqueApplied = false;
         if (destination == null) {
             return projection;
         }
         Vector4f plane = ObliqueProjection.destinationClipPlane(
                 destination, cameraEye, viewRotation, OBLIQUE_CLIP_FORWARD_OFFSET);
-        return ObliqueProjection.apply(projection, plane);
+        if (plane == null) {
+            return projection;
+        }
+        lastObliqueApplied = ObliqueProjection.applyIfPossible(projection, plane);
+        return projection;
     }
 
     /**

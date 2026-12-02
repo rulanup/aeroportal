@@ -184,6 +184,12 @@ public final class SableCompat {
      */
     private static volatile boolean missPending;
 
+    /** companion 失效的 WARN 只打一次：这条路径每 tick 都会失败，不限流会刷爆日志。 */
+    private static volatile boolean companionFailureLogged;
+
+    private static final org.slf4j.Logger LOGGER =
+            org.slf4j.LoggerFactory.getLogger("aeroportal-sable");
+
     /**
      * 已知查不到的 UUID（有界负缓存）。
      *
@@ -235,6 +241,44 @@ public final class SableCompat {
             return net.neoforged.fml.ModList.get().isLoaded("sable");
         } catch (Throwable t) {
             return false;
+        }
+    }
+
+    /**
+     * 兼容层自检：Sable 在场时，companion 入口是否真的可调用。
+     *
+     * <h2>为什么需要这一位（"静默降级"的唯一可观测信号）</h2>
+     * <p>{@link #isAvailable()} 只回答"整合包里有没有装 Sable"。它<b>不能</b>回答
+     * "装的那一版 Sable 能不能被我们这套调用命中"。后者取决于两件事：
+     * <ul>
+     *   <li>classpath 上的 {@code sable-companion} 版本，与 Sable 本体声明的版本范围是否相容；</li>
+     *   <li>Sable 本体是否真的实现了那个 companion 版本的方法（{@code SableCompanion.INSTANCE} 是否非空）。</li>
+     * </ul>
+     * <p>两者任一不满足时，本类的每一次调用都会抛异常并被 {@code catch} 掉——按设计降级为
+     * "不在场"。代价是<b>船载门会静默失效</b>：门停在原地、姿态恒等，日志里一个字都没有。
+     * 这条探针把那个状态变成一个可读的字符串（{@link #describe()} 的 {@code companion=} 字段），
+     * 并在首次发现时打一条 WARN，让"装了 Sable 但没接上"不再需要靠猜。
+     *
+     * <h2>版本事实（2026-12 核对，不要凭印象改 build.gradle）</h2>
+     * <p>对 {@code sable-neoforge-1.21.1-1.2.2.jar} 的 {@code META-INF/jarjar/metadata.json} 实读：
+     * 它内置并声明 {@code dev.ryanhcode.sable-companion:sable-companion-common-1.21.1}
+     * 版本范围 {@code [1.6.0,)}、artifactVersion <b>1.6.0</b>。也就是说本模组 JiJ 的 1.6.0
+     * <b>正是</b> Sable 1.2.2 要求的版本——把它降到 1.4.x/1.5.x 反而会让 Sable 1.2.2 的
+     * {@code [1.6.0,)} 约束不满足。所以这里不改版本，只把"是否真的接上"变成可观测量。
+     *
+     * @return {@code ok} / {@code sable-absent} / {@code companion-null} / {@code failed:<异常类型>}
+     */
+    public static String companionProbe() {
+        if (!isAvailable()) {
+            return "sable-absent";
+        }
+        try {
+            Object instance = SableCompanion.INSTANCE;
+            return instance == null ? "companion-null" : "ok";
+        } catch (Throwable t) {
+            // NoClassDefFoundError / IncompatibleClassChangeError / AbstractMethodError 都走这里：
+            // 它们全是"版本对不上"的表现，必须在日志里留下类型名
+            return "failed:" + t.getClass().getSimpleName();
         }
     }
 
@@ -373,6 +417,7 @@ public final class SableCompat {
             // 枚举失败<b>不再清空索引</b>。改动前是 clear()，那会让一次偶发异常把所有门
             // 打回恒等姿态（船载门整体偏移），比"这一 tick 少更新几艘船"糟糕得多。
             // 保持旧索引 + 下一 tick 重试，是更安全的降级。
+            warnCompanionOnce(t);
         }
         evictStale();
     }
@@ -796,13 +841,23 @@ public final class SableCompat {
         }
     }
 
+    /** 只报一次：Sable 装了但 companion 调不通，是最难自查的一类失效。 */
+    private static void warnCompanionOnce(Throwable cause) {
+        if (companionFailureLogged) {
+            return;
+        }
+        companionFailureLogged = true;
+        LOGGER.warn("Sable is loaded but the companion call failed ({}); ship-mounted portals "
+                + "will silently fall back to identity pose", cause == null ? "unknown" : cause.toString());
+    }
+
     /** 探测结果的人类可读描述，供日志与调试叠加层显示。保证非空。 */
     public static String describe() {
         if (!isAvailable()) {
             return "absent";
         }
         try {
-            return "sable=present indexed=" + CACHE.size()
+            return "sable=present companion=" + companionProbe() + " indexed=" + CACHE.size()
                     + " lastHits=" + lastScanHits
                     + " full=" + (SERVER.policy().fullScanCount() + CLIENT.policy().fullScanCount())
                     + " ranged=" + (SERVER.policy().rangedScanCount() + CLIENT.policy().rangedScanCount())

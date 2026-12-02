@@ -1,6 +1,7 @@
 package com.aeroportal.client;
 
 import com.aeroportal.AeroPortals;
+import com.aeroportal.config.AeroPortalsConfig;
 import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.PortalFrameProvider;
 import com.aeroportal.portal.PortalGeometry;
@@ -34,8 +35,10 @@ import org.joml.Vector3d;
  * <p>严格调度在 {@link ClientTickEvent.Post}（独立于渲染管线，绝不插手 {@code MultiBufferSource} 批次）：
  * <ul>
  *   <li>每 {@value #EFFECT_INTERVAL_TICKS} tick 执行一次；</li>
- *   <li>仅对距离玩家 {@value #PARTICLE_RANGE} 格以内的门面均匀撒出少量 {@link ParticleTypes#PORTAL}，
- *       受全局单 tick 上限 {@value #MAX_PARTICLES_PER_TICK} 约束，避免多门场景粒子刷爆；</li>
+ *   <li><b>门面粒子默认关闭</b>（{@code aeroportal.portalFaceParticles=false}）。门洞是一扇"时空之窗"，
+ *       里面持续飘出的紫红色 {@link ParticleTypes#PORTAL} 会直接糊在透视画面上——原版 Immersive Portals
+ *       的门内是完全清澈的。只有玩家显式打开配置项时才撒粒子，且仍受
+ *       全局单 tick 上限 {@value #MAX_PARTICLES_PER_TICK} 约束；</li>
  *   <li>玩家距离门面小于 {@value #AMBIENT_SOUND_RANGE} 格时，按低频冷却播放低音量
  *       {@link SoundEvents#PORTAL_AMBIENT}。</li>
  * </ul>
@@ -90,6 +93,8 @@ public final class ClientPortalEffects {
             return;
         }
 
+        // 每 2 tick 读一次配置：/reload 之后立即生效，不做静态缓存
+        boolean faceParticles = faceParticlesEnabled();
         List<PortalLink> links = ClientPortalCache.links();
         if (links.isEmpty()) {
             return;
@@ -119,7 +124,8 @@ public final class ClientPortalEffects {
             if (link.dimA().equals(dimension)) {
                 PortalGeometry geomA = link.a().resolve(frames);
                 double distA = distanceToPortalFace(geomA, playerPos);
-                remainingBudget = spawnParticlesIfWithinRange(level, random, geomA, distA, remainingBudget);
+                remainingBudget = spawnParticlesIfWithinRange(level, random, geomA, distA, remainingBudget,
+                        faceParticles);
                 if (distA < closestSoundDist) {
                     closestSoundDist = distA;
                     closestForSound = geomA;
@@ -129,7 +135,8 @@ public final class ClientPortalEffects {
             if (pairCounts.getOrDefault(link.pairId(), 1) == 1 && link.dimB().equals(dimension)) {
                 PortalGeometry geomB = link.b().resolve(frames);
                 double distB = distanceToPortalFace(geomB, playerPos);
-                remainingBudget = spawnParticlesIfWithinRange(level, random, geomB, distB, remainingBudget);
+                remainingBudget = spawnParticlesIfWithinRange(level, random, geomB, distB, remainingBudget,
+                        faceParticles);
                 if (distB < closestSoundDist) {
                     closestSoundDist = distB;
                     closestForSound = geomB;
@@ -153,13 +160,42 @@ public final class ClientPortalEffects {
         lastSoundTick = -AMBIENT_SOUND_COOLDOWN_TICKS;
     }
 
+    /**
+     * 门面粒子开关的读取点。
+     *
+     * <p>配置未加载（早期 tick、数据生成、GameTest）时返回 <b>false</b>：默认值就是关，
+     * 读不到配置时也必须是关——这条路径的失败方向只能是"不画"，不能是"画出来挡住门内画面"。
+     */
+    public static boolean faceParticlesEnabled() {
+        try {
+            return AeroPortalsConfig.PORTAL_FACE_PARTICLES.get();
+        } catch (IllegalStateException notLoadedYet) {
+            return false;
+        }
+    }
+
+    /**
+     * 单次调度要撒几粒粒子（纯函数，便于单测）。
+     *
+     * <p>三个前置条件缺一不可：开关打开、预算还有、门面在 {@value #PARTICLE_RANGE} 格内。
+     * 任何一条不满足都返回 0——注意返回的是<b>粒子数</b>而不是"剩余预算"，
+     * 调用方据此判断要不要进循环，避免"0 粒也要走一遍随机数"。
+     */
+    public static int particlesToSpawn(boolean enabled, int remainingBudget, double faceArea, double distance) {
+        if (!enabled || remainingBudget <= 0 || !(distance <= PARTICLE_RANGE)) {
+            return 0;
+        }
+        return Math.min(remainingBudget, particlesForFace(faceArea));
+    }
+
     private static int spawnParticlesIfWithinRange(ClientLevel level, RandomSource random,
                                                    PortalGeometry geometry, double distance,
-                                                   int remainingBudget) {
-        if (remainingBudget <= 0 || !(distance <= PARTICLE_RANGE)) {
+                                                   int remainingBudget, boolean enabled) {
+        int count = particlesToSpawn(enabled, remainingBudget,
+                geometry.width() * geometry.height(), distance);
+        if (count <= 0) {
             return remainingBudget;
         }
-        int count = Math.min(remainingBudget, particlesForFace(geometry.width() * geometry.height()));
         Vector3d normal = geometry.normal();
         for (int i = 0; i < count; i++) {
             double u = random.nextDouble() * geometry.width();

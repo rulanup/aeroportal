@@ -16,6 +16,7 @@ public final class AeroPortalsConfig {
     public static final ModConfigSpec.IntValue MAX_VISIBLE_PORTALS;
     public static final ModConfigSpec.IntValue NESTED_RENDER_DEPTH;
     public static final ModConfigSpec.IntValue TELEPORT_COOLDOWN_TICKS;
+    public static final ModConfigSpec.BooleanValue PORTAL_FACE_PARTICLES;
 
     static {
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
@@ -48,6 +49,13 @@ public final class AeroPortalsConfig {
                 .comment("Ticks during which the same entity cannot be teleported again.",
                         "读取方：服务端 AeroPortals（构造 TeleportCooldown 时读取，当前生效）。")
                 .defineInRange("teleportCooldownTicks", 10, 1, 200);
+        PORTAL_FACE_PARTICLES = builder
+                .comment("Emit vanilla purple nether-portal particles across a linked portal's face.",
+                        "读取方：客户端 ClientPortalEffects（门面持续粒子）。服务端零引用。",
+                        "默认 false：门洞保持清澈的“时空之窗”，与原版 Immersive Portals 一致——",
+                        "门面里不该有紫红色粒子遮挡透视画面。",
+                        "打开后每 2 tick 按门面积在门面上撒 ParticleTypes.PORTAL，会明显挡住门内视野。")
+                .define("portalFaceParticles", false);
         builder.pop();
         SPEC = builder.build();
     }

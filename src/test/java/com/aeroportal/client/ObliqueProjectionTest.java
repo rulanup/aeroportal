@@ -76,6 +76,130 @@ class ObliqueProjectionTest {
                 "world ahead of destination portal should survive clipping, got ndcZ=" + frontNdcZ);
     }
 
+    /**
+     * 斜裁剪面的**契约**：{@code z_ndc >= -1} 必须严格等价于"点位于保留侧（d >= 0）"。
+     *
+     * <p>这条断言把"裁剪面到底裁掉了什么"从观感变成一个可计算的事实，覆盖
+     * 正对 / 20° / 45° / 70° 四种视角与 1~40 格四种距离——斜视角（70°）正是
+     * "门内被一大块黑墙切掉"最容易出现的工况，而它以前完全没有断言。
+     */
+    @Test
+    void testHalfSpaceContractHoldsForEveryTiltAndDistance() {
+        PortalGeometry dst = new PortalGeometry(
+                new Vector3d(0, 0, 0), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        Quaternionf[] rotations = {
+                new Quaternionf().rotationY((float) Math.PI),
+                new Quaternionf().rotationY((float) Math.PI).rotateX(0.35f),
+                new Quaternionf().rotationY((float) Math.PI).rotateX(0.79f),
+                new Quaternionf().rotationY((float) Math.PI).rotateX(1.22f)
+        };
+        double[] distances = {1.0, 3.0, 10.0, 40.0};
+
+        int violations = 0;
+        int samples = 0;
+        for (Quaternionf camRot : rotations) {
+            Quaternionf viewRot = new Quaternionf(camRot).conjugate();
+            for (double dist : distances) {
+                Vector3d eye = new Vector3d(0, 0, -dist);
+                Vector4f plane = ObliqueProjection.destinationClipPlane(dst, eye, viewRot, 0.56);
+                assertNotNull(plane, "非退化几何必须给出平面");
+                Matrix4f m = new Matrix4f(perspective());
+                assertTrue(ObliqueProjection.applyIfPossible(m, plane), "合法平面必须被写入投影矩阵");
+
+                for (double x = -6; x <= 6; x += 1.5) {
+                    for (double y = -6; y <= 6; y += 1.5) {
+                        for (double depth = 0.2; depth <= 60; depth *= 1.7) {
+                            Vector3d v = new Vector3d(x, y, -depth);
+                            double d = plane.x * v.x + plane.y * v.y + plane.z * v.z + plane.w;
+                            Vector4f clip = m.transform(
+                                    new Vector4f((float) v.x, (float) v.y, (float) v.z, 1.0f));
+                            if (clip.w <= 1e-4f) {
+                                continue;
+                            }
+                            samples++;
+                            boolean keepByPlane = d >= 0.0;
+                            boolean keepByMatrix = clip.z / clip.w >= -1.0f - 1e-3f;
+                            if (keepByPlane != keepByMatrix) {
+                                violations++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(0, violations, "斜裁剪面必须严格等价于保留侧半空间; 采样 " + samples);
+        assertTrue(samples > 2000, "采样量不足，断言没有区分力: " + samples);
+    }
+
+    /**
+     * 钉住 {@code PortalRenderHook.OBLIQUE_CLIP_FORWARD_OFFSET} 的取值区间。
+     *
+     * <p>出口平面由 {@code ObsidianFrameScanner} 放在 1 格厚黑曜石层的<b>正中心</b>，
+     * 于是门框方块跨平面两侧各 0.5 格：前推量必须 &gt; 0.5 才能裁掉门框前表面（否则就是
+     * 门内那圈时隐时现的黑曜石暗边），但又不能大到削掉出口前方的目标世界。
+     * 这里同时断言"0.5 不够"与"1.0 太多"，把常量夹在中间——改常量必须先改这条用例。
+     */
+    @Test
+    void testForwardOffsetSitsBetweenFrameThicknessAndWorldMargin() {
+        PortalGeometry dst = new PortalGeometry(
+                new Vector3d(0, 0, 0), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        Vector3d camEye = new Vector3d(0, 1.5, -3.0);
+        Quaternionf camRot = new Quaternionf().rotationY((float) Math.PI);
+        Quaternionf viewRot = new Quaternionf(camRot).conjugate();
+        Matrix4f m = new Matrix4f(perspective());
+        Vector4f plane = ObliqueProjection.destinationClipPlane(
+                dst, camEye, viewRot, PortalRenderHook.OBLIQUE_CLIP_FORWARD_OFFSET);
+        assertNotNull(plane);
+        assertTrue(ObliqueProjection.applyIfPossible(m, plane));
+
+        // 门框方块前表面：d = +0.5（1 格厚方块居中跨平面）—— 必须被裁掉
+        assertTrue(PortalRenderHook.OBLIQUE_CLIP_FORWARD_OFFSET > 0.5,
+                "前推量必须越过门框方块前表面 0.5 格，实测 " + PortalRenderHook.OBLIQUE_CLIP_FORWARD_OFFSET);
+        Vector3d frameFront = new Vector3d(0.0, 1.5, 0.5);
+        Vector3d frameView = new Quaternionf(viewRot).transform(new Vector3d(frameFront).sub(camEye));
+        Vector4f frameClip = m.transform(
+                new Vector4f((float) frameView.x, (float) frameView.y, (float) frameView.z, 1.0f));
+        assertTrue(Math.abs(frameClip.z / frameClip.w) > 1.0f,
+                "门框前表面 d=+0.5 必须被裁掉，实测 ndcZ=" + (frameClip.z / frameClip.w));
+
+        // 出口前方 1 格的目标世界 —— 必须保留
+        Vector3d worldAhead = new Vector3d(0.0, 1.5, 1.0);
+        Vector3d aheadView = new Quaternionf(viewRot).transform(new Vector3d(worldAhead).sub(camEye));
+        Vector4f aheadClip = m.transform(
+                new Vector4f((float) aheadView.x, (float) aheadView.y, (float) aheadView.z, 1.0f));
+        assertTrue(Math.abs(aheadClip.z / aheadClip.w) <= 1.0f + 1e-3f,
+                "出口前方 1 格的世界必须保留，实测 ndcZ=" + (aheadClip.z / aheadClip.w));
+        assertTrue(PortalRenderHook.OBLIQUE_CLIP_FORWARD_OFFSET < 1.0,
+                "前推量不能大到削掉出口前方 1 格的目标世界");
+    }
+
+    @Test
+    void testDegenerateInputsAreReportedInsteadOfSilentlyIgnored() {
+        // 平面非有限：必须报"没生效"，而不是悄悄返回原矩阵让调用方以为裁上了
+        Matrix4f m = perspective();
+        assertFalse(ObliqueProjection.applyIfPossible(m, new Vector4f(0, 0, -1, Float.NaN)),
+                "非有限平面必须返回 false");
+        // 非透视投影（m23 == 0）：Lengyel 公式假定标准透视，这里必须拒绝而不是算出垃圾
+        Matrix4f m2 = new Matrix4f();
+        assertFalse(ObliqueProjection.applyIfPossible(m2, new Vector4f(0, 0, -1, -1)),
+                "非透视投影必须返回 false");
+        // 注意：过原点的平面 (0,0,-1,0) **不是**退化输入——它是一个合法的斜近平面
+        // （近平面穿过相机原点），公式仍然成立。旧用例把它当成"退化"却只断言了
+        // 不相干的 m20/m21，等于什么都没测；这里不再重复那个误解。
+        Matrix4f m2b = perspective();
+        assertTrue(ObliqueProjection.applyIfPossible(m2b, new Vector4f(0, 0, -1, 0)),
+                "过原点的平面是合法斜近平面，必须被接受");
+        // 正常平面必须返回 true
+        Matrix4f m3 = perspective();
+        assertTrue(ObliqueProjection.applyIfPossible(m3, new Vector4f(0, 0, -1, -1)),
+                "合法平面必须返回 true");
+        // 入参为空时平面本身就该是 null，调用方据此跳过
+        PortalGeometry dst = new PortalGeometry(
+                new Vector3d(0, 0, 0), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        assertNull(ObliqueProjection.destinationClipPlane(dst, null, new Quaternionf(), 0.56));
+        assertNull(ObliqueProjection.destinationClipPlane(null, new Vector3d(), new Quaternionf(), 0.56));
+    }
+
     @Test
     void testForwardOffsetPastHalfBlockThicknessClipsDestinationObsidianTunnel() {
         // 闭合黑曜石门框方块占 [z=0, z=1]，门面中心在 z=0.5，外法线 +Z；虚拟相机在 z=-3.0 看向 +Z
