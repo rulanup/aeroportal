@@ -240,9 +240,12 @@ public final class PortalRenderHook {
             frameMaxRenderDepth = ADAPTIVE_RECURSION.sample(
                     nestedRenderDepth(), minecraft.getFps(), adaptiveMinFps());
         }
-        // 重入守卫：支持配置默认多层套娃；达到有效深度上限（含低 FPS 自适应降级至 1 层）时，
-        // 不再重入离屏渲染，而是绘制不透明纯黑（#000000）虚空门面彻底遮挡子门背后世界。
-        boolean depthLimit = renderDepth >= frameMaxRenderDepth;
+        // 重入守卫：待进入门的层级为 targetDepth = renderDepth + 1（1 = 最外层主门，>= 2 = 门内嵌套子门）。
+        // 硬性不变量：最外层主门（targetDepth == 1）永远正常渲染目标世界，绝不因低 FPS 降级变纯黑；
+        // 仅当嵌套子门 targetDepth >= 2 且超过当前允许最大层级时，才停止重入并绘制纯黑（#000000）虚空兜底。
+        int targetDepth = renderDepth + 1;
+        boolean canRecurse = shouldRenderPortalPass(targetDepth, frameMaxRenderDepth);
+        boolean drawNestedVoid = shouldDrawVoidFallback(targetDepth, frameMaxRenderDepth);
 
         // 端点几何必须走 frame provider：船载门的 space 是 SubLevel，
         // 之前这里写死恒等姿态，等于把"门跟着船动"这条路彻底断掉。
@@ -277,6 +280,8 @@ public final class PortalRenderHook {
                 && minecraft.getDebugOverlay().showDebugScreen();
         int maxPortals = maxVisiblePortals();
         Vector3d camVec = new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z);
+        PortalRenderContext.Layer activeLayer = PortalRenderContext.current();
+        PortalGeometry currentExit = (renderDepth >= 1 && activeLayer != null) ? activeLayer.destination() : null;
         record PortalCandidate(PortalLink link, PortalGeometry geometry, PortalGeometry mirror,
                                boolean sameDim, boolean useFbPortal, double distSq) {}
         List<PortalCandidate> candidates = new java.util.ArrayList<>();
@@ -285,6 +290,11 @@ public final class PortalRenderHook {
                 continue;
             }
             PortalGeometry rawGeometry = link.a().resolve(frames);
+            // 离屏通道内（renderDepth >= 1）忽略当前出口门本身（例如双向门的反向连接 B->A）及完全落在出口背面的门，
+            // 防止在出口门洞上递归自身或覆盖一层 #000000 纯黑遮罩把最外层主门涂黑。
+            if (currentExit != null && isPortalHiddenByCurrentExit(rawGeometry, currentExit)) {
+                continue;
+            }
             double signedDistance = rawGeometry.signedDistance(camVec);
             // 双面自适应：正反两侧均可渲染；仅当眼位几乎精确落在零厚度平面内（< 5mm）时跳过
             if (Math.abs(signedDistance) < MIN_RENDER_DISTANCE) {
@@ -301,9 +311,10 @@ public final class PortalRenderHook {
             boolean backSide = signedDistance < 0.0;
             PortalGeometry geometry = backSide ? rawGeometry.flipped() : rawGeometry;
             boolean sameDim = link.dimB().equals(minecraft.level.dimension());
-            boolean useFbPortal = sameDim && fbPipelineReady;
-            // 离屏同维度门先做主视锥/近平面保护检查，避免视野外的门白占 maxVisiblePortals 名额
-            if (useFbPortal && !depthLimit && shouldCullByMainFrustum(geometry, camVec, event.getFrustum())) {
+            boolean useFbPortal = sameDim && fbPipelineReady && canRecurse;
+            // 离屏同维度门（含到达递归上限将绘虚空兜底的子门）均先做主视锥/近平面保护检查，
+            // 避免视野外的门白占 maxVisiblePortals 名额或在视锥外计入 skipped
+            if (sameDim && shouldCullByMainFrustum(geometry, camVec, event.getFrustum())) {
                 continue;
             }
             PortalGeometry rawMirror = link.b().resolve(frames);
@@ -353,8 +364,8 @@ public final class PortalRenderHook {
             framesWithPortals++;
         }
 
-        if (depthLimit) {
-            // 递归到顶（或低 FPS 降级至上限）：停止重入并绘制纯黑（#000000）不透明虚空遮罩，严禁透出子门背后世界
+        if (drawNestedVoid) {
+            // 仅嵌套子门（targetDepth >= 2）超过允许深度时停止重入并绘制纯黑（#000000）不透明虚空遮罩
             voidFallbackPortals.addAll(viewPortals);
             if (!voidFallbackPortals.isEmpty()) {
                 probeNestedSkipped += voidFallbackPortals.size();
@@ -366,7 +377,7 @@ public final class PortalRenderHook {
         }
 
         // 先用离屏 FBO + 深度测试 3D 门面渲染同维度透视画面，前景黑曜石柱与玩家实体自然遮挡门面
-        if (!viewPortals.isEmpty() && fbPipelineReady) {
+        if (canRecurse && !viewPortals.isEmpty() && fbPipelineReady) {
             for (int i = 0; i < viewPortals.size(); i++) {
                 PortalGeometry portal = viewPortals.get(i);
                 if (renderPortalView(minecraft, event, portal, viewMirrors.get(i), fbShader)) {
@@ -567,6 +578,53 @@ public final class PortalRenderHook {
         } catch (IllegalStateException notLoadedYet) {
             return com.aeroportal.config.AeroPortalsConfig.DEFAULT_ADAPTIVE_RECURSION_MIN_FPS;
         }
+    }
+
+    /**
+     * 硬性递归放行判定：给定待进入门深度 {@code targetDepth = renderDepth + 1} 与有效上限 {@code allowedMaxDepth}，
+     * 当且仅当 {@code allowedMaxDepth > 0} 且 {@code targetDepth <= Math.max(1, allowedMaxDepth)} 时允许重入；
+     * 最外层主门（{@code targetDepth == 1}）只要未显式关闭透视（{@code allowedMaxDepth > 0}）就永不降级跳过。
+     */
+    static boolean shouldRenderPortalPass(int targetDepth, int allowedMaxDepth) {
+        if (allowedMaxDepth <= 0) {
+            return false;
+        }
+        return targetDepth <= 1 || targetDepth <= allowedMaxDepth;
+    }
+
+    /**
+     * 硬性纯黑虚空兜底判定：仅当嵌套子门深度 {@code targetDepth >= 2} 且超过当前允许最大递归层级
+     * （{@code targetDepth > Math.max(1, allowedMaxDepth)}）时返回 {@code true}；
+     * 最外层主门（{@code targetDepth == 1}）绝不允许因递归上限或低 FPS 降级变成纯黑。
+     */
+    static boolean shouldDrawVoidFallback(int targetDepth, int allowedMaxDepth) {
+        return targetDepth >= 2 && targetDepth > Math.max(1, allowedMaxDepth);
+    }
+
+    /**
+     * 判断离屏通道内某候选门是否共面于或完全落在当前出口门 {@code currentDestination} 背面：
+     * 双向门的反向连接（B→A）正好位于出口开口处，若不在离屏通道中跳过它，
+     * 低 FPS 降级到 1 层时会把它画成纯黑，直接涂黑整扇最外层主门。
+     */
+    static boolean isPortalHiddenByCurrentExit(PortalGeometry candidate, PortalGeometry currentDestination) {
+        if (candidate == null || currentDestination == null) {
+            return false;
+        }
+        double maxSigned = Double.NEGATIVE_INFINITY;
+        for (int iu = 0; iu <= 1; iu++) {
+            double u = iu == 0 ? 0.0 : candidate.width();
+            for (int iv = 0; iv <= 1; iv++) {
+                double v = iv == 0 ? 0.0 : candidate.height();
+                Vector3d corner = new Vector3d(candidate.origin())
+                        .fma(u, candidate.axisW())
+                        .fma(v, candidate.axisH());
+                double d = currentDestination.signedDistance(corner);
+                if (d > maxSigned) {
+                    maxSigned = d;
+                }
+            }
+        }
+        return maxSigned <= 1.0e-2;
     }
 
     /**

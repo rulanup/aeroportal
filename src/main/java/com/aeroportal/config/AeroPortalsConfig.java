@@ -15,8 +15,8 @@ public final class AeroPortalsConfig {
      */
     public static final int DEFAULT_NESTED_RENDER_DEPTH = 3;
 
-    /** 自适应降低递归深度的 FPS 阈值默认值：低于 45 FPS 时逐步降至 1 层并绘制纯黑虚空兜底。 */
-    public static final int DEFAULT_ADAPTIVE_RECURSION_MIN_FPS = 45;
+    /** 自适应降低递归深度的 FPS 阈值默认值：低于 8 FPS（对齐 IP）时逐步降至 1 层，低帧下保护最外层正常渲染。 */
+    public static final int DEFAULT_ADAPTIVE_RECURSION_MIN_FPS = 8;
 
     public static final ModConfigSpec SPEC;
     public static final ModConfigSpec.BooleanValue ENABLE_CROSS_DIMENSION;
@@ -60,7 +60,7 @@ public final class AeroPortalsConfig {
         ADAPTIVE_RECURSION_MIN_FPS = builder
                 .comment("Minimum client FPS before nested portal recursion depth steps down adaptively.",
                         "读取方（归属）：客户端渲染 PortalRenderHook / AdaptiveRecursionController。",
-                        "默认 45：低于该 FPS 时逐级降低递归层数（最低降至 1 层，子门渲染纯黑虚空），回升后自动恢复；0 = 关闭自适应降级。")
+                        "默认 8（对齐原版 IP）：低于该 FPS 时逐级降低递归层数（最低降至 1 层，最外层主门仍正常渲染，仅嵌套子门绘制纯黑虚空），回升后自动恢复；0 = 关闭自适应降级。")
                 .defineInRange("adaptiveRecursionMinFps", DEFAULT_ADAPTIVE_RECURSION_MIN_FPS, 0, 240);
         TELEPORT_COOLDOWN_TICKS = builder
                 .comment("Ticks during which the same entity cannot be teleported again.",

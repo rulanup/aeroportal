@@ -1,46 +1,54 @@
 package com.aeroportal.client;
 
+import com.aeroportal.portal.PortalGeometry;
+import org.joml.Vector3d;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AdaptiveRecursionControllerTest {
 
     @Test
-    void keepsConfiguredMultiLayerDepthAtHealthyFpsAndDegradesToOneUnderLowFps() {
+    void keepsFullRecursionInNormalAndIntegratedGpuFpsRangeAndOnlyDegradesBelowEightFps() {
         AdaptiveRecursionController controller = new AdaptiveRecursionController();
 
-        // 正常帧率（>= 45 FPS）：保持配置默认 3 层套娃递归
-        assertEquals(3, controller.sample(3, 60, 45));
-        assertEquals(3, controller.sample(3, 48, 45));
+        // 24~60 FPS（含 Intel UHD Graphics 典型 24~30 FPS 区间）在 minFps=8 下始终维持满层 3 级递归
+        for (int fps : new int[]{60, 30, 27, 24, 15, 8}) {
+            for (int i = 0; i < AdaptiveRecursionController.STEP_DOWN_SAMPLES * 2; i++) {
+                assertEquals(3, controller.sample(3, fps, 8),
+                        fps + " FPS 不得触发降级");
+            }
+        }
 
-        // 持续低 FPS（30 < 45）：逐级降至 2 -> 1，并在最低 1 层止步（子门走纯黑虚空兜底）
+        // 仅低于 8 FPS（例如 5 FPS）时逐级降至 2 -> 1，并在最低 1 层止步
         int afterDrop1 = 3;
         for (int i = 0; i < AdaptiveRecursionController.STEP_DOWN_SAMPLES; i++) {
-            afterDrop1 = controller.sample(3, 30, 45);
+            afterDrop1 = controller.sample(3, 5, 8);
         }
-        assertEquals(2, afterDrop1, "达到降级样本数后应先从 3 降至 2");
+        assertEquals(2, afterDrop1, "持续低于 8 FPS 应先从 3 降至 2");
 
         int afterDrop2 = afterDrop1;
         for (int i = 0; i < AdaptiveRecursionController.STEP_DOWN_SAMPLES * 2; i++) {
-            afterDrop2 = controller.sample(3, 25, 45);
+            afterDrop2 = controller.sample(3, 4, 8);
         }
-        assertEquals(1, afterDrop2, "持续低帧率下最低应降至 1 层而不关闭最外层门透视");
+        assertEquals(1, afterDrop2, "最低应降至 1 层，绝不降成 0 关闭最外层主门");
 
-        // 滞回区间 [45, 48) 内保持稳定，不抖动升档
+        // 滞回区间 [8, 11) 内保持稳定，不频繁跳变
         for (int i = 0; i < AdaptiveRecursionController.STEP_UP_SAMPLES * 2; i++) {
-            assertEquals(1, controller.sample(3, 46, 45));
+            assertEquals(1, controller.sample(3, 9, 8));
         }
 
-        // 帧率稳定回升 >= 48 FPS：逐步恢复至 2 -> 3
+        // 恢复 >= 11 FPS 后逐步回升至 2 -> 3
         int recovered = 1;
         for (int i = 0; i < AdaptiveRecursionController.STEP_UP_SAMPLES; i++) {
-            recovered = controller.sample(3, 60, 45);
+            recovered = controller.sample(3, 24, 8);
         }
         assertEquals(2, recovered);
 
         for (int i = 0; i < AdaptiveRecursionController.STEP_UP_SAMPLES; i++) {
-            recovered = controller.sample(3, 60, 45);
+            recovered = controller.sample(3, 24, 8);
         }
         assertEquals(3, recovered);
     }
@@ -48,15 +56,67 @@ class AdaptiveRecursionControllerTest {
     @Test
     void handlesZeroConfiguredDepthAndDisabledAdaptiveThreshold() {
         AdaptiveRecursionController controller = new AdaptiveRecursionController();
-        assertEquals(0, controller.sample(0, 20, 45));
+        assertEquals(0, controller.sample(0, 5, 8));
 
         controller.reset();
-        // minFps == 0 表示禁用自适应限制，即使低 FPS 也保持配置上限
+        // minFps == 0 表示禁用自适应限制，即使极低 FPS 也保持配置上限
         for (int i = 0; i < 30; i++) {
-            assertEquals(4, controller.sample(4, 15, 0));
+            assertEquals(4, controller.sample(4, 3, 0));
         }
         // fps == 0（启动首帧尚未采集 FPS）维持配置上限
         controller.reset();
-        assertEquals(3, controller.sample(3, 0, 45));
+        assertEquals(3, controller.sample(3, 0, 8));
+    }
+
+    @Test
+    void outermostMainPortalNeverTurnsBlackUnderLowFpsDegradationOnlyNestedDepthTwoPlusUsesVoid() {
+        // 降至最低档 allowedMaxDepth = 1 时：
+        // targetDepth == 1（最外层主门 renderDepth == 1）必须正常渲染目标世界，绝不绘纯黑；
+        // targetDepth >= 2（门内看到的第二层子门）停止重入并绘制纯黑虚空兜底。
+        assertTrue(PortalRenderHook.shouldRenderPortalPass(1, 1));
+        assertFalse(PortalRenderHook.shouldDrawVoidFallback(1, 1));
+        assertFalse(PortalRenderHook.shouldDrawVoidFallback(1, 0), "即使配置为 0，主门也绝不能绘成纯黑");
+
+        assertFalse(PortalRenderHook.shouldRenderPortalPass(2, 1));
+        assertTrue(PortalRenderHook.shouldDrawVoidFallback(2, 1));
+        assertTrue(PortalRenderHook.shouldDrawVoidFallback(3, 1));
+
+        // 正常 allowedMaxDepth = 3 时：1/2/3 层均正常递归渲染，第 4 层及以上转入纯黑虚空兜底
+        assertTrue(PortalRenderHook.shouldRenderPortalPass(1, 3));
+        assertTrue(PortalRenderHook.shouldRenderPortalPass(2, 3));
+        assertTrue(PortalRenderHook.shouldRenderPortalPass(3, 3));
+        assertFalse(PortalRenderHook.shouldDrawVoidFallback(1, 3));
+        assertFalse(PortalRenderHook.shouldDrawVoidFallback(2, 3));
+        assertFalse(PortalRenderHook.shouldDrawVoidFallback(3, 3));
+        assertFalse(PortalRenderHook.shouldRenderPortalPass(4, 3));
+        assertTrue(PortalRenderHook.shouldDrawVoidFallback(4, 3));
+    }
+
+    @Test
+    void coplanarReversePortalOnCurrentExitApertureIsHiddenSoItNeverBlacksOutOuterPortal() {
+        PortalGeometry exitB = new PortalGeometry(
+                new Vector3d(10.0, 64.0, 15.5),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+        // 双向门反向连接 B->A 与当前出口门 B 完全共面：必须在离屏通道内跳过
+        assertTrue(PortalRenderHook.isPortalHiddenByCurrentExit(exitB, exitB));
+        assertTrue(PortalRenderHook.isPortalHiddenByCurrentExit(exitB.flipped(), exitB));
+
+        // 完全位于出口 B 背后的门：不可见，同样跳过
+        PortalGeometry behindB = new PortalGeometry(
+                new Vector3d(10.0, 64.0, 12.5),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+        assertTrue(PortalRenderHook.isPortalHiddenByCurrentExit(behindB, exitB));
+
+        // 真正位于出口 B 前方视野内的子门 C：必须保留（允许递归或在超深时绘制纯黑虚空）
+        PortalGeometry childInFront = new PortalGeometry(
+                new Vector3d(10.0, 64.0, 22.5),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+        assertFalse(PortalRenderHook.isPortalHiddenByCurrentExit(childInFront, exitB));
     }
 }
