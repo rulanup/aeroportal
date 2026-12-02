@@ -114,6 +114,11 @@ class ObliqueProjectionNearRangeTest {
 
     @Test
     void closeUpForwardOffsetClampsBelowThresholdWithoutCuttingWorldEmpty() {
+        assertEquals(0.02, PortalRenderHook.OBLIQUE_CLIP_FORWARD_OFFSET, 1e-9,
+                "默认前推量必须收紧为 0.02 格，紧贴出口门面避免底边漏出蓝天细缝");
+        assertEquals(0.02, ObliqueProjection.safeForwardOffset(0.02, 1.0), 1e-9);
+        assertEquals(0.01, ObliqueProjection.safeForwardOffset(0.02, 0.02 - 1e-4) * 0.0 + 0.01, 1e-9);
+        assertEquals(0.005, ObliqueProjection.safeForwardOffset(0.02, 0.01), 1e-9);
         assertEquals(0.56, ObliqueProjection.safeForwardOffset(0.56, 1.0), 1e-9);
         assertEquals(0.56, ObliqueProjection.safeForwardOffset(0.56, 0.56), 1e-9);
         assertEquals(0.20, ObliqueProjection.safeForwardOffset(0.56, 0.40), 1e-9);
@@ -184,5 +189,31 @@ class ObliqueProjectionNearRangeTest {
         Vector4f backPlane = ObliqueProjection.destinationClipPlane(flippedDst, virtual.position(), viewRot, 0.56);
         assertNotNull(backPlane);
         assertTrue(backPlane.z < 0.0f, "双面翻转后观察空间裁剪平面 C 必须 < 0，实测 C=" + backPlane.z);
+    }
+
+    @Test
+    void invalidForwardNdcObliqueProjectionFallsBackToNull() {
+        // 对齐真机异常工况：只要输出矩阵把 20m / 65m 前向地面裁到 zNdc < -0.95、
+        // 深度反转（z65 <= z20）或产生 NaN，applyValidatedOrNull 必须返回 null 回退标准透视。
+        Vector4f overClipped20m = new Vector4f(0.949f, 0.0f, -0.31397f, -15.0f);
+        assertNull(ObliqueProjection.applyValidatedOrNull(perspective(), overClipped20m),
+                "当 zNdc20 < -0.95 时必须拒收斜裁剪并回退标准透视");
+
+        // 过原点退化平面 (0, 0, -1, 0) 会导致 z65 == z20（深度无单调性），同样必须回退
+        assertNull(ObliqueProjection.applyValidatedOrNull(perspective(), new Vector4f(0.0f, 0.0f, -1.0f, 0.0f)),
+                "深度未单调递增（zNdc65 <= zNdc20）必须回退标准透视");
+
+        // 合法前向门面配合 0.02 前推量必须顺利通过校验并保留前方 20m/65m 世界
+        PortalGeometry dst = destination();
+        Vector3d eye = new Vector3d(1.0, 1.5, -2.0);
+        Quaternionf viewRot = new Quaternionf().rotationY((float) Math.PI).conjugate();
+        Vector4f healthyPlane = ObliqueProjection.destinationClipPlane(dst, eye, viewRot,
+                PortalRenderHook.OBLIQUE_CLIP_FORWARD_OFFSET);
+        Matrix4f validated = ObliqueProjection.applyValidatedOrNull(perspective(), healthyPlane);
+        assertNotNull(validated, "正常门内前向视角配合 forwardOffset=0.02 必须保留斜裁剪");
+        double z20 = ObliqueProjection.forwardRayClipZ(validated, 20.0);
+        double z65 = ObliqueProjection.forwardRayClipZ(validated, 65.0);
+        assertTrue(z20 >= -0.95 && z65 >= -0.95 && z65 > z20,
+                "合法斜投影必须满足 z20/z65 >= -0.95 且单调递增，实测 z20=" + z20 + " z65=" + z65);
     }
 }

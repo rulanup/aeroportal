@@ -19,17 +19,14 @@ public final class ObliqueProjection {
 
     /**
      * 最近一次 {@link #applyIfPossible} 实际采用的远平面安全缩放系数（1.0 = 未缩放）。
-     *
-     * <p><b>为什么要有这个静态字段：</b>{@code farScale} 是"斜裁剪把远平面带斜了多少"的唯一
-     * 直接量，但它算在方法内部、随矩阵一起消失。没有它，实机上只能看到"远景缺了一块"，
-     * 看不到"缺口是因为缩放不足还是因为根本没生效"——这两者的修法完全不同。
-     * 快照读数是诊断链路的一部分，所以把它暴露成可读字段，而不是只留在局部变量里。
-     *
-     * <p>只用于诊断，不参与任何渲染决策；每次 {@code applyIfPossible} 开头先复位成 1.0，
-     * 于是"没生效"与"缩放到 1.0"在读数是同一个值，这与 {@code lastObliqueApplied} 组合起来
-     * 才能区分"没跑"与"跑了但不需要缩"。
      */
     public static volatile float lastFarScale = 1.0f;
+
+    /**
+     * 斜投影前向深度合法性下界：若相机前方 20m / 65m 的采样点落到 {@code z_ndc < -0.95}
+     * （例如地面被斜近平面裁空成纯蓝天），立即判定斜投影退化并回退标准透视。
+     */
+    public static final double FORWARD_SAMPLE_MIN_Z_NDC = -0.95;
 
     private ObliqueProjection() {
     }
@@ -108,6 +105,56 @@ public final class ObliqueProjection {
         projection.m22(m22);
         projection.m32(m32);
         return true;
+    }
+
+    /**
+     * 按输出矩阵实测前向 NDC 深度合法性，替代纯几何阈值猜测：
+     * <ul>
+     *   <li>仅当矩阵合法且 {@link #applyIfPossible} 成功写入后，采样相机前方 5m、20m、65m；</li>
+     *   <li>若任一采样出现 {@code NaN}/非有限、{@code zNdc20 < -0.95}、{@code zNdc65 < -0.95}
+     *       或发生深度反转（{@code zNdc65 <= zNdc20}），返回 {@code null} 以回退标准透视投影。</li>
+     * </ul>
+     */
+    public static Matrix4f applyValidatedOrNull(Matrix4f baseProjection, Vector4f plane) {
+        if (!PortalFrustumGuard.isFiniteMatrix(baseProjection) || !PortalFrustumGuard.isFiniteVector(plane)) {
+            lastFarScale = 1.0f;
+            return null;
+        }
+        Matrix4f candidate = new Matrix4f(baseProjection);
+        if (!applyIfPossible(candidate, plane) || !isForwardDepthValid(candidate)) {
+            lastFarScale = 1.0f;
+            return null;
+        }
+        return candidate;
+    }
+
+    /** 校验视图空间前向射线（5m / 20m / 65m）经 {@code projection} 变换后的 NDC 深度是否合法且单调递增。 */
+    public static boolean isForwardDepthValid(Matrix4f projection) {
+        if (!PortalFrustumGuard.isFiniteMatrix(projection)) {
+            return false;
+        }
+        double z5 = forwardRayClipZ(projection, 5.0);
+        double z20 = forwardRayClipZ(projection, 20.0);
+        double z65 = forwardRayClipZ(projection, 65.0);
+        if (!Double.isFinite(z5) || !Double.isFinite(z20) || !Double.isFinite(z65)) {
+            return false;
+        }
+        if (z20 < FORWARD_SAMPLE_MIN_Z_NDC || z65 < FORWARD_SAMPLE_MIN_Z_NDC) {
+            return false;
+        }
+        return z65 > z20;
+    }
+
+    /** 计算视图空间前向 {@code (0, 0, -distance, 1)} 经 {@code projection} 投影后的 {@code z_ndc}。 */
+    public static double forwardRayClipZ(Matrix4f projection, double distance) {
+        if (projection == null || !Double.isFinite(distance) || distance <= 0.0) {
+            return Double.NaN;
+        }
+        Vector4f clip = projection.transform(new Vector4f(0.0f, 0.0f, (float) -distance, 1.0f));
+        if (!Float.isFinite(clip.z) || !Float.isFinite(clip.w) || Math.abs(clip.w) < 1.0e-6f) {
+            return Double.NaN;
+        }
+        return clip.z / clip.w;
     }
 
     /**

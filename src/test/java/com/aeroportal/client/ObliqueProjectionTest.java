@@ -132,15 +132,10 @@ class ObliqueProjectionTest {
     }
 
     /**
-     * 钉住 {@code PortalRenderHook.OBLIQUE_CLIP_FORWARD_OFFSET} 的取值区间。
-     *
-     * <p>出口平面由 {@code ObsidianFrameScanner} 放在 1 格厚黑曜石层的<b>正中心</b>，
-     * 于是门框方块跨平面两侧各 0.5 格：前推量必须 &gt; 0.5 才能裁掉门框前表面（否则就是
-     * 门内那圈时隐时现的黑曜石暗边），但又不能大到削掉出口前方的目标世界。
-     * 这里同时断言"0.5 不够"与"1.0 太多"，把常量夹在中间——改常量必须先改这条用例。
+     * 出口斜裁剪前推量收紧至 {@code 0.02} 格，紧贴出口门面防止底边切出天蓝色缝隙。
      */
     @Test
-    void testForwardOffsetSitsBetweenFrameThicknessAndWorldMargin() {
+    void testForwardOffsetHugsDestinationPlaneWithoutCuttingBottomSkyGap() {
         PortalGeometry dst = new PortalGeometry(
                 new Vector3d(0, 0, 0), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
         Vector3d camEye = new Vector3d(0, 1.5, -3.0);
@@ -152,25 +147,23 @@ class ObliqueProjectionTest {
         assertNotNull(plane);
         assertTrue(ObliqueProjection.applyIfPossible(m, plane));
 
-        // 门框方块前表面：d = +0.5（1 格厚方块居中跨平面）—— 必须被裁掉
-        assertTrue(PortalRenderHook.OBLIQUE_CLIP_FORWARD_OFFSET > 0.5,
-                "前推量必须越过门框方块前表面 0.5 格，实测 " + PortalRenderHook.OBLIQUE_CLIP_FORWARD_OFFSET);
-        Vector3d frameFront = new Vector3d(0.0, 1.5, 0.5);
-        Vector3d frameView = new Quaternionf(viewRot).transform(new Vector3d(frameFront).sub(camEye));
-        Vector4f frameClip = m.transform(
-                new Vector4f((float) frameView.x, (float) frameView.y, (float) frameView.z, 1.0f));
-        assertTrue(Math.abs(frameClip.z / frameClip.w) > 1.0f,
-                "门框前表面 d=+0.5 必须被裁掉，实测 ndcZ=" + (frameClip.z / frameClip.w));
+        assertEquals(0.02, PortalRenderHook.OBLIQUE_CLIP_FORWARD_OFFSET, 1e-9,
+                "默认前推量必须收紧为 0.02 格");
+        // 与出口严格共面 d = 0.0：必须被裁掉
+        Vector3d coplanar = new Vector3d(0.0, 1.5, 0.0);
+        Vector3d coplanarView = new Quaternionf(viewRot).transform(new Vector3d(coplanar).sub(camEye));
+        Vector4f coplanarClip = m.transform(
+                new Vector4f((float) coplanarView.x, (float) coplanarView.y, (float) coplanarView.z, 1.0f));
+        assertTrue(Math.abs(coplanarClip.z / coplanarClip.w) > 1.0f,
+                "共面 d=0.0 必须被裁掉，实测 ndcZ=" + (coplanarClip.z / coplanarClip.w));
 
-        // 出口前方 1 格的目标世界 —— 必须保留
-        Vector3d worldAhead = new Vector3d(0.0, 1.5, 1.0);
-        Vector3d aheadView = new Quaternionf(viewRot).transform(new Vector3d(worldAhead).sub(camEye));
-        Vector4f aheadClip = m.transform(
-                new Vector4f((float) aheadView.x, (float) aheadView.y, (float) aheadView.z, 1.0f));
-        assertTrue(Math.abs(aheadClip.z / aheadClip.w) <= 1.0f + 1e-3f,
-                "出口前方 1 格的世界必须保留，实测 ndcZ=" + (aheadClip.z / aheadClip.w));
-        assertTrue(PortalRenderHook.OBLIQUE_CLIP_FORWARD_OFFSET < 1.0,
-                "前推量不能大到削掉出口前方 1 格的目标世界");
+        // 紧贴出口门面后方 d = +0.05（底边脚下草地）：必须保留，杜绝底边蓝天缝隙
+        Vector3d sillGrass = new Vector3d(0.0, 1.5, 0.05);
+        Vector3d sillView = new Quaternionf(viewRot).transform(new Vector3d(sillGrass).sub(camEye));
+        Vector4f sillClip = m.transform(
+                new Vector4f((float) sillView.x, (float) sillView.y, (float) sillView.z, 1.0f));
+        assertTrue(Math.abs(sillClip.z / sillClip.w) <= 1.0f + 1e-3f,
+                "紧贴出口后的草地 d=+0.05 必须保留，实测 ndcZ=" + (sillClip.z / sillClip.w));
     }
 
     /**

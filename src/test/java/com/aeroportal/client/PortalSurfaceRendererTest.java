@@ -5,7 +5,6 @@ import org.joml.Vector3d;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -290,33 +289,30 @@ class PortalSurfaceRendererTest {
     }
 
     @Test
-    void framedObsidianPortalAlignsFlushToObserverFrontWhileFramelessStaysZeroThickness() {
+    void obsidianCenteredAndFramelessPortalsStayStrictlyCoplanarWithZeroOffset() {
         PortalGeometry centered = new PortalGeometry(
                 new Vector3d(0.0, -59.0, 10.5),
                 new Vector3d(1.0, 0.0, 0.0),
                 new Vector3d(0.0, 1.0, 0.0),
                 2.0, 3.0);
 
-        // 有实体黑曜石边框且居中落面（z=10.5）：从 +normal 观察时推至 10.5 + 0.502 = 11.002，
-        // 从 -normal（flipped）观察时推至 10.5 - 0.502 = 9.998，消除 0.5 格内壁隧道遮挡。
-        double offsetFront = PortalSurfaceRenderer.framedSurfaceOffset(centered, true, 3.0);
-        assertEquals(PortalSurfaceRenderer.FRAME_FLUSH_OFFSET, offsetFront, EPS);
-        PortalGeometry frontFlush = PortalSurfaceRenderer.offsetGeometry(centered, offsetFront);
-        assertEquals(11.002, frontFlush.origin().z, EPS);
+        // 渲染四边形必须与虚拟相机镜像面、斜裁剪面和穿门面严格共面（0.0 偏移，杜绝 0.502 外推切缝）
+        assertEquals(0.0, PortalSurfaceRenderer.apertureCapOffset(centered), EPS);
+        Vector3d[] frontCorners = PortalSurfaceRenderer.quadCornersWithMarginAndOffset(
+                centered, PortalSurfaceRenderer.PORTAL_QUAD_EDGE_MARGIN,
+                PortalSurfaceRenderer.apertureCapOffset(centered));
+        for (Vector3d corner : frontCorners) {
+            assertEquals(0.0, centered.signedDistance(corner), EPS,
+                    "居中门面渲染顶点必须严格留在 .500 共面上");
+        }
 
         PortalGeometry backCentered = centered.flipped();
-        double offsetBack = PortalSurfaceRenderer.framedSurfaceOffset(backCentered, true, 3.0);
-        assertEquals(PortalSurfaceRenderer.FRAME_FLUSH_OFFSET, offsetBack, EPS);
-        PortalGeometry backFlush = PortalSurfaceRenderer.offsetGeometry(backCentered, offsetBack);
-        assertEquals(9.998, backFlush.origin().z, EPS);
-
-        // 无实体黑曜石边框（纯二维自由门 / smoke 悬空门）必须保持 0.0 偏移，绝不跳变
-        assertEquals(0.0, PortalSurfaceRenderer.framedSurfaceOffset(centered, false, 3.0), EPS);
-        assertSame(centered, PortalSurfaceRenderer.offsetGeometry(centered, 0.0));
-
-        // 贴近穿门前（距离 < 0.532）时收紧偏移量，保留至少 0.03 格眼位前隙防止门面越过相机
-        double closeOffset = PortalSurfaceRenderer.framedSurfaceOffset(centered, true, 0.20);
-        assertEquals(0.17, closeOffset, EPS);
-        assertEquals(0.0, PortalSurfaceRenderer.framedSurfaceOffset(centered, true, 0.02), EPS);
+        assertEquals(0.0, PortalSurfaceRenderer.apertureCapOffset(backCentered), EPS);
+        Vector3d[] backCorners = PortalSurfaceRenderer.quadCornersWithMarginAndOffset(
+                backCentered, PortalSurfaceRenderer.PORTAL_QUAD_EDGE_MARGIN, 0.0);
+        for (Vector3d corner : backCorners) {
+            assertEquals(0.0, centered.signedDistance(corner), EPS,
+                    "背面自适应翻转门面也必须与 .500 严格共面");
+        }
     }
 }

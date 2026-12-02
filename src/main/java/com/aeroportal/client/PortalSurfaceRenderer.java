@@ -125,17 +125,6 @@ public final class PortalSurfaceRenderer {
                                              ShaderInstance shader,
                                              Matrix4f modelView,
                                              Matrix4f projection) {
-        renderFramebufferQuad(geometry, cameraPos, portalFb, shader, modelView, projection,
-                apertureCapOffset(geometry));
-    }
-
-    public static void renderFramebufferQuad(PortalGeometry geometry,
-                                             Vec3 cameraPos,
-                                             RenderTarget portalFb,
-                                             ShaderInstance shader,
-                                             Matrix4f modelView,
-                                             Matrix4f projection,
-                                             double surfaceOffset) {
         if (geometry == null || cameraPos == null || portalFb == null || shader == null
                 || modelView == null || projection == null) {
             return;
@@ -165,7 +154,8 @@ public final class PortalSurfaceRenderer {
             }
             shader.apply();
 
-            Vector3d[] corners = quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN, surfaceOffset);
+            Vector3d[] corners = quadCornersWithMarginAndOffset(
+                    geometry, PORTAL_QUAD_EDGE_MARGIN, apertureCapOffset(geometry));
             emitSolidQuad(corners, cameraPos, 255, 255, 255, 255);
 
             shader.clear();
@@ -239,54 +229,9 @@ public final class PortalSurfaceRenderer {
      * 半整数还是整数，是纯函数、可单测。
      */
     /**
-     * 黑曜石框体门面外推微隙（格）：刚好越过 {@code nCoord + 1.0} / {@code nCoord} 外表面，避免 Z-fighting。
+     * 门面法向绘制偏移量恒为 {@code 0.0}：渲染四边形、虚拟相机镜像面、斜裁剪平面与穿门判定平面
+     * 严格共面重合在同一二维平面上，彻底杜绝框体表面几何刮擦与细缝。
      */
-    public static final double FRAME_FLUSH_EPSILON = 0.002;
-
-    /**
-     * 黑曜石框体居中门面（{@code .500}）对齐观察者侧框体前沿的法向偏移量（{@code 0.502} 格）：
-     * 正侧落到 {@code nCoord + 1.002}，背侧落到 {@code nCoord - 0.002}，彻底消除 0.5 格内壁隧道感。
-     */
-    public static final double FRAME_FLUSH_OFFSET = 0.5 + FRAME_FLUSH_EPSILON;
-
-    /** 近距离穿过门面时保留的最小眼位前隙（格），防止贴脸穿门前渲染四边形越过相机平面被裁剪。 */
-    public static final double MIN_SURFACE_EYE_CLEARANCE = 0.03;
-
-    /**
-     * 计算当前帧观察者看到的门面沿自身法向的贴齐偏移量（格）：
-     * <ul>
-     *   <li>无实体门框（{@code hasPhysicalFrame == false}）或非半格居中门面（{@link PortalRenderDebug#frameHalfThickness} &le; 0）返回 {@code 0.0}，保持纯二维零厚度平面；</li>
-     *   <li>有实体黑曜石/墙体边框且居中落面时返回 {@link #FRAME_FLUSH_OFFSET}（{@code 0.502}），当眼位距离小于 {@code 0.532} 时自动收紧至 {@code observerDistance - 0.03}（下限 {@code 0.0}）。</li>
-     * </ul>
-     */
-    public static double framedSurfaceOffset(PortalGeometry geometry,
-                                             boolean hasPhysicalFrame,
-                                             double observerDistance) {
-        if (geometry == null || !hasPhysicalFrame || !Double.isFinite(observerDistance)
-                || PortalRenderDebug.frameHalfThickness(geometry) <= 0.0) {
-            return 0.0;
-        }
-        double dist = Math.abs(observerDistance);
-        double maxSafeOffset = Math.max(0.0, dist - MIN_SURFACE_EYE_CLEARANCE);
-        return Math.min(FRAME_FLUSH_OFFSET, maxSafeOffset);
-    }
-
-    /**
-     * 返回沿当前 {@code geometry.normal()} 平移 {@code normalOffset} 格后的门面几何；
-     * 偏移量为 0 时原样返回。只改变绘制与投影包围盒平面，不修改底层传送/虚拟相机对称平面。
-     */
-    public static PortalGeometry offsetGeometry(PortalGeometry geometry, double normalOffset) {
-        if (geometry == null || !Double.isFinite(normalOffset) || Math.abs(normalOffset) <= 1.0e-9) {
-            return geometry;
-        }
-        return new PortalGeometry(
-                new Vector3d(geometry.origin()).fma(normalOffset, geometry.normal()),
-                new Vector3d(geometry.axisW()),
-                new Vector3d(geometry.axisH()),
-                geometry.width(),
-                geometry.height());
-    }
-
     public static double apertureCapOffset(PortalGeometry geometry) {
         return 0.0;
     }
@@ -304,20 +249,12 @@ public final class PortalSurfaceRenderer {
 
     /**
      * 在主/当前目标帧缓冲上绘制一块完全不透明的纯黑（{@code RGB = 0, 0, 0, Alpha = 255}）3D 门面遮罩，
-     * 开启深度测试与深度写入并禁用混合，用于递归到顶或低 FPS 降级时的虚空兜底。
+     * 开启深度测试与深度写入并禁用混合，严格贴合门面共面 {@code 0.0}，用于递归到顶或低 FPS 降级时的虚空兜底。
      */
     public static void renderVoidQuad(PortalGeometry geometry,
                                       Vec3 cameraPos,
                                       Matrix4f modelView,
                                       Matrix4f projection) {
-        renderVoidQuad(geometry, cameraPos, modelView, projection, 0.0);
-    }
-
-    public static void renderVoidQuad(PortalGeometry geometry,
-                                      Vec3 cameraPos,
-                                      Matrix4f modelView,
-                                      Matrix4f projection,
-                                      double surfaceOffset) {
         if (geometry == null || cameraPos == null || modelView == null || projection == null) {
             return;
         }
@@ -341,7 +278,7 @@ public final class PortalSurfaceRenderer {
             }
             shader.apply();
 
-            Vector3d[] corners = quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN, surfaceOffset);
+            Vector3d[] corners = quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN, 0.0);
             emitSolidQuad(corners, cameraPos, 0, 0, 0, 255);
 
             shader.clear();
