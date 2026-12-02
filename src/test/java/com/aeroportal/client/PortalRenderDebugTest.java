@@ -37,6 +37,7 @@ class PortalRenderDebugTest {
                 true, 1,
                 true, 0.42, 0.9134, 1.0027,
                 "sodium=absent embeddium=absent",
+                168, 180, 12, "(120.0,70.0,-340.0)",
                 "lastFailure=null");
     }
 
@@ -48,7 +49,8 @@ class PortalRenderDebugTest {
                 "frame=", "depth=", "rendered=", "nestedSkipped=", "nestedFallback=",
                 "source:", "destination:", "mainCamera:", "virtualCam:", "poseExact=",
                 "frustum:", "origin=", "loadedChunks=", "viewAreaSections=", "inFrustum=",
-                "compiled=", "sectionUpdate=", "frustumApplied=", "virtualCamInside=",
+                "compiled=", "drawable=", "sectionUpdate=", "frustumApplied=", "virtualCamInside=",
+                "draw:", "visibleAtDraw=", "drawn=", "center=",
                 "oblique:", "applied=", "plane(", "forwardOffset=", "farScale=", "zNdc20=", "zNdc65=",
                 "env:", "sodium=", "embeddium=",
                 "outerClip:", "enabled=", "occluders="}) {
@@ -67,6 +69,10 @@ class PortalRenderDebugTest {
         assertTrue(summary.contains("virtualCamInside=true"), "摘要要能一眼看出虚拟相机是否还在网格内: " + summary);
         // farScale 是"远平面被斜裁剪带偏了多少"的直接量，远景缺口的第一判据
         assertTrue(summary.contains("farScale=0.420"), "摘要要能一眼看出远平面缩放系数: " + summary);
+        // drawable / drawn 是"进列表"与"真画出来"的分界：compiled 会被 compileSections 的
+        // setNotDirty 提前置位而虚高，只有这两个数能说明区段到底有没有提交给 GPU
+        assertTrue(summary.contains("drawable=168"), "摘要要能看出有网格的区段数: " + summary);
+        assertTrue(summary.contains("drawn=12"), "摘要要能看出实际画了几个区段: " + summary);
     }
 
     /**
@@ -85,6 +91,7 @@ class PortalRenderDebugTest {
                 false, PortalRenderDebug.plane(null), 0.56,
                 false, 0,
                 false, 1.0, Double.NaN, Double.NaN, "sodium=absent",
+                0, -1, -1, "none",
                 "");
         String text = outside.format();
         assertTrue(text.contains("virtualCamInside=false"), "虚拟相机在网格外必须能如实表达: " + text);

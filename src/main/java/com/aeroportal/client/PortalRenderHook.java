@@ -113,6 +113,15 @@ public final class PortalRenderHook {
     public static volatile int probeViewAreaSections;
     public static volatile int probeSectionsInFrustum;
     public static volatile int probeSectionsCompiled;
+    /**
+     * 进视锥的区段里，真正<b>有实体层编译网格</b>的数量。
+     *
+     * <p>与 {@link #probeSectionsCompiled} 并列存在，是因为两者语义不同且极易混淆：
+     * 前者是 {@code !isDirty()}（会被异步队列提前置位），后者是
+     * {@code !getCompiled().isEmpty(RenderType.solid())}（才是真能画的）。
+     * 两个数一起看，"虚高"与"真缺"才能分开。
+     */
+    public static volatile int probeSectionsDrawable;
     /** 离屏通道显式收集到的区段数（{@code -1} 表示拿不到 ViewArea）。 */
     public static volatile int probeCollectedSections = -1;
     public static volatile boolean probeSectionUpdateCalled;
@@ -132,6 +141,26 @@ public final class PortalRenderHook {
     private static volatile double probeZndc65 = Double.NaN;
     /** 客户端第三方地形/渲染引擎存在性摘要，只算一次。 */
     private static volatile String probeEnvironment;
+    /**
+     * 绘制期采样：离屏通道调用 {@code renderSectionLayer(solid)} 那一刻 {@code visibleSections} 的长度。
+     *
+     * <p>与 {@code inFrustum}（收集期）对比，能直接回答"收集之后列表有没有被谁清空/替换"。
+     * 两者不一致说明 {@code setupRender} 里的 {@code applyFrustum} 分支又跑了一遍，
+     * 而它拿到的是另一个视锥。
+     */
+    public static volatile int probeVisibleAtDraw = -1;
+    /**
+     * 绘制期采样：真正满足 {@code renderSectionLayer} 提交条件的区段数。
+     *
+     * <p><b>这个数才是"画了几个区段"。</b>{@code sectionsCompiled} 用的是 {@code !isDirty()}，
+     * 而 {@code LevelRenderer.compileSections} 在把区段<b>排进异步队列之后立刻</b>调用
+     * {@code setNotDirty()}——队列里还没编译完的区段同样满足 {@code !isDirty()}。
+     * 于是"非脏"会把"排了队但还没有网格"的区段一起算进去，读数虚高。
+     * 真正的判据是 {@code !section.getCompiled().isEmpty(RenderType.solid())}。
+     */
+    public static volatile int probeDrawableSections = -1;
+    /** 绘制期采样：可绘制区段的包围盒中心（世界坐标；无可绘制区段时为 none）。 */
+    public static volatile String probeDrawnCenter = "none";
     private static boolean reentrancySupported = true;
     /** 离屏传送门渲染帧缓冲（同视口大小，带深度缓冲）。 */
     private static final PortalRenderFrameBuffer PORTAL_FRAME_BUFFER = new PortalRenderFrameBuffer();
@@ -419,6 +448,10 @@ public final class PortalRenderHook {
                 probeZndc20,
                 probeZndc65,
                 environmentSummary(),
+                probeSectionsDrawable,
+                probeVisibleAtDraw,
+                probeDrawableSections,
+                probeDrawnCenter,
                 "collected=" + probeCollectedSections
                         + (lastFailure == null ? "" : " lastFailure=" + lastFailure));
         PortalRenderDebugLogger.publish(snapshot);
@@ -459,7 +492,7 @@ public final class PortalRenderHook {
      * <p>拿不到就退回恒等：链接管理器在 ServerStartedEvent 之后才存在，
      * 而客户端渲染可能在更早的帧就跑起来。
      */
-    private static PortalFrameProvider frameProvider() {
+    static PortalFrameProvider frameProvider() {
         PortalLinkManager manager = AeroPortals.links();
         if (manager != null) {
             return manager.frameProvider();

@@ -81,9 +81,25 @@ public final class PortalTeleportService {
     private record Sample(Vector3d position, long tick) {
     }
 
+    /**
+     * 当前服务端实例。
+     *
+     * <p>网络处理器（{@code AeroPortalsNetwork}）是静态注册的，而本类是随
+     * {@code ServerStartedEvent} 构造的实例——两者没有天然的交汇点。
+     * 存一个静态引用比把整个类改成单例更小：实例的生命周期仍然由事件驱动，
+     * 这里只是让"服务端活着的时候谁在处理传送"这件事可查。
+     */
+    private static volatile PortalTeleportService instance;
+
     public PortalTeleportService(PortalLinkManager links, TeleportCooldown cooldown) {
         this.links = links;
         this.cooldown = cooldown;
+        instance = this;
+    }
+
+    /** 服务端未启动（或已关闭）时为 {@code null}；调用方必须判空。 */
+    public static PortalTeleportService instance() {
+        return instance;
     }
 
     /**
@@ -228,6 +244,81 @@ public final class PortalTeleportService {
         }
     }
 
+    /** 预测落点与玩家当前位置的最大允许差距（格）。超过说明上报的源点不可信。 */
+    public static final double PREDICTION_MAX_PLAYER_DISTANCE = 16.0;
+
+    /** 上报源点到门平面的最大允许距离（格）。穿门那一刻脚位必然贴着平面，放宽到 2 格覆盖延迟。 */
+    public static final double PREDICTION_MAX_PORTAL_DISTANCE = 2.0;
+
+    /**
+     * 客户端预测穿门确认：按客户端上报的"穿门前脚位"做权威传送。
+     *
+     * <p><b>这条路径解决的是"传送感"，不是"能不能传"。</b>原来的链路是服务端每 tick 自己采样、
+     * 判定、再等一个 RTT 才让客户端知道，玩家必然先看到自己停在门里、再突然出现在对面。
+     * 现在客户端先本地过门（0 延迟），这个包只是让服务端把权威状态对齐到同一个落点。
+     *
+     * <p><b>信任边界与 IP 一致</b>：客户端只说"我从哪儿穿过去的"，落点由服务端用同一套
+     * {@link PortalTransform#mapPosition} 自己算。它能决定的只有"从门平面上哪一点穿过"，
+     * 而这一点本来就由它自己的移动决定，不构成新的越权面。
+     *
+     * <p><b>只处理同维度。</b>跨维度时客户端没有目标维度的 {@code ClientLevel}，无从预测；
+     * 那条路径继续走 {@link #handleSide} 的服务端权威传送 + 加载屏抑制。
+     */
+    public void handleClientPrediction(ServerPlayer player, UUID linkId, boolean sideA, Vector3d feetBefore) {
+        if (player.isRemoved() || feetBefore == null) {
+            return;
+        }
+        PortalLink link = links.get(linkId).orElse(null);
+        if (link == null) {
+            return;
+        }
+        ResourceKey<Level> fromDim = sideA ? link.dimA() : link.dimB();
+        ResourceKey<Level> toDim = sideA ? link.dimB() : link.dimA();
+        if (!fromDim.equals(player.level().dimension())) {
+            return;
+        }
+        ServerLevel level = player.server.getLevel(fromDim);
+        if (level == null) {
+            return;
+        }
+        PortalGeometry src = (sideA ? link.a() : link.b()).resolve(links.frameProvider());
+        long now = level.getGameTime();
+        boolean accepted = shouldAcceptPrediction(
+                fromDim.equals(toDim),
+                player.position().distanceTo(new Vec3(feetBefore.x, feetBefore.y, feetBefore.z)),
+                Math.abs(src.signedDistance(feetBefore)),
+                cooldown.isOnCooldown(player.getUUID(), now));
+        if (!accepted) {
+            return;
+        }
+        PortalGeometry dst = (sideA ? link.b() : link.a()).resolve(links.frameProvider());
+        teleport(level, player, src, dst, toDim, now, feetBefore);
+    }
+
+    /**
+     * 预测确认的准入判定（纯函数，供单测直接打真值表）。
+     *
+     * <p>抽成 static 的理由与 {@link #isCrossDimensionAllowed} 相同：真正的传送路径需要
+     * {@code ServerLevel} / {@code ServerPlayer}，纯 JUnit 里造不出来，而"什么样的上报可以接受"
+     * 恰恰是最该被钉住的一条规则。
+     *
+     * @param sameDimension 两侧是否同维度（跨维度不走预测）
+     * @param playerDistance 上报源点与玩家当前位置的距离
+     * @param portalDistance 上报源点到门平面的距离
+     * @param onCooldown 该玩家是否还在冷却期
+     */
+    public static boolean shouldAcceptPrediction(boolean sameDimension, double playerDistance,
+                                                 double portalDistance, boolean onCooldown) {
+        if (!sameDimension || onCooldown) {
+            return false;
+        }
+        if (!Double.isFinite(playerDistance) || !Double.isFinite(portalDistance)) {
+            return false;
+        }
+        return playerDistance <= PREDICTION_MAX_PLAYER_DISTANCE
+                && portalDistance <= PREDICTION_MAX_PORTAL_DISTANCE;
+    }
+
     /**
      * 跨维度放行判定。
      *
@@ -270,7 +361,25 @@ public final class PortalTeleportService {
 
     private void teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
                           ResourceKey<Level> destinationDim, long gameTime) {
-        Vector3d pos = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
+        teleport(level, entity, src, dst, destinationDim, gameTime,
+                new Vector3d(entity.getX(), entity.getY(), entity.getZ()));
+    }
+
+    /**
+     * 带显式源点的传送：客户端预测路径专用。
+     *
+     * <p><b>为什么必须能指定源点：</b>预测链路里客户端<b>先</b>把自己挪到了门后，服务端手里的
+     * 玩家坐标还是"穿门前"的旧值，两者差着一次传送的距离。若这里仍用
+     * {@code entity.getX/Y/Z} 去映射，算出来的落点就和客户端本地预测不一样，
+     * 玩家会先看到自己到了正确位置、然后被服务端拉回一个门宽——正是要消除的那种"传送感"。
+     *
+     * <p>用客户端上报的源点并不放宽信任边界：{@code handleClientPrediction} 已经把
+     * "源点必须贴着这扇门、且与玩家当前位置相距不远"验过了，客户端能决定的只有
+     * "从门平面上哪一点穿过"，而这一点本来就由它自己决定。
+     */
+    private void teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
+                          ResourceKey<Level> destinationDim, long gameTime, Vector3d sourcePos) {
+        Vector3d pos = new Vector3d(sourcePos);
         Vector3d newPos = PortalTransform.mapPosition(src, dst, pos);
 
         // 速度用**相对语义**：getDeltaMovement() 在 Sable 载具上只含实体自身运动，

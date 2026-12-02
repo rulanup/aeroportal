@@ -73,10 +73,12 @@ public abstract class SectionOcclusionGraphMixin {
             PortalRenderHook.probeViewAreaSections = 0;
             PortalRenderHook.probeSectionsInFrustum = 0;
             PortalRenderHook.probeSectionsCompiled = 0;
+            PortalRenderHook.probeSectionsDrawable = 0;
             return;
         }
         int total = 0;
         int compiled = 0;
+        int drawable = 0;
         for (SectionRenderDispatcher.RenderSection section : this.viewArea.sections) {
             if (section == null) {
                 continue;
@@ -84,17 +86,24 @@ public abstract class SectionOcclusionGraphMixin {
             total++;
             if (frustum.isVisible(section.getBoundingBox())) {
                 visibleSections.add(section);
-                // 已经编译过网格的区段才会真的出现在画面上；未编译的会被
-                // LevelRenderer#renderSectionLayer 按 getCompiled().isEmpty(layer) 跳过。
-                // 这个计数是区分"被视锥剔掉"与"从来没编译过"的唯一直接证据。
+                // compiled = 非脏；drawable = 真有实体层网格。
+                //
+                // 这两个数必须分开记：LevelRenderer#compileSections 在把区段排进异步队列之后
+                // 立刻调用 setNotDirty()，所以"排了队但还没编译完"的区段同样满足 !isDirty()。
+                // 只记 compiled 会让"还没网格"看起来像"已经能画"，把真正的阻断点藏起来。
+                // 真正决定 renderSectionLayer 是否提交的是 getCompiled().isEmpty(layer)。
                 if (!section.isDirty()) {
                     compiled++;
+                }
+                if (!section.getCompiled().isEmpty(net.minecraft.client.renderer.RenderType.solid())) {
+                    drawable++;
                 }
             }
         }
         PortalRenderHook.probeViewAreaSections = total;
         PortalRenderHook.probeSectionsInFrustum = visibleSections.size();
         PortalRenderHook.probeSectionsCompiled = compiled;
+        PortalRenderHook.probeSectionsDrawable = drawable;
         if (camPos != null && visibleSections.size() > 1) {
             final double cx = camPos.x;
             final double cy = camPos.y;

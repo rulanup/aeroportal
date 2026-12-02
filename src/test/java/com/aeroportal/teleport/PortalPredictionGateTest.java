@@ -1,0 +1,54 @@
+package com.aeroportal.teleport;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 客户端预测穿门的准入判定真值表。
+ *
+ * <p>为什么把这条规则抽成纯函数并单独测：真正的传送路径需要 {@code ServerLevel} /
+ * {@code ServerPlayer}，纯 JUnit 造不出来；而"什么样的上报可以接受"是这条链路唯一的
+ * 安全边界——放宽一格，客户端就能凭一个包把自己送到任意位置。
+ */
+class PortalPredictionGateTest {
+
+    @Test
+    void acceptsAPlainSameDimensionCrossing() {
+        assertTrue(PortalTeleportService.shouldAcceptPrediction(true, 0.5, 0.1, false));
+        // 边界值本身应当通过：延迟 16 格、贴面 2 格
+        assertTrue(PortalTeleportService.shouldAcceptPrediction(true, 16.0, 2.0, false));
+    }
+
+    @Test
+    void rejectsCrossDimensionPredictions() {
+        // 跨维度客户端没有目标 ClientLevel，无从预测；这条路径必须走服务端权威
+        assertFalse(PortalTeleportService.shouldAcceptPrediction(false, 0.5, 0.1, false));
+    }
+
+    @Test
+    void rejectsWhileOnCooldown() {
+        // 冷却期内重复上报会让玩家在两扇门之间来回闪
+        assertFalse(PortalTeleportService.shouldAcceptPrediction(true, 0.5, 0.1, true));
+    }
+
+    @Test
+    void rejectsWhenTheReportedSourceIsTooFarFromThePlayer() {
+        // 超过 16 格说明上报的源点与玩家实际位置对不上（伪造或严重不同步）
+        assertFalse(PortalTeleportService.shouldAcceptPrediction(true, 16.001, 0.1, false));
+    }
+
+    @Test
+    void rejectsWhenTheReportedSourceIsNotNearThePortalPlane() {
+        // 穿门那一刻脚位必然贴着平面；离平面太远说明它不是"刚穿过去"
+        assertFalse(PortalTeleportService.shouldAcceptPrediction(true, 0.5, 2.001, false));
+    }
+
+    @Test
+    void rejectsNonFiniteInput() {
+        // NaN 会让所有比较都返回 false，若这里放行就等于绕过全部距离校验
+        assertFalse(PortalTeleportService.shouldAcceptPrediction(true, Double.NaN, 0.1, false));
+        assertFalse(PortalTeleportService.shouldAcceptPrediction(true, 0.5, Double.POSITIVE_INFINITY, false));
+    }
+}

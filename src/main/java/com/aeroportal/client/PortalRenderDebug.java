@@ -65,6 +65,19 @@ public record PortalRenderDebug(
         double zNdcAt65,
         /** 客户端第三方地形/渲染引擎的存在性摘要（决定区块可见性该走哪条路径）。 */
         String environment,
+        /**
+         * 进视锥且<b>真有实体层编译网格</b>的区段数（收集期）。
+         *
+         * <p>与 {@code sectionsCompiled}（非脏）并列：后者会被 {@code compileSections} 的
+         * {@code setNotDirty()} 提前置位，前者才是能画的。两者之差 = 排了队还没编译完。
+         */
+        int sectionsDrawable,
+        /** 绘制期：{@code renderSectionLayer(solid)} 那一刻 {@code visibleSections} 的长度（-1 = 未采样）。 */
+        int visibleAtDraw,
+        /** 绘制期：真正满足提交条件（实体层有网格）的区段数（-1 = 未采样）。 */
+        int drawnSections,
+        /** 绘制期：可绘制区段的包围盒中心（世界坐标；无则 none）。 */
+        String drawnCenter,
         String note) {
 
     private static final double EPS = 1e-9;
@@ -147,7 +160,11 @@ public record PortalRenderDebug(
                 .append(" compiled=").append(sectionsCompiled)
                 .append(" sectionUpdate=").append(sectionUpdateCalled)
                 .append(" frustumApplied=").append(frustumApplied)
-                .append(" virtualCamInside=").append(virtualCamInViewArea).append('\n');
+                .append(" virtualCamInside=").append(virtualCamInViewArea)
+                .append(" drawable=").append(sectionsDrawable).append('\n');
+        sb.append("  draw:        visibleAtDraw=").append(visibleAtDraw)
+                .append(" drawn=").append(drawnSections)
+                .append(" center=").append(drawnCenter).append('\n');
         sb.append("  oblique:     applied=").append(obliqueApplied)
                 .append(" plane(").append(clipPlane).append(')')
                 .append(" forwardOffset=").append(String.format(Locale.ROOT, "%.2f", clipForwardOffset))
@@ -168,9 +185,10 @@ public record PortalRenderDebug(
     public String summary() {
         return String.format(Locale.ROOT,
                 "depth=%d rendered=%d nestedSkipped=%d poseExact=%s oblique=%s farScale=%.3f "
-                        + "inFrustum=%d/%d compiled=%d virtualCamInside=%s outerClip=%s occluders=%d",
+                        + "inFrustum=%d/%d compiled=%d drawable=%d drawn=%d virtualCamInside=%s "
+                        + "outerClip=%s occluders=%d",
                 portalDepth, renderedPortals, nestedSkipped, poseExact, obliqueApplied, farScale,
-                sectionsInFrustum, viewAreaSections, sectionsCompiled, virtualCamInViewArea,
-                outerClippingEnabled, outerOccluders);
+                sectionsInFrustum, viewAreaSections, sectionsCompiled, sectionsDrawable, drawnSections,
+                virtualCamInViewArea, outerClippingEnabled, outerOccluders);
     }
 }
