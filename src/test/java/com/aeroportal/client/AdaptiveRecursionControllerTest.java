@@ -14,43 +14,43 @@ class AdaptiveRecursionControllerTest {
     void keepsFullRecursionInNormalAndIntegratedGpuFpsRangeAndOnlyDegradesBelowEightFps() {
         AdaptiveRecursionController controller = new AdaptiveRecursionController();
 
-        // 24~60 FPS（含 Intel UHD Graphics 典型 24~30 FPS 区间）在 minFps=8 下始终维持满层 3 级递归
+        // 24~60 FPS（含 Intel UHD Graphics 典型 24~30 FPS 区间）在 minFps=8 下始终维持满层 4 级递归
         for (int fps : new int[]{60, 30, 27, 24, 15, 8}) {
             for (int i = 0; i < AdaptiveRecursionController.STEP_DOWN_SAMPLES * 2; i++) {
-                assertEquals(3, controller.sample(3, fps, 8),
+                assertEquals(4, controller.sample(4, fps, 8),
                         fps + " FPS 不得触发降级");
             }
         }
 
-        // 仅低于 8 FPS（例如 5 FPS）时逐级降至 2 -> 1，并在最低 1 层止步
-        int afterDrop1 = 3;
+        // 仅低于 8 FPS（例如 5 FPS）时逐级降至 3 -> 2 -> 1，并在最低 1 层止步
+        int afterDrop1 = 4;
         for (int i = 0; i < AdaptiveRecursionController.STEP_DOWN_SAMPLES; i++) {
-            afterDrop1 = controller.sample(3, 5, 8);
+            afterDrop1 = controller.sample(4, 5, 8);
         }
-        assertEquals(2, afterDrop1, "持续低于 8 FPS 应先从 3 降至 2");
+        assertEquals(3, afterDrop1, "持续低于 8 FPS 应先从 4 降至 3");
 
         int afterDrop2 = afterDrop1;
-        for (int i = 0; i < AdaptiveRecursionController.STEP_DOWN_SAMPLES * 2; i++) {
-            afterDrop2 = controller.sample(3, 4, 8);
+        for (int i = 0; i < AdaptiveRecursionController.STEP_DOWN_SAMPLES * 3; i++) {
+            afterDrop2 = controller.sample(4, 4, 8);
         }
         assertEquals(1, afterDrop2, "最低应降至 1 层，绝不降成 0 关闭最外层主门");
 
         // 滞回区间 [8, 11) 内保持稳定，不频繁跳变
         for (int i = 0; i < AdaptiveRecursionController.STEP_UP_SAMPLES * 2; i++) {
-            assertEquals(1, controller.sample(3, 9, 8));
+            assertEquals(1, controller.sample(4, 9, 8));
         }
 
-        // 恢复 >= 11 FPS 后逐步回升至 2 -> 3
+        // 恢复 >= 11 FPS 后逐步回升至 2 -> 3 -> 4
         int recovered = 1;
         for (int i = 0; i < AdaptiveRecursionController.STEP_UP_SAMPLES; i++) {
-            recovered = controller.sample(3, 24, 8);
+            recovered = controller.sample(4, 24, 8);
         }
         assertEquals(2, recovered);
 
-        for (int i = 0; i < AdaptiveRecursionController.STEP_UP_SAMPLES; i++) {
-            recovered = controller.sample(3, 24, 8);
+        for (int i = 0; i < AdaptiveRecursionController.STEP_UP_SAMPLES * 2; i++) {
+            recovered = controller.sample(4, 24, 8);
         }
-        assertEquals(3, recovered);
+        assertEquals(4, recovered);
     }
 
     @Test
@@ -81,15 +81,17 @@ class AdaptiveRecursionControllerTest {
         assertTrue(PortalRenderHook.shouldDrawVoidFallback(2, 1));
         assertTrue(PortalRenderHook.shouldDrawVoidFallback(3, 1));
 
-        // 正常 allowedMaxDepth = 3 时：1/2/3 层均正常递归渲染，第 4 层及以上转入纯黑虚空兜底
-        assertTrue(PortalRenderHook.shouldRenderPortalPass(1, 3));
-        assertTrue(PortalRenderHook.shouldRenderPortalPass(2, 3));
-        assertTrue(PortalRenderHook.shouldRenderPortalPass(3, 3));
-        assertFalse(PortalRenderHook.shouldDrawVoidFallback(1, 3));
-        assertFalse(PortalRenderHook.shouldDrawVoidFallback(2, 3));
-        assertFalse(PortalRenderHook.shouldDrawVoidFallback(3, 3));
-        assertFalse(PortalRenderHook.shouldRenderPortalPass(4, 3));
-        assertTrue(PortalRenderHook.shouldDrawVoidFallback(4, 3));
+        // 正常 allowedMaxDepth = 4 时：1/2/3/4 层均正常递归渲染，第 5 层及以上转入纯黑虚空兜底
+        assertTrue(PortalRenderHook.shouldRenderPortalPass(1, 4));
+        assertTrue(PortalRenderHook.shouldRenderPortalPass(2, 4));
+        assertTrue(PortalRenderHook.shouldRenderPortalPass(3, 4));
+        assertTrue(PortalRenderHook.shouldRenderPortalPass(4, 4));
+        assertFalse(PortalRenderHook.shouldDrawVoidFallback(1, 4));
+        assertFalse(PortalRenderHook.shouldDrawVoidFallback(2, 4));
+        assertFalse(PortalRenderHook.shouldDrawVoidFallback(3, 4));
+        assertFalse(PortalRenderHook.shouldDrawVoidFallback(4, 4));
+        assertFalse(PortalRenderHook.shouldRenderPortalPass(5, 4));
+        assertTrue(PortalRenderHook.shouldDrawVoidFallback(5, 4));
     }
 
     @Test

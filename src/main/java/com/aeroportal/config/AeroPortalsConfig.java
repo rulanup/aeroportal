@@ -11,9 +11,9 @@ import net.neoforged.neoforge.common.ModConfigSpec;
 public final class AeroPortalsConfig {
 
     /**
-     * 门中门递归深度的默认值：3 层（支持多层套娃递归；低 FPS 时由自适应控制器逐步降至 1 层）。
+     * 门中门递归深度的默认值：4 层（支持多层套娃递归；低 FPS 时由自适应控制器逐步降至 1 层）。
      */
-    public static final int DEFAULT_NESTED_RENDER_DEPTH = 3;
+    public static final int DEFAULT_NESTED_RENDER_DEPTH = 4;
 
     /** 自适应降低递归深度的 FPS 阈值默认值：低于 8 FPS（对齐 IP）时逐步降至 1 层，低帧下保护最外层正常渲染。 */
     public static final int DEFAULT_ADAPTIVE_RECURSION_MIN_FPS = 8;
@@ -54,9 +54,9 @@ public final class AeroPortalsConfig {
                 .comment("Portal-in-portal recursion depth (M3).",
                         "读取方（归属）：客户端渲染 PortalRenderHook —— 门中门的重入层数。",
                         "服务端零引用：改它不会影响传送、门同步或区块订阅。",
-                        "默认 3：支持多层套娃递归；达上限或低 FPS 降级时渲染纯黑（#000000）虚空兜底。",
+                        "默认 4：支持多层套娃递归；达上限或低 FPS 降级时渲染纯黑（#000000）虚空兜底。",
                         "0 = 完全不画门内透视；调高会让离屏重入次数按门数指数增长。")
-                .defineInRange("nestedRenderDepth", DEFAULT_NESTED_RENDER_DEPTH, 0, 4);
+                .defineInRange("nestedRenderDepth", DEFAULT_NESTED_RENDER_DEPTH, 0, 5);
         ADAPTIVE_RECURSION_MIN_FPS = builder
                 .comment("Minimum client FPS before nested portal recursion depth steps down adaptively.",
                         "读取方（归属）：客户端渲染 PortalRenderHook / AdaptiveRecursionController。",

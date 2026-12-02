@@ -26,6 +26,24 @@ public final class PortalScreenBounds {
     public record Bounds(int x, int y, int width, int height) {
     }
 
+    /**
+     * 计算两个屏幕包围盒的交集（用于把嵌套递归的子门、虚空兜底裁剪到外层门洞窗口内部）。
+     * 任一侧为 {@code null} 时返回另一侧；完全不相交时返回宽或高为 0 的空矩形。
+     */
+    public static Bounds intersect(Bounds a, Bounds b) {
+        if (a == null) {
+            return b;
+        }
+        if (b == null) {
+            return a;
+        }
+        int x0 = Math.max(a.x(), b.x());
+        int y0 = Math.max(a.y(), b.y());
+        int x1 = Math.min(a.x() + a.width(), b.x() + b.width());
+        int y1 = Math.min(a.y() + a.height(), b.y() + b.height());
+        return new Bounds(x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
+    }
+
     /** 近平面阈值：w 比它还小的点在相机后面（或正落在相机平面上），不能直接做齐次除法。 */
     private static final float NEAR_W_EPSILON = 1e-6f;
 

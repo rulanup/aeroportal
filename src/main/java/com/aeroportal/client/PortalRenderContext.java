@@ -33,7 +33,8 @@ public final class PortalRenderContext {
     public static final double BACKSIDE_ENTITY_CULL_EPSILON = 0.05;
 
     public record Layer(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos,
-                        Frustum standardFrustum, Matrix4f standardProjection) {
+                        Frustum standardFrustum, Matrix4f standardProjection,
+                        PortalScreenBounds.Bounds scissorBounds) {
     }
 
     private static final Deque<Layer> STACK = new ArrayDeque<>();
@@ -59,13 +60,25 @@ public final class PortalRenderContext {
     }
 
     public static void push(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos) {
-        push(source, destination, virtualCameraPos, null, null);
+        push(source, destination, virtualCameraPos, null, null, null);
     }
 
     public static void push(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos,
                             Frustum standardFrustum, Matrix4f standardProjection) {
+        push(source, destination, virtualCameraPos, standardFrustum, standardProjection, null);
+    }
+
+    public static void push(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos,
+                            Frustum standardFrustum, Matrix4f standardProjection,
+                            PortalScreenBounds.Bounds scissorBounds) {
         STACK.push(new Layer(source, destination, virtualCameraPos, standardFrustum,
-                standardProjection == null ? null : new Matrix4f(standardProjection)));
+                standardProjection == null ? null : new Matrix4f(standardProjection), scissorBounds));
+    }
+
+    /** 当前离屏通道受到的外层门洞屏幕裁剪窗口（无外层约束时返回 {@code null}）。 */
+    public static PortalScreenBounds.Bounds currentScissorBounds() {
+        Layer layer = current();
+        return layer == null ? null : layer.scissorBounds();
     }
 
     /** 当前离屏通道未经斜裁剪收窄的标准透视视锥（缺失时返回 {@code null}）。 */

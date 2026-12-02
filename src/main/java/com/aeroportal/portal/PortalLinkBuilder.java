@@ -60,22 +60,68 @@ public final class PortalLinkBuilder {
      */
     public static void activateObsidianFrame(MinecraftServer server, ServerPlayer player,
                                              ItemStack stack, PortalDoorGeometry door) {
-        PortalConnectorState state = PortalConnectorItem.stateOf(stack);
-        PortalDoorGeometry awaiting = state.awaiting();
+        recordOrPairDoor(server, player, stack, PortalConnectorItem.stateOf(stack), door,
+                "message.aeroportal.obsidian.first_locked",
+                "message.aeroportal.obsidian.actionbar_first",
+                "message.aeroportal.obsidian.same_frame");
+    }
+
+    /**
+     * 无黑曜石边框的纯二维自由门激活：在任意空气或方块区域选出两扇零厚度平面即可直接配对
+     * （允许同维度与跨维度，无需实体门框方块）。第 1 扇锁定为门 A，第 2 扇立即建门并清空状态。
+     */
+    public static PortalConnectorState recordFramelessDoor(MinecraftServer server, ServerPlayer player,
+                                                           ItemStack stack, PortalConnectorState selection,
+                                                           PortalDoorGeometry door) {
+        if (server == null) {
+            PortalConnectorState enabled = selection.allowSameDimension()
+                    ? selection
+                    : selection.withToggledSameDimension();
+            return recordDoor(player, stack, enabled, door);
+        }
+        recordOrPairDoor(server, player, stack, selection, door,
+                "message.aeroportal.frameless.first_locked",
+                "message.aeroportal.frameless.actionbar_first",
+                "message.aeroportal.obsidian.same_frame");
+        return PortalConnectorItem.stateOf(stack);
+    }
+
+    /** 纯状态机判定结果：用于无框纯二维门与闭合黑曜石门框自动配对。 */
+    public record AutoPairDecision(boolean lockFirst, boolean sameDoor, PortalConnectorState nextState) {
+    }
+
+    /**
+     * 计算无框纯二维门或闭合黑曜石门框的自动配对决策：
+     * 尚未锁定门 A（或已处于双门就绪状态）时锁定门 A 并开启同维配对；已有门 A 且中心不重叠时立即触发双向建门。
+     */
+    public static AutoPairDecision evaluateAutoPair(PortalConnectorState state, PortalDoorGeometry door) {
+        PortalDoorGeometry awaiting = state == null ? null : state.awaiting();
         if (awaiting == null || state.fresh() != null) {
-            PortalConnectorState next = new PortalConnectorState(null, null, door, null, null, true);
-            PortalConnectorItem.setState(stack, next);
-            tell(player, ChatFormatting.YELLOW, "message.aeroportal.obsidian.first_locked",
+            return new AutoPairDecision(true, false, new PortalConnectorState(null, null, door, null, null, true));
+        }
+        if (isSameDoorCenter(awaiting, door)) {
+            return new AutoPairDecision(false, true, state);
+        }
+        return new AutoPairDecision(false, false, PortalConnectorState.EMPTY);
+    }
+
+    private static void recordOrPairDoor(MinecraftServer server, ServerPlayer player, ItemStack stack,
+                                         PortalConnectorState state, PortalDoorGeometry door,
+                                         String firstLockedKey, String actionBarKey, String sameDoorKey) {
+        AutoPairDecision decision = evaluateAutoPair(state, door);
+        if (decision.lockFirst()) {
+            PortalConnectorItem.setState(stack, decision.nextState());
+            tell(player, ChatFormatting.YELLOW, firstLockedKey,
                     dimensionName(door.dimension()), (int) door.width(), (int) door.height());
-            tellActionBar(player, ChatFormatting.AQUA, "message.aeroportal.obsidian.actionbar_first",
+            tellActionBar(player, ChatFormatting.AQUA, actionBarKey,
                     (int) door.width(), (int) door.height());
             return;
         }
-        if (isSameDoorCenter(awaiting, door)) {
-            tellActionBar(player, ChatFormatting.RED, "message.aeroportal.obsidian.same_frame");
+        if (decision.sameDoor()) {
+            tellActionBar(player, ChatFormatting.RED, sameDoorKey);
             return;
         }
-        build(server, player, stack, door, awaiting);
+        build(server, player, stack, door, state.awaiting());
     }
 
     private static boolean isSameDoorCenter(PortalDoorGeometry a, PortalDoorGeometry b) {

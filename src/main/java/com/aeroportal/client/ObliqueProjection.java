@@ -187,15 +187,26 @@ public final class ObliqueProjection {
 
     /**
      * 观察空间斜裁剪平面 {@code C} 分量（朝向相机前向 {@code -Z}）的最小绝对值阈值：
-     * 低于该值说明裁剪面几乎与视线平行（掠射退化），应跳过斜裁剪避免远平面比例爆炸。
+     * 低于 {@code 0.18} 说明裁剪面接近掠射（如 {@code |C| ≈ 0.087 ~ 0.095}），
+     * 斜投影会让 {@code zNdc20} 暴涨到 {@code 5.49 ~ 9.65} 并毁坏视锥裁剪，应跳过斜裁剪。
      */
-    public static final float GRAZING_PLANE_Z_EPSILON = 1.0e-3f;
+    public static final float GRAZING_PLANE_Z_EPSILON = 0.18f;
+
+    /**
+     * 次级掠射保护：当裁剪面偏侧（{@code |C| < 0.30}）且正向相机侧带有正偏移（{@code D > 0.25}）时，
+     * 裁剪面紧贴或略过近平面边缘，同样跳过斜裁剪退回标准透视。
+     */
+    public static final float GRAZING_BEHIND_CAMERA_Z_EPSILON = 0.30f;
+
+    /** 配合 {@link #GRAZING_BEHIND_CAMERA_Z_EPSILON} 判定的归一化平面 {@code D} 分量下限。 */
+    public static final float GRAZING_BEHIND_CAMERA_W_LIMIT = 0.25f;
 
     /**
      * 校验并修正观察空间斜裁剪平面方向，确保其始终朝向虚拟相机前方可视半空间（{@code C < 0}）：
      * <ul>
-     *   <li>若平面非有限或 {@code |C| < 1e-3}（接近掠射），返回 {@code null} 以跳过斜裁剪；</li>
-     *   <li>若 {@code C > 0}（法线算反），自动将四元组 {@code (A, B, C, D)} 整体取反使 {@code C < 0}。</li>
+     *   <li>若平面非有限或 {@code |C| < 0.18}（大斜角掠射），返回 {@code null} 以跳过斜裁剪；</li>
+     *   <li>若 {@code C > 0}（法线算反），自动将四元组 {@code (A, B, C, D)} 整体取反使 {@code C < 0}；</li>
+     *   <li>规范化后若 {@code |C| < 0.30 && D > 0.25}，同样返回 {@code null} 以避免近平面越界失真。</li>
      * </ul>
      */
     public static Vector4f ensureForwardHalfSpace(Vector4f plane) {
@@ -205,10 +216,14 @@ public final class ObliqueProjection {
         if (Math.abs(plane.z) < GRAZING_PLANE_Z_EPSILON) {
             return null;
         }
-        if (plane.z > 0.0f) {
-            return new Vector4f(-plane.x, -plane.y, -plane.z, -plane.w);
+        Vector4f normalized = plane.z > 0.0f
+                ? new Vector4f(-plane.x, -plane.y, -plane.z, -plane.w)
+                : new Vector4f(plane);
+        if (Math.abs(normalized.z) < GRAZING_BEHIND_CAMERA_Z_EPSILON
+                && normalized.w > GRAZING_BEHIND_CAMERA_W_LIMIT) {
+            return null;
         }
-        return new Vector4f(plane);
+        return normalized;
     }
 
     /**

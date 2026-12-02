@@ -23,8 +23,8 @@ import net.minecraft.client.Minecraft;
  */
 public final class PortalRenderFrameBuffer {
 
-    /** 与 {@code nestedRenderDepth} 的配置上限 4 对齐，多留一格余量。 */
-    public static final int MAX_DEPTH = 5;
+    /** 与 {@code nestedRenderDepth} 的配置上限 5 对齐，多留一格余量。 */
+    public static final int MAX_DEPTH = 6;
 
     private final TextureTarget[] targets = new TextureTarget[MAX_DEPTH];
 

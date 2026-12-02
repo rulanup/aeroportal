@@ -25,10 +25,12 @@ import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ShaderInstance;
 import net.minecraft.client.renderer.culling.Frustum;
+import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.api.distmarker.Dist;
@@ -424,30 +426,84 @@ public final class PortalRenderHook {
 
     /**
      * 嵌套到顶或低 FPS 降级时的门面虚空兜底：在子门洞绘制一块完全不透明的纯黑（{@code #000000}）遮罩，
-     * 彻底挡住子门背后的原世界方块与天空雾色，保持空间沉浸感。
+     * 彻底挡住子门背后的原世界方块与天空雾色，同时使用 {@link PortalRenderContext#currentScissorBounds()}
+     * 开启 GL_SCISSOR_TEST 把子门兜底严格裁剪在外层门洞屏幕窗口内，杜绝黑色方块溢出外层门框。
      */
     private static void drawNestedFallback(Minecraft minecraft, RenderLevelStageEvent event,
                                            List<PortalGeometry> portals, Vec3 cameraPos) {
         if (portals.isEmpty()) {
             return;
         }
-        if (GameRenderer.getPositionColorShader() != null) {
-            Matrix4f modelView = event.getModelViewMatrix();
-            Matrix4f projection = event.getProjectionMatrix();
-            for (PortalGeometry geometry : portals) {
-                PortalSurfaceRenderer.renderVoidQuad(geometry, cameraPos, modelView, projection);
-            }
+        PortalScreenBounds.Bounds scissor = PortalRenderContext.currentScissorBounds();
+        if (scissor != null && (scissor.width() <= 0 || scissor.height() <= 0)) {
             return;
         }
-        PoseStack poseStack = event.getPoseStack();
-        MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
-        poseStack.pushPose();
-        poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
-        for (PortalGeometry geometry : portals) {
-            PortalSurfaceRenderer.renderFallbackInlay(buffers, poseStack, geometry,
-                    PortalSurfaceRenderer.FALLBACK_INLAY_RGB);
+        Vector3d camVec = new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z);
+        withScissor(scissor, () -> {
+            if (GameRenderer.getPositionColorShader() != null) {
+                Matrix4f modelView = event.getModelViewMatrix();
+                Matrix4f projection = event.getProjectionMatrix();
+                for (PortalGeometry geometry : portals) {
+                    PortalGeometry surface = surfacePortalFor(minecraft.level, geometry, camVec);
+                    PortalSurfaceRenderer.renderVoidQuad(surface, cameraPos, modelView, projection);
+                }
+                return;
+            }
+            PoseStack poseStack = event.getPoseStack();
+            MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
+            poseStack.pushPose();
+            poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
+            for (PortalGeometry geometry : portals) {
+                PortalGeometry surface = surfacePortalFor(minecraft.level, geometry, camVec);
+                PortalSurfaceRenderer.renderFallbackInlay(buffers, poseStack, surface,
+                        PortalSurfaceRenderer.FALLBACK_INLAY_RGB);
+            }
+            poseStack.popPose();
+        });
+    }
+
+    private static void withScissor(PortalScreenBounds.Bounds scissor, Runnable drawAction) {
+        if (scissor != null) {
+            RenderSystem.enableScissor(scissor.x(), scissor.y(), scissor.width(), scissor.height());
         }
-        poseStack.popPose();
+        try {
+            drawAction.run();
+        } finally {
+            if (scissor != null) {
+                RenderSystem.disableScissor();
+            }
+        }
+    }
+
+    /**
+     * 检查居中落面门洞外围（左/右/下/上四边中点）是否贴合实体框体方块（如黑曜石门框）；
+     * 无实体框体的自由纯二维门至少三侧为空气，返回 {@code false} 以保持零位移纯平面。
+     */
+    static boolean hasPhysicalFrame(BlockGetter level, PortalGeometry portal) {
+        if (level == null || portal == null) {
+            return false;
+        }
+        int solidSides = 0;
+        double[] us = {-0.5, portal.width() + 0.5, portal.width() * 0.5, portal.width() * 0.5};
+        double[] vs = {portal.height() * 0.5, portal.height() * 0.5, -0.5, portal.height() + 0.5};
+        Vector3d sample = new Vector3d();
+        for (int i = 0; i < 4; i++) {
+            sample.set(portal.origin()).fma(us[i], portal.axisW()).fma(vs[i], portal.axisH());
+            BlockPos pos = BlockPos.containing(sample.x, sample.y, sample.z);
+            if (!level.getBlockState(pos).getCollisionShape(level, pos).isEmpty()) {
+                solidSides++;
+            }
+        }
+        return solidSides >= 2;
+    }
+
+    private static double surfaceOffsetFor(BlockGetter level, PortalGeometry portal, Vector3d camPos) {
+        return PortalSurfaceRenderer.framedSurfaceOffset(
+                portal, hasPhysicalFrame(level, portal), Math.abs(portal.signedDistance(camPos)));
+    }
+
+    private static PortalGeometry surfacePortalFor(BlockGetter level, PortalGeometry portal, Vector3d camPos) {
+        return PortalSurfaceRenderer.offsetGeometry(portal, surfaceOffsetFor(level, portal, camPos));
     }
 
     /**
@@ -714,8 +770,10 @@ public final class PortalRenderHook {
         renderDepth++;
         boolean isOuterDepth = renderDepth == 1;
         try {
-            int screenW = minecraft.getWindow().getWidth();
-            int screenH = minecraft.getWindow().getHeight();
+            PortalMinecraftAccess minecraftAccess = (PortalMinecraftAccess) minecraft;
+            RenderTarget oldMainTarget = minecraftAccess.aeroportal$getMainRenderTarget();
+            int screenW = oldMainTarget != null ? Math.max(1, oldMainTarget.width) : minecraft.getWindow().getWidth();
+            int screenH = oldMainTarget != null ? Math.max(1, oldMainTarget.height) : minecraft.getWindow().getHeight();
             Vector3d cameraPos = new Vector3d(
                     event.getCamera().getPosition().x,
                     event.getCamera().getPosition().y,
@@ -726,15 +784,25 @@ public final class PortalRenderHook {
                 return false;
             }
 
-            if (isOuterDepth) {
-                Optional<PortalScreenBounds.Bounds> computed = PortalScreenBounds.compute(
-                        event.getProjectionMatrix(), cameraPos, event.getCamera().rotation(), portal, screenW, screenH);
-                if (computed.isPresent()) {
-                    PortalScreenBounds.Bounds b = computed.get();
-                    if (b.width() > 0 && b.height() > 0 && b.width() <= screenW && b.height() <= screenH) {
-                        lastBounds = b.x() + "," + b.y() + " " + b.width() + "x" + b.height();
-                        lastBoundsRect = b;
-                    }
+            // 有实体黑曜石门框且居中落面时，将绘制与投影窗口贴齐观察者侧门框前沿（nCoord+1.002 / nCoord-0.002），
+            // 消除 0.5 格内壁隧道感；无框纯二维门保持 0.0 位移，虚拟相机与传送仍以对称中轴平面为基准。
+            double surfaceOffset = surfaceOffsetFor(minecraft.level, portal, cameraPos);
+            PortalGeometry surfacePortal = PortalSurfaceRenderer.offsetGeometry(portal, surfaceOffset);
+            PortalScreenBounds.Bounds parentScissor = PortalRenderContext.currentScissorBounds();
+            PortalScreenBounds.Bounds thisBounds = PortalScreenBounds.compute(
+                    event.getProjectionMatrix(), cameraPos, event.getCamera().rotation(),
+                    surfacePortal, screenW, screenH).orElse(null);
+            PortalScreenBounds.Bounds childScissor = PortalScreenBounds.intersect(parentScissor, thisBounds);
+            if (childScissor != null && (childScissor.width() <= 0 || childScissor.height() <= 0)) {
+                return false;
+            }
+
+            if (isOuterDepth && thisBounds != null) {
+                if (thisBounds.width() > 0 && thisBounds.height() > 0
+                        && thisBounds.width() <= screenW && thisBounds.height() <= screenH) {
+                    lastBounds = thisBounds.x() + "," + thisBounds.y() + " "
+                            + thisBounds.width() + "x" + thisBounds.height();
+                    lastBoundsRect = thisBounds;
                 }
             }
 
@@ -844,8 +912,6 @@ public final class PortalRenderHook {
                     probeZndc65 = clipZ(projection, view, renderEye, forward, 65.0);
                 }
 
-                PortalMinecraftAccess minecraftAccess = (PortalMinecraftAccess) minecraft;
-                RenderTarget oldMainTarget = minecraftAccess.aeroportal$getMainRenderTarget();
                 // 按递归深度取独立目标：嵌套门会在本层离屏通道里再开一层，
                 // 共用同一个 FBO 会让内层覆盖外层的画面（默认深度提到 2 后必然发生）。
                 portalFb = PORTAL_FRAME_BUFFER.prepare(oldMainTarget, renderDepth - 1);
@@ -869,7 +935,7 @@ public final class PortalRenderHook {
                 Frustum standardFrustum = new Frustum(view, baseProjection);
                 standardFrustum.prepare(eye.x, eye.y, eye.z);
                 minecraft.levelRenderer.prepareCullFrustum(eye, view, baseProjection);
-                PortalRenderContext.push(portal, mirrorTarget, eye, standardFrustum, baseProjection);
+                PortalRenderContext.push(portal, mirrorTarget, eye, standardFrustum, baseProjection, childScissor);
                 // 显式按虚拟视锥重建离屏区段列表：不依赖 SectionOcclusionGraph 的连通扩散。
                 // 两扇门相距较远时，目标侧区段不在主相机的扩散链上，靠原版那张图一个都收不到。
                 // 收集后立即将完整列表快照存入 SectionListLock，确保 setupRender/renderSectionLayer 期间不被篡改。
@@ -919,10 +985,12 @@ public final class PortalRenderHook {
                 }
             }
 
-            // 相机与主帧缓冲还原后，在真实主视角的 3D 门面四边形上开启深度测试采样离屏 FBO
+            // 相机与主帧缓冲还原后，在真实主视角的 3D 门面四边形上开启深度测试采样离屏 FBO；
+            // 嵌套子门（parentScissor != null）严格裁剪在外层门洞窗口内，防止任何子画面溢出外框。
             if (viewRendered && portalFb != null) {
-                PortalSurfaceRenderer.renderFramebufferQuad(
-                        portal, savedCameraPos, portalFb, fbShader, savedView, savedProjection);
+                final TextureTarget drawnFb = portalFb;
+                withScissor(parentScissor, () -> PortalSurfaceRenderer.renderFramebufferQuad(
+                        portal, savedCameraPos, drawnFb, fbShader, savedView, savedProjection, surfaceOffset));
             }
             return viewRendered;
         } catch (Throwable t) {

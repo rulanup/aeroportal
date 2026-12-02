@@ -22,8 +22,8 @@ import java.util.Locale;
  */
 public final class PortalSectionProbe {
 
-    /** 与 {@code nestedRenderDepth} 的配置上限 4 对齐，多留一格。 */
-    public static final int MAX_DEPTH = 5;
+    /** 与 {@code nestedRenderDepth} 的配置上限 5 对齐，多留一格。 */
+    public static final int MAX_DEPTH = 6;
 
     /** 一个深度的区段读数。{@code -1} 表示该深度还没写过。 */
     public record Slot(int inFrustum, int compiled, int drawableSolid, int drawableAny,

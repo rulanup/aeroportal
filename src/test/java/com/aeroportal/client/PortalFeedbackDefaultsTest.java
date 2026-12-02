@@ -27,10 +27,14 @@ class PortalFeedbackDefaultsTest {
     }
 
     @Test
-    void testNestedRenderDepthDefaultsToThreeAndMinFpsToEight() {
-        // 默认 3 层套娃递归；仅低于 8 FPS（对齐原版 IP）时由自适应控制器逐级降至 1 层。
-        assertEquals(3, AeroPortalsConfig.DEFAULT_NESTED_RENDER_DEPTH,
-                "默认递归深度必须是 3（支持多层门套门）");
+    void testNestedRenderDepthDefaultsToFourAndMinFpsToEight() {
+        // 默认 4 层套娃递归；仅低于 8 FPS（对齐原版 IP）时由自适应控制器逐级降至 1 层。
+        assertEquals(4, AeroPortalsConfig.DEFAULT_NESTED_RENDER_DEPTH,
+                "默认递归深度必须是 4（支持多层门套门）");
+        assertTrue(PortalRenderFrameBuffer.MAX_DEPTH >= 6,
+                "FBO 槽位上限必须覆盖 0..5 配置范围并留余量");
+        assertTrue(PortalSectionProbe.MAX_DEPTH >= 6,
+                "Probe 槽位上限必须覆盖 0..5 配置范围并留余量");
         assertEquals(8, AeroPortalsConfig.DEFAULT_ADAPTIVE_RECURSION_MIN_FPS,
                 "默认自适应降级 FPS 阈值必须是 8（避免 Intel UHD 等 24~30 FPS 环境误触发降级）");
     }

@@ -127,8 +127,8 @@ public final class PortalPointSelection {
         }
         DoorPlane plane = attempt.plane();
         PortalDoorGeometry door = PortalDoorGeometry.fromPlane(dimension, plane);
-        // 从这里开始与门框路径完全合流：记录一扇门 → 提示 → 等另一维度的那一扇 → 潜行确认
-        PortalLinkBuilder.recordDoor(player, stack, state, door);
+        // 自由三点路径无需任何黑曜石框架即可建门；第 1 扇锁定为门 A，第 2 扇直接自动双向配对（含同维）。
+        PortalLinkBuilder.recordFramelessDoor(player.getServer(), player, stack, state, door);
     }
 
     /** 平面锁定两点拉框第 1 步：锁定起点与点击表面法向量。 */
@@ -175,7 +175,7 @@ public final class PortalPointSelection {
         }
         DoorPlane plane = attempt.plane();
         PortalDoorGeometry door = PortalDoorGeometry.fromPlane(dimension, plane);
-        PortalLinkBuilder.recordDoor(player, stack, state, door);
+        PortalLinkBuilder.recordFramelessDoor(player.getServer(), player, stack, state, door);
     }
 
     /** 把失败原因翻译成玩家的操作提示。 */

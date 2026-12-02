@@ -155,10 +155,18 @@ class ObliqueProjectionNearRangeTest {
         assertTrue(zNdc20 >= -1.0f && zNdc20 <= 1.0f + 1e-3f,
                 "修正方向后前方 20 格必须留在可视深度范围内，实测 z_ndc=" + zNdc20);
 
-        // 接近掠射（|C| < 1e-3）或非有限输入：返回 null 跳过斜裁剪
-        assertNull(ObliqueProjection.ensureForwardHalfSpace(new Vector4f(0.9999f, 0.0f, 5.0e-4f, -1.0f)));
-        assertNull(ObliqueProjection.ensureForwardHalfSpace(new Vector4f(0.9999f, 0.0f, -5.0e-4f, -1.0f)));
+        // 大斜角掠射（|C| < 0.18，如实机 |C| ≈ 0.087 ~ 0.095）与（|C| < 0.30 且 D > 0.25）或非有限输入：
+        // 必须返回 null 跳过斜裁剪，避免 zNdc20 爆炸
+        assertNull(ObliqueProjection.ensureForwardHalfSpace(new Vector4f(0.9999f, 0.0f, 0.087f, -0.5f)));
+        assertNull(ObliqueProjection.ensureForwardHalfSpace(new Vector4f(0.9999f, 0.0f, -0.095f, -0.5f)));
+        assertNull(ObliqueProjection.ensureForwardHalfSpace(new Vector4f(0.983f, 0.0f, -0.179f, 0.0f)));
+        assertNull(ObliqueProjection.ensureForwardHalfSpace(new Vector4f(0.975f, 0.0f, -0.22f, 0.30f)));
+        assertNull(ObliqueProjection.ensureForwardHalfSpace(new Vector4f(0.975f, 0.0f, 0.22f, -0.30f)),
+                "翻转符号后变为 C=-0.22, D=+0.30 同样命中次级掠射保护");
         assertNull(ObliqueProjection.ensureForwardHalfSpace(new Vector4f(0.0f, 0.0f, Float.NaN, -1.0f)));
+
+        Vector4f safeOblique = ObliqueProjection.ensureForwardHalfSpace(new Vector4f(0.975f, 0.0f, -0.22f, -0.10f));
+        assertNotNull(safeOblique, "|C|=0.22 >= 0.18 且 D <= 0.25 时仍应允许斜裁剪");
 
         // 双面翻转从背面观察：destinationClipPlane 输出必须始终满足 C < 0
         PortalGeometry rawSrc = new PortalGeometry(new Vector3d(0, 0, 5.5),

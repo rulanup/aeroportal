@@ -125,6 +125,17 @@ public final class PortalSurfaceRenderer {
                                              ShaderInstance shader,
                                              Matrix4f modelView,
                                              Matrix4f projection) {
+        renderFramebufferQuad(geometry, cameraPos, portalFb, shader, modelView, projection,
+                apertureCapOffset(geometry));
+    }
+
+    public static void renderFramebufferQuad(PortalGeometry geometry,
+                                             Vec3 cameraPos,
+                                             RenderTarget portalFb,
+                                             ShaderInstance shader,
+                                             Matrix4f modelView,
+                                             Matrix4f projection,
+                                             double surfaceOffset) {
         if (geometry == null || cameraPos == null || portalFb == null || shader == null
                 || modelView == null || projection == null) {
             return;
@@ -154,21 +165,8 @@ public final class PortalSurfaceRenderer {
             }
             shader.apply();
 
-            // 源侧门框外框裁剪（对照 IP 的 FrontClipping#setupOuterClipping 思路）：
-            // 门面沿法向朝观察者前移到门框前表面内侧 0.01 格，让"越过门平面"的源侧框体
-            // 不再靠深度测试压住门面边缘。因为 FBO 按 gl_FragCoord 采样，前移只改变覆盖与
-            // 深度，不改变画面内容——所以这一改不会让门内景象错位。
-            Vector3d[] corners = quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN,
-                    apertureCapOffset(geometry));
-            Tesselator tesselator = RenderSystem.renderThreadTesselator();
-            BufferBuilder builder = tesselator.begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
-            addRelativeVertex(builder, corners[0], cameraPos);
-            addRelativeVertex(builder, corners[1], cameraPos);
-            addRelativeVertex(builder, corners[2], cameraPos);
-            addRelativeVertex(builder, corners[0], cameraPos);
-            addRelativeVertex(builder, corners[2], cameraPos);
-            addRelativeVertex(builder, corners[3], cameraPos);
-            BufferUploader.draw(builder.buildOrThrow());
+            Vector3d[] corners = quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN, surfaceOffset);
+            emitSolidQuad(corners, cameraPos, 255, 255, 255, 255);
 
             shader.clear();
         } finally {
@@ -178,14 +176,6 @@ public final class PortalSurfaceRenderer {
             GlStateManager._depthMask(true);
             GlStateManager._enableCull();
         }
-    }
-
-    private static void addRelativeVertex(BufferBuilder builder, Vector3d corner, Vec3 cameraPos) {
-        builder.addVertex(
-                        (float) (corner.x - cameraPos.x),
-                        (float) (corner.y - cameraPos.y),
-                        (float) (corner.z - cameraPos.z))
-                .setColor(255, 255, 255, 255);
     }
 
     /**
@@ -248,16 +238,56 @@ public final class PortalSurfaceRenderer {
      * 判定用 {@link PortalRenderDebug#frameHalfThickness}：它只看门面坐标沿法向轴是
      * 半整数还是整数，是纯函数、可单测。
      */
+    /**
+     * 黑曜石框体门面外推微隙（格）：刚好越过 {@code nCoord + 1.0} / {@code nCoord} 外表面，避免 Z-fighting。
+     */
+    public static final double FRAME_FLUSH_EPSILON = 0.002;
+
+    /**
+     * 黑曜石框体居中门面（{@code .500}）对齐观察者侧框体前沿的法向偏移量（{@code 0.502} 格）：
+     * 正侧落到 {@code nCoord + 1.002}，背侧落到 {@code nCoord - 0.002}，彻底消除 0.5 格内壁隧道感。
+     */
+    public static final double FRAME_FLUSH_OFFSET = 0.5 + FRAME_FLUSH_EPSILON;
+
+    /** 近距离穿过门面时保留的最小眼位前隙（格），防止贴脸穿门前渲染四边形越过相机平面被裁剪。 */
+    public static final double MIN_SURFACE_EYE_CLEARANCE = 0.03;
+
+    /**
+     * 计算当前帧观察者看到的门面沿自身法向的贴齐偏移量（格）：
+     * <ul>
+     *   <li>无实体门框（{@code hasPhysicalFrame == false}）或非半格居中门面（{@link PortalRenderDebug#frameHalfThickness} &le; 0）返回 {@code 0.0}，保持纯二维零厚度平面；</li>
+     *   <li>有实体黑曜石/墙体边框且居中落面时返回 {@link #FRAME_FLUSH_OFFSET}（{@code 0.502}），当眼位距离小于 {@code 0.532} 时自动收紧至 {@code observerDistance - 0.03}（下限 {@code 0.0}）。</li>
+     * </ul>
+     */
+    public static double framedSurfaceOffset(PortalGeometry geometry,
+                                             boolean hasPhysicalFrame,
+                                             double observerDistance) {
+        if (geometry == null || !hasPhysicalFrame || !Double.isFinite(observerDistance)
+                || PortalRenderDebug.frameHalfThickness(geometry) <= 0.0) {
+            return 0.0;
+        }
+        double dist = Math.abs(observerDistance);
+        double maxSafeOffset = Math.max(0.0, dist - MIN_SURFACE_EYE_CLEARANCE);
+        return Math.min(FRAME_FLUSH_OFFSET, maxSafeOffset);
+    }
+
+    /**
+     * 返回沿当前 {@code geometry.normal()} 平移 {@code normalOffset} 格后的门面几何；
+     * 偏移量为 0 时原样返回。只改变绘制与投影包围盒平面，不修改底层传送/虚拟相机对称平面。
+     */
+    public static PortalGeometry offsetGeometry(PortalGeometry geometry, double normalOffset) {
+        if (geometry == null || !Double.isFinite(normalOffset) || Math.abs(normalOffset) <= 1.0e-9) {
+            return geometry;
+        }
+        return new PortalGeometry(
+                new Vector3d(geometry.origin()).fma(normalOffset, geometry.normal()),
+                new Vector3d(geometry.axisW()),
+                new Vector3d(geometry.axisH()),
+                geometry.width(),
+                geometry.height());
+    }
+
     public static double apertureCapOffset(PortalGeometry geometry) {
-        // 恒为 0：门面与前移量彻底解耦。
-        //
-        // 曾经这里返回 0.5-ε，想用"把四边形挪到门框前表面"来消除源侧门框的阶梯遮挡
-        // （对照 IP 的 FrontClipping#setupOuterClipping）。实机证明这个几何近似是错的：
-        // 四边形一旦离开门框中轴平面，斜看/俯看时它会**悬空飘出黑曜石边框之外**，
-        // 表现为门洞里一块深色薄片飘在框外。IP 那条路靠的是逐片元的裁剪平面，
-        // 不是把几何推出去；在没有 shader clip plane 的前提下（GL3.2 core 已无 gl_ClipPlane，
-        // 改全部 core shader 又违背轻量架构），正确取舍是**让门面严格贴在中轴平面上**，
-        // 由深度测试正常处理门框遮挡。
         return 0.0;
     }
 
@@ -280,6 +310,14 @@ public final class PortalSurfaceRenderer {
                                       Vec3 cameraPos,
                                       Matrix4f modelView,
                                       Matrix4f projection) {
+        renderVoidQuad(geometry, cameraPos, modelView, projection, 0.0);
+    }
+
+    public static void renderVoidQuad(PortalGeometry geometry,
+                                      Vec3 cameraPos,
+                                      Matrix4f modelView,
+                                      Matrix4f projection,
+                                      double surfaceOffset) {
         if (geometry == null || cameraPos == null || modelView == null || projection == null) {
             return;
         }
@@ -303,16 +341,8 @@ public final class PortalSurfaceRenderer {
             }
             shader.apply();
 
-            Vector3d[] corners = quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN, 0.0);
-            Tesselator tesselator = RenderSystem.renderThreadTesselator();
-            BufferBuilder builder = tesselator.begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
-            addRelativeColoredVertex(builder, corners[0], cameraPos, 0, 0, 0, 255);
-            addRelativeColoredVertex(builder, corners[1], cameraPos, 0, 0, 0, 255);
-            addRelativeColoredVertex(builder, corners[2], cameraPos, 0, 0, 0, 255);
-            addRelativeColoredVertex(builder, corners[0], cameraPos, 0, 0, 0, 255);
-            addRelativeColoredVertex(builder, corners[2], cameraPos, 0, 0, 0, 255);
-            addRelativeColoredVertex(builder, corners[3], cameraPos, 0, 0, 0, 255);
-            BufferUploader.draw(builder.buildOrThrow());
+            Vector3d[] corners = quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN, surfaceOffset);
+            emitSolidQuad(corners, cameraPos, 0, 0, 0, 255);
 
             shader.clear();
         } finally {
@@ -322,6 +352,18 @@ public final class PortalSurfaceRenderer {
             GlStateManager._depthMask(true);
             GlStateManager._enableCull();
         }
+    }
+
+    private static void emitSolidQuad(Vector3d[] corners, Vec3 cameraPos, int r, int g, int b, int a) {
+        Tesselator tesselator = RenderSystem.renderThreadTesselator();
+        BufferBuilder builder = tesselator.begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
+        addRelativeColoredVertex(builder, corners[0], cameraPos, r, g, b, a);
+        addRelativeColoredVertex(builder, corners[1], cameraPos, r, g, b, a);
+        addRelativeColoredVertex(builder, corners[2], cameraPos, r, g, b, a);
+        addRelativeColoredVertex(builder, corners[0], cameraPos, r, g, b, a);
+        addRelativeColoredVertex(builder, corners[2], cameraPos, r, g, b, a);
+        addRelativeColoredVertex(builder, corners[3], cameraPos, r, g, b, a);
+        BufferUploader.draw(builder.buildOrThrow());
     }
 
     private static void addRelativeColoredVertex(BufferBuilder builder, Vector3d corner, Vec3 cameraPos,

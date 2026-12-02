@@ -86,4 +86,20 @@ class PortalScreenBoundsTest {
         PortalGeometry behind = new PortalGeometry(new Vector3d(0, 0, 5), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
         assertTrue(PortalScreenBounds.compute(projection, new Vector3d(), IDENTITY, behind, 100, 100).isEmpty());
     }
+
+    @Test
+    void testIntersectClampsInnerFallbackBoundsInsideOuterPortalOpening() {
+        PortalScreenBounds.Bounds outer = new PortalScreenBounds.Bounds(100, 150, 200, 300);
+        PortalScreenBounds.Bounds overlapping = new PortalScreenBounds.Bounds(180, 100, 180, 260);
+
+        PortalScreenBounds.Bounds clipped = PortalScreenBounds.intersect(outer, overlapping);
+        assertEquals(new PortalScreenBounds.Bounds(180, 150, 120, 210), clipped);
+
+        PortalScreenBounds.Bounds disjoint = new PortalScreenBounds.Bounds(350, 150, 50, 50);
+        PortalScreenBounds.Bounds empty = PortalScreenBounds.intersect(outer, disjoint);
+        assertEquals(0, empty.width());
+
+        assertEquals(outer, PortalScreenBounds.intersect(null, outer));
+        assertEquals(outer, PortalScreenBounds.intersect(outer, null));
+    }
 }
