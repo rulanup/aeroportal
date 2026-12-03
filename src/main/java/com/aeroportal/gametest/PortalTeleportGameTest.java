@@ -5,6 +5,10 @@ import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalTransform;
 import com.aeroportal.teleport.PortalTeleportService;
 import com.aeroportal.net.PortalPredictTeleportPayload;
+import com.aeroportal.net.PortalPredictSweepPayload;
+import com.aeroportal.net.PortalPredictionResultPayload;
+import com.aeroportal.mixin.ServerGamePacketListenerAccessor;
+import com.aeroportal.teleport.PortalPredictionHandshake;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.util.Map;
 import net.neoforged.neoforge.network.registration.NetworkRegistry;
@@ -17,6 +21,7 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.server.level.ClientInformation;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.CommonListenerCookie;
@@ -771,12 +776,601 @@ public class PortalTeleportGameTest {
         });
     }
 
+    /** RED regression: the sweep hits the opening even though the tick endpoint is three blocks behind it. */
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testDetectedHighSpeedPayloadReachesRealServerAdmission(GameTestHelper helper) {
+        assertDetectedPayloadAccepted(helper, 1.0, 0.5, 0.1, 1.0, 0.5, -3.0);
+    }
+
+    /** The aperture belongs to the intersection, not the diagonally overshot endpoint. */
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testDetectedDiagonalPayloadReachesRealServerAdmission(GameTestHelper helper) {
+        assertDetectedPayloadAccepted(helper, 1.0, 0.5, 0.1, 3.2, 0.5, -0.4);
+    }
+
+    /** Exercise the complete detector: a feet point below the sill can still have its torso in the opening. */
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testDetectedBelowSillPayloadReachesRealServerAdmission(GameTestHelper helper) {
+        assertDetectedPayloadAccepted(helper, 1.0, -0.2, 0.2, 1.0, -0.2, -0.2);
+    }
+
+    private static void assertDetectedPayloadAccepted(GameTestHelper helper,
+            double u0, double v0, double d0, double u1, double v1, double d1) {
+        PredictionFixture f = predictionFixture(helper, d0);
+        try {
+            PortalGeometry src = f.link().a().resolve(f.links().frameProvider());
+            PortalGeometry dst = f.link().b().resolve(f.links().frameProvider());
+            Vector3d previous = src.fromLocal(new Vector3d(u0, v0, d0));
+            Vector3d current = src.fromLocal(new Vector3d(u1, v1, d1));
+            f.player().setPos(current.x, current.y, current.z);
+            f.listener().resetPosition();
+            // v2 carries only one endpoint: it cannot prove a swept eye crossing.
+            // v3 preserves the detector's samples and local hit through the real codec.
+            var hit = com.aeroportal.portal.PortalCrossingDetector.detectEyeApertureCrossing(
+                    src, src, previous, current, f.player().getEyeHeight(),
+                    f.player().getBbWidth(), f.player().getBbHeight());
+            helper.assertTrue(hit.isPresent(), "complete client eye detector lost a legal swept crossing");
+            PortalPredictSweepPayload request = prepareSweep(f, 1L, previous, current, new Vector3d(), false);
+            PortalPredictionResultPayload result = submitSweep(f, request);
+            helper.assertTrue(result.status() == PortalPredictionResultPayload.Status.ACCEPTED,
+                    "v3 detector/codec/server path rejected legal sweep: " + result.reason());
+            helper.assertTrue(f.player().getX() > src.origin().x + 24.0,
+                    "detector -> real payload codec -> real server admission rejected legal crossing: hit="
+                            + hit.get().local() + " endpoint=" + src.toLocal(current));
+            helper.assertTrue(f.connection().positionResets() == 0, "accepted crossing sent a vanilla reset");
+            helper.succeed();
+        } finally {
+            f.close();
+        }
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testSweepDefersToExistingVanillaTeleportAndHonorsAckId(GameTestHelper helper) {
+        PredictionFixture f = predictionFixture(helper, 0.3);
+        try {
+            PortalGeometry src = f.link().a().resolve(f.links().frameProvider());
+            Vector3d previous = src.fromLocal(new Vector3d(1.0, 0.0, 0.3));
+            Vector3d current = src.fromLocal(new Vector3d(1.0, 0.0, -0.2));
+            PortalPredictSweepPayload request = prepareSweep(f, 1L, previous, current, new Vector3d(), false);
+            f.listener().teleport(current.x, current.y, current.z, 180.0F, 0.0F);
+            ClientboundPlayerPositionPacket owner = f.connection().lastPositionPacket();
+            PortalPredictionResultPayload result = submitSweep(f, request);
+            helper.assertTrue(result.status() == PortalPredictionResultPayload.Status.DEFERRED
+                            && result.reason() == PortalPredictionResultPayload.Reason.AWAITING,
+                    "pending vanilla owner must defer v3 without overwrite");
+            helper.assertTrue(f.connection().positionResets() == 1, "defer resent or replaced owner's position packet");
+            f.listener().handleAcceptTeleportPacket(new ServerboundAcceptTeleportationPacket(owner.getId() - 1));
+            helper.assertTrue(((ServerGamePacketListenerAccessor) f.listener()).aeroportal$getAwaitingPositionFromClient() != null,
+                    "stale ACK cleared the pending vanilla owner");
+            f.listener().handleAcceptTeleportPacket(new ServerboundAcceptTeleportationPacket(owner.getId()));
+            helper.assertTrue(((ServerGamePacketListenerAccessor) f.listener()).aeroportal$getAwaitingPositionFromClient() == null,
+                    "correct vanilla ACK did not clear its own transaction");
+            helper.assertTrue(f.player().position().distanceToSqr(new Vec3(current.x, current.y, current.z)) < 1.0e-10,
+                    "ACK was redirected to the unaccepted portal exit");
+            helper.succeed();
+        } finally { f.close(); }
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testSweepRejectedClaimRecoversBeforeExitMovement(GameTestHelper helper) {
+        PredictionFixture f = predictionFixture(helper, 0.3);
+        try {
+            PortalGeometry src = f.link().a().resolve(f.links().frameProvider());
+            Vector3d previous = src.fromLocal(new Vector3d(1, 0, 0.3));
+            Vector3d current = src.fromLocal(new Vector3d(1, 0, -0.2));
+            PortalPredictSweepPayload request = prepareSweep(f, 1L, previous, current, new Vector3d(4, 0, 0), false);
+            PortalPredictionResultPayload result = submitSweep(f, request);
+            helper.assertTrue(result.status() == PortalPredictionResultPayload.Status.REJECTED
+                            && result.reason() == PortalPredictionResultPayload.Reason.CLAIM,
+                    "forged claim must be an explicit claim rejection");
+            helper.assertTrue(f.connection().positionResets() == 1, "claim rejection failed to send one authoritative recovery");
+            ClientboundPlayerPositionPacket correction = f.connection().lastPositionPacket();
+            Vector3d exit = PortalTransform.mapPosition(src, f.link().b().resolve(f.links().frameProvider()), current);
+            f.listener().handleMovePlayer(new ServerboundMovePlayerPacket.PosRot(exit.x, exit.y, exit.z, 0, 0, false));
+            helper.assertTrue(f.player().position().distanceToSqr(new Vec3(current.x,current.y,current.z)) < 1.0e-10,
+                    "movement while awaiting recovery escaped to rejected exit");
+            f.listener().handleAcceptTeleportPacket(new ServerboundAcceptTeleportationPacket(correction.getId()));
+            Vec3 next = f.player().position().add(0.03, 0, 0.03);
+            f.listener().handleMovePlayer(new ServerboundMovePlayerPacket.PosRot(next.x,next.y,next.z,180,0,false));
+            helper.assertTrue(f.player().position().distanceToSqr(next) < 1.0e-10,
+                    "movement after correct recovery ACK remained stuck");
+            helper.assertTrue(f.connection().positionResets() == 1, "recovery created another correction loop");
+            helper.succeed();
+        } finally { f.close(); }
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testSweepSmallClaimErrorIsSoftAndTenMovesContinue(GameTestHelper helper) {
+        PredictionFixture f = predictionFixture(helper, 0.3);
+        try {
+            PortalGeometry src = f.link().a().resolve(f.links().frameProvider());
+            PortalGeometry dst = f.link().b().resolve(f.links().frameProvider());
+            Vector3d previous = src.fromLocal(new Vector3d(1,0,0.3));
+            Vector3d current = src.fromLocal(new Vector3d(1,0,-0.2));
+            PortalPredictSweepPayload request = prepareSweep(f, 1L, previous, current, new Vector3d(0.125,0,0), false);
+            Vector3d ownRenderPrevious = new Vector3d(previous).add(0,0,0.02);
+            Vector3d ownEntityPrevious = new Vector3d(previous).add(0,0,0.04);
+            f.player().xo=ownRenderPrevious.x; f.player().yo=ownRenderPrevious.y; f.player().zo=ownRenderPrevious.z;
+            f.player().xOld=ownEntityPrevious.x; f.player().yOld=ownEntityPrevious.y; f.player().zOld=ownEntityPrevious.z;
+            request = new PortalPredictSweepPayload(request.sequence(),request.linkId(),request.sideA(),request.dimension(),
+                    request.previousTime(),request.currentTime(),request.previousFeet(),request.currentFeet(),request.mappingFeet(),
+                    ownRenderPrevious,ownEntityPrevious,request.partialTick(),request.intersectionLocal(),request.claimedExit(),false);
+            PortalPredictionResultPayload result = submitSweep(f, request);
+            helper.assertTrue(result.status() == PortalPredictionResultPayload.Status.ACCEPTED,
+                    "small claim error rejected instead of soft alignment: " + result.reason());
+            helper.assertTrue(result.correction().distance(new Vector3d(-0.125,0,0)) < 1.0e-9,
+                    "small claim result does not carry server-exit minus claim");
+            Vector3d expectedRender = PortalTransform.mapPosition(src,dst,ownRenderPrevious);
+            Vector3d expectedEntity = PortalTransform.mapPosition(src,dst,ownEntityPrevious);
+            helper.assertTrue(new Vector3d(f.player().xo,f.player().yo,f.player().zo).distance(expectedRender) < 1.0e-9,
+                    "server soft used client mapping-current as render-old");
+            helper.assertTrue(new Vector3d(f.player().xOld,f.player().yOld,f.player().zOld).distance(expectedEntity) < 1.0e-9,
+                    "server soft did not preserve its distinct entity-old endpoint");
+            for (int i=0;i<10;i++) {
+                Vec3 next=f.player().position().add(0.02,0,0.02);
+                f.listener().handleMovePlayer(new ServerboundMovePlayerPacket.PosRot(next.x,next.y,next.z,
+                        f.player().getYRot(),f.player().getXRot(),false));
+                helper.assertTrue(f.player().position().distanceToSqr(next)<1.0e-10,
+                        "legal continuous movement packet was rejected at index " + i);
+            }
+            f.listener().tick();
+            helper.assertTrue(f.connection().positionResets()==0, "soft success or legal moves emitted vanilla position reset");
+            helper.succeed();
+        } finally { f.close(); }
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testSweepDuplicateResultDoesNotReapplyAndChangedBodyIsRejected(GameTestHelper helper) {
+        PredictionFixture f=predictionFixture(helper,0.3);
+        try {
+            PortalGeometry src=f.link().a().resolve(f.links().frameProvider());
+            PortalPredictSweepPayload request=prepareSweep(f,1L,
+                    src.fromLocal(new Vector3d(1,0,0.3)),src.fromLocal(new Vector3d(1,0,-0.2)),new Vector3d(),false);
+            PortalPredictionResultPayload first=submitSweep(f,request);
+            helper.assertTrue(first.status()==PortalPredictionResultPayload.Status.ACCEPTED,"first sweep was not accepted");
+            Vec3 next=f.player().position().add(0.04,0,0.04);
+            f.listener().handleMovePlayer(new ServerboundMovePlayerPacket.PosRot(next.x,next.y,next.z,
+                    f.player().getYRot(),f.player().getXRot(),false));
+            PortalPredictionResultPayload duplicate=submitSweep(f,request);
+            helper.assertTrue(duplicate.status()==first.status() && duplicate.reason()==first.reason(),
+                    "duplicate did not return cached result");
+            helper.assertTrue(f.player().position().distanceToSqr(next)<1.0e-10,"duplicate reapplied portal transform");
+            PortalPredictSweepPayload changed=new PortalPredictSweepPayload(request.sequence(),request.linkId(),request.sideA(),
+                    request.dimension(),request.previousTime(),request.currentTime(),request.previousFeet(),request.currentFeet(),
+                    request.mappingFeet(),request.renderPreviousFeet(),request.entityPreviousFeet(),request.partialTick(),
+                    request.intersectionLocal(),request.claimedExit().add(0.1,0,0),false);
+            PortalPredictionResultPayload replay=submitSweep(f,changed);
+            helper.assertTrue(replay.status()==PortalPredictionResultPayload.Status.REJECTED
+                            && replay.reason()==PortalPredictionResultPayload.Reason.REPLAY,"changed duplicate body was not rejected");
+            helper.assertTrue(f.player().position().distanceToSqr(next)<1.0e-10 && f.connection().positionResets()==0,
+                    "changed duplicate body moved or reset already accepted player");
+            helper.succeed();
+        } finally { f.close(); }
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testSweepRecoveryRetryDoesNotRepeatHardTeleport(GameTestHelper helper) {
+        PredictionFixture f=predictionFixture(helper,0.3);
+        try {
+            PortalGeometry src=f.link().a().resolve(f.links().frameProvider());
+            PortalPredictSweepPayload request=prepareSweep(f,1L,
+                    src.fromLocal(new Vector3d(1,0,0.3)),src.fromLocal(new Vector3d(1,0,-0.2)),new Vector3d(4,0,0),false);
+            helper.assertTrue(submitSweep(f,request).status()==PortalPredictionResultPayload.Status.REJECTED,"bad claim accepted");
+            helper.assertTrue(f.connection().positionResets()==1,"initial hard recovery missing");
+            ClientboundPlayerPositionPacket packet=f.connection().lastPositionPacket();
+            f.listener().handleAcceptTeleportPacket(new ServerboundAcceptTeleportationPacket(packet.getId()));
+            PortalPredictSweepPayload recovery=new PortalPredictSweepPayload(request.sequence(),request.linkId(),request.sideA(),
+                    request.dimension(),request.previousTime(),request.currentTime(),request.previousFeet(),request.currentFeet(),
+                    request.mappingFeet(),request.renderPreviousFeet(),request.entityPreviousFeet(),request.partialTick(),
+                    request.intersectionLocal(),request.claimedExit(),true);
+            submitSweep(f,recovery);
+            submitSweep(f,recovery);
+            helper.assertTrue(f.connection().positionResets()==1,"recovery retries emitted repeated hard teleport");
+            helper.succeed();
+        } finally { f.close(); }
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testAcceptedSweepRecoveryQueriesDoNotResetAfterContinuousMovement(GameTestHelper helper) {
+        PredictionFixture f=predictionFixture(helper,.3,32.0);
+        try {
+            PortalGeometry src=f.link().a().resolve(f.links().frameProvider());
+            PortalGeometry dst=f.link().b().resolve(f.links().frameProvider());
+            Vector3d previous=src.fromLocal(new Vector3d(1,0,.3));
+            Vector3d current=src.fromLocal(new Vector3d(1,0,-.2));
+            warmAndAssertClearExit(helper,f,PortalTransform.mapPosition(src,dst,current),"accepted-recovery");
+            PortalPredictSweepPayload request=prepareSweep(f,1L,previous,current,new Vector3d(),false);
+            PortalPredictionResultPayload accepted=submitSweep(f,request);
+            helper.assertTrue(accepted.status()==PortalPredictionResultPayload.Status.ACCEPTED,
+                    "accepted-recovery fixture never reached soft success: "+accepted.reason());
+            PortalPredictSweepPayload query=new PortalPredictSweepPayload(request.sequence(),request.linkId(),request.sideA(),
+                    request.dimension(),request.previousTime(),request.currentTime(),request.previousFeet(),request.currentFeet(),
+                    request.mappingFeet(),request.renderPreviousFeet(),request.entityPreviousFeet(),request.partialTick(),
+                    request.intersectionLocal(),request.claimedExit(),true);
+            for(int i=0;i<4;i++) {
+                Vec3 next=f.player().position().add(.02,0,.02);
+                f.listener().handleMovePlayer(new ServerboundMovePlayerPacket.PosRot(next.x,next.y,next.z,
+                        f.player().getYRot(),f.player().getXRot(),false));
+                helper.assertTrue(f.player().position().distanceToSqr(next)<1.0e-10,"pre-query movement was rejected");
+                PortalPredictionResultPayload cached=submitSweep(f,query);
+                helper.assertTrue(f.connection().positionResets()==0,"accepted recovery query emitted a new vanilla reset");
+                helper.assertTrue(cached.equals(accepted),"accepted recovery query did not replay the original success");
+                helper.assertTrue(f.player().position().distanceToSqr(next)<1.0e-10,"accepted recovery query moved the player");
+            }
+            f.listener().tick();
+            helper.assertTrue(f.connection().positionResets()==0,"accepted recovery query left a correction loop");
+            helper.succeed();
+        } finally { f.close(); }
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testSweepWitnessTimeoutFallsBackOnceAndLateClaimDoesNotRemap(GameTestHelper helper) {
+        // Ground level sits inside the platform floor at the 32-block exit, so the fallback would be
+        // exercising obstruction (that is the blocked-witness case). Lift the pair to clear air.
+        PredictionFixture f=predictionFixture(helper,0.3,32.0);
+        PortalGeometry src=f.link().a().resolve(f.links().frameProvider());
+        Vector3d previous=src.fromLocal(new Vector3d(1,0,0.3));
+        Vector3d current=src.fromLocal(new Vector3d(1,0,-0.2));
+        long observed=f.player().serverLevel().getGameTime();
+        var hit=com.aeroportal.portal.PortalCrossingDetector.detectEyeApertureCrossing(src,src,previous,current,
+                f.player().getEyeHeight(),f.player().getBbWidth(),f.player().getBbHeight()).orElseThrow();
+        PortalPredictSweepPayload delayed=new PortalPredictSweepPayload(1L,f.link().id(),true,
+                f.player().level().dimension().location(),observed,observed+1.0,previous,current,current,
+                previous,previous,1.0,hit.local(),PortalTransform.mapPosition(src,f.link().b().resolve(f.links().frameProvider()),current),false);
+        helper.runAfterDelay(1,()->f.player().setPos(current.x,current.y,current.z));
+        helper.runAfterDelay(12,()->{
+            try {
+                helper.assertTrue(f.connection().positionResets()==1,"negotiated witness timed out without bounded authoritative fallback");
+                Vec3 landed=f.player().position();
+                helper.assertTrue(landed.x>src.origin().x+24.0,"witness fallback did not reach real exit");
+                ClientboundPlayerPositionPacket correction=f.connection().lastPositionPacket();
+                f.listener().handleAcceptTeleportPacket(new ServerboundAcceptTeleportationPacket(correction.getId()));
+                PortalPredictionResultPayload late=submitSweep(f,delayed);
+                helper.assertTrue(late.status()==PortalPredictionResultPayload.Status.RECOVERED
+                                || late.reason()==PortalPredictionResultPayload.Reason.STALE,
+                        "late declaration was not classified as already recovered/stale");
+                helper.assertTrue(f.player().position().distanceToSqr(landed)<1.0e-10
+                                && f.connection().positionResets()==1,"late declaration applied crossing twice");
+                helper.succeed();
+            } finally { f.close(); }
+        });
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testBlockedSweepWitnessRecoversSourceOnceAndConsumesLateClaim(GameTestHelper helper) {
+        PredictionFixture f=predictionFixture(helper,.3,48.0);
+        ServerLevel level=f.player().serverLevel();
+        Map<BlockPos,net.minecraft.world.level.block.state.BlockState> savedBlocks=new java.util.HashMap<>();
+        try {
+            PortalGeometry src=f.link().a().resolve(f.links().frameProvider());
+            PortalGeometry dst=f.link().b().resolve(f.links().frameProvider());
+            Vector3d previous=src.fromLocal(new Vector3d(1,0,.3));
+            Vector3d current=src.fromLocal(new Vector3d(1,0,-.2));
+            Vector3d target=PortalTransform.mapPosition(src,dst,current);
+            warmAndAssertClearExit(helper,f,target,"blocked-witness before obstacle");
+            int targetY=(int)Math.floor(target.y),targetZ=(int)Math.floor(target.z);
+            double half=f.player().getBbWidth()*.5;
+            for(int x=(int)Math.floor(target.x-half);x<=Math.floor(target.x+half);x++) {
+                for(int y=targetY;y<targetY+2;y++) {
+                    BlockPos block=new BlockPos(x,y,targetZ);
+                    savedBlocks.put(block,level.getBlockState(block));
+                    level.setBlockAndUpdate(block,Blocks.STONE.defaultBlockState());
+                }
+            }
+            helper.assertTrue(!level.noCollision(f.player(),f.player().getBoundingBox().move(
+                    target.x-f.player().getX(),target.y-f.player().getY(),target.z-f.player().getZ())),
+                    "controlled witness obstacle did not occupy the mapped box");
+            long observed=level.getGameTime();
+            var hit=com.aeroportal.portal.PortalCrossingDetector.detectEyeApertureCrossing(src,src,previous,current,
+                    f.player().getEyeHeight(),f.player().getBbWidth(),f.player().getBbHeight()).orElseThrow();
+            PortalPredictSweepPayload late=new PortalPredictSweepPayload(1L,f.link().id(),true,level.dimension().location(),
+                    observed,observed+1,previous,current,current,previous,previous,1.0,hit.local(),target,false);
+            f.player().setDeltaMovement(Vec3.ZERO);
+            helper.runAfterDelay(1,()->f.player().setPos(current.x,current.y,current.z));
+            helper.runAfterDelay(12,()->{
+                try {
+                    helper.assertTrue(f.connection().positionResets()==1,"blocked real witness vanished without a bounded recovery");
+                    Vec3 source=f.player().position();
+                    helper.assertTrue(source.distanceToSqr(new Vec3(current.x,current.y,current.z))<1.0e-10,
+                            "blocked witness forced the player into or through its exit obstacle");
+                    ClientboundPlayerPositionPacket correction=f.connection().lastPositionPacket();
+                    f.listener().handleAcceptTeleportPacket(new ServerboundAcceptTeleportationPacket(correction.getId()));
+                    PortalPredictionResultPayload consumed=submitSweep(f,late);
+                    helper.assertTrue(consumed.status()==PortalPredictionResultPayload.Status.RECOVERED
+                                    || consumed.reason()==PortalPredictionResultPayload.Reason.STALE,
+                            "blocked witness did not expose a consumed recovery terminal result");
+                    submitSweep(f,late);
+                    helper.assertTrue(f.connection().positionResets()==1 && f.player().position().distanceToSqr(source)<1.0e-10,
+                            "late blocked declaration repeated recovery or remapped the player");
+                    helper.succeed();
+                } finally {
+                    try { savedBlocks.forEach(level::setBlockAndUpdate); }
+                    finally { f.close(); }
+                }
+            });
+        } catch(RuntimeException|Error failure) {
+            try { savedBlocks.forEach(level::setBlockAndUpdate); }
+            finally { f.close(); }
+            throw failure;
+        }
+    }
+
+    private static PortalPredictSweepPayload prepareSweep(PredictionFixture f,long sequence,Vector3d previous,
+            Vector3d current,Vector3d claimOffset,boolean recovery) {
+        PortalGeometry src=f.link().a().resolve(f.links().frameProvider());
+        PortalGeometry dst=f.link().b().resolve(f.links().frameProvider());
+        var hit=com.aeroportal.portal.PortalCrossingDetector.detectEyeApertureCrossing(src,src,previous,current,
+                f.player().getEyeHeight(),f.player().getBbWidth(),f.player().getBbHeight()).orElseThrow();
+        f.player().setPos(current.x,current.y,current.z);
+        f.player().xo=previous.x; f.player().yo=previous.y; f.player().zo=previous.z;
+        f.player().xOld=previous.x; f.player().yOld=previous.y; f.player().zOld=previous.z;
+        f.listener().resetPosition();
+        double now=f.player().serverLevel().getGameTime();
+        return new PortalPredictSweepPayload(sequence,f.link().id(),true,f.player().level().dimension().location(),
+                now-1.0,now,previous,current,current,previous,previous,1.0,hit.local(),
+                PortalTransform.mapPosition(src,dst,current).add(claimOffset),recovery);
+    }
+
+    private static PortalPredictionResultPayload submitSweep(PredictionFixture f,PortalPredictSweepPayload request) {
+        io.netty.buffer.ByteBuf bytes=io.netty.buffer.Unpooled.buffer();
+        try {
+            PortalPredictSweepPayload.STREAM_CODEC.encode(bytes,request);
+            PortalPredictSweepPayload received=PortalPredictSweepPayload.STREAM_CODEC.decode(bytes);
+            if(bytes.isReadable())throw new IllegalStateException("sweep decoder left unread bytes");
+            return PortalTeleportService.instance().handleClientSweep(f.player(),received);
+        } finally { bytes.release(); }
+    }
+
+    /** Drive the production scan, including its actual saved sample state, without advancing the world. */
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testServiceMovingPlaneSampleRetainsPositionPoseAndTimeTogether(GameTestHelper helper) {
+        assertAtomicServerScan(helper,false);
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testServiceCooldownAdvancesCompleteSampleBeforeRearming(GameTestHelper helper) {
+        assertAtomicServerScan(helper,true);
+    }
+
+    private static void assertAtomicServerScan(GameTestHelper helper,boolean cooldownCase) {
+        PredictionFixture f=predictionFixture(helper,0.3);
+        PortalTeleportService original=PortalTeleportService.instance();
+        ServerLevel clock=f.player().server.overworld();
+        long savedTime=clock.getGameTime();
+        UUID moving=UUID.randomUUID();
+        PortalGeometry originalDoor=f.link().a().resolve(f.links().frameProvider());
+        PortalEndpoint source=PortalEndpoint.onSubLevel(moving,originalDoor.origin(),AXIS_W,AXIS_H,WIDTH,HEIGHT);
+        PortalLink link=new PortalLink(UUID.randomUUID(),source,f.link().b(),f.player().level().dimension(),f.player().level().dimension());
+        Pose[] pose={Pose.IDENTITY};
+        PortalFrameProvider provider=space -> space instanceof FrameSpace.SubLevel sub && sub.id().equals(moving)
+                ? java.util.Optional.of(pose[0]) : java.util.Optional.of(Pose.IDENTITY);
+        PortalLinkManager manager=new PortalLinkManager(f.player().server,provider);
+        com.aeroportal.teleport.TeleportCooldown cooldown=new com.aeroportal.teleport.TeleportCooldown(2);
+        try {
+            PortalTeleportService service=new PortalTeleportService(manager,cooldown);
+            // No service registration and no tick/event dispatch occurs in this synchronous callback.
+            restorePredictionService(original);
+            long start=savedTime-3;
+            setFixtureGameTime(clock,start);
+            f.player().setPos(originalDoor.origin().x+1,originalDoor.origin().y+.5,originalDoor.origin().z+.3);
+            helper.assertTrue(scanCandidate(service,f,link)==null,"first observation invented a crossing");
+            if(cooldownCase)cooldown.record(f.player().getUUID(),start);
+            pose[0]=new Pose(new Vector3d(0,0,-1),new org.joml.Quaterniond());
+            setFixtureGameTime(clock,start+1);
+            f.player().setPos(originalDoor.origin().x+1,originalDoor.origin().y+.5,
+                    originalDoor.origin().z-1-(cooldownCase?.3:0));
+            helper.assertTrue(scanCandidate(service,f,link)==null,"disabled/plane observation invented a crossing");
+            pose[0]=new Pose(new Vector3d(0,0,-2),new org.joml.Quaterniond());
+            setFixtureGameTime(clock,start+2);
+            f.player().setPos(originalDoor.origin().x+1,originalDoor.origin().y+.5,
+                    originalDoor.origin().z-2-(cooldownCase?.3:.2));
+            Object candidate=scanCandidate(service,f,link);
+            if(cooldownCase) {
+                helper.assertTrue(candidate==null,"cooldown reused stale feet with a newer moving-door pose");
+                setFixtureGameTime(clock,start+3);
+                f.player().setPos(originalDoor.origin().x+1,originalDoor.origin().y+.5,originalDoor.origin().z-1.7);
+                helper.assertTrue(scanCandidate(service,f,link)!=null,"complete disabled observation did not rearm a real next crossing");
+            } else {
+                helper.assertTrue(candidate!=null,"plane sample swallowed the next legal crossing");
+                double t=((Number)predictionRecordValue(candidate,"t")).doubleValue();
+                // Two endpoint distances are subtracted at world coordinates around 1e7.
+                // Propagate their coordinate ULPs through t=d0/(d0-d1), whose total depth is .3+.2.
+                double coordinateUlp=Math.ulp(Math.max(Math.abs(originalDoor.origin().z),Math.abs(f.player().getZ())));
+                double tTolerance=4.0*coordinateUlp/(.3+.2);
+                helper.assertTrue(Math.abs(t-.6)<=tTolerance,
+                        "source position and pose were taken from different observations; expected t=.6 got "+t
+                                +" (coordinate-ULP tolerance "+tTolerance+")");
+            }
+            helper.succeed();
+        } finally {
+            try { setFixtureGameTime(clock,savedTime); }
+            finally { restorePredictionService(original); f.close(); }
+        }
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testServiceExitHysteresisRetainsReturnSweepAndCancelsBackout(GameTestHelper helper) {
+        assertHysteresisReturnScan(helper,false);
+        assertHysteresisReturnScan(helper,true);
+        helper.succeed();
+    }
+
+    private static void assertHysteresisReturnScan(GameTestHelper helper,boolean backOut) {
+        PredictionFixture f=predictionFixture(helper,.3,32.0);
+        PortalTeleportService original=PortalTeleportService.instance();
+        ServerLevel clock=f.player().server.overworld();
+        long savedTime=clock.getGameTime();
+        com.aeroportal.teleport.TeleportCooldown cooldown=new com.aeroportal.teleport.TeleportCooldown(0);
+        try {
+            PortalTeleportService service=new PortalTeleportService(f.links(),cooldown);
+            restorePredictionService(original);
+            PortalGeometry source=f.link().a().resolve(f.links().frameProvider());
+            long start=savedTime-com.aeroportal.teleport.TeleportCooldown.HYSTERESIS_MAX_TICKS;
+            recordServiceExit(service,f.player(),source,1.0,start);
+            setFixtureGameTime(clock,start);
+            f.player().setPos(source.origin().x+1,source.origin().y+.5,source.origin().z+.3);
+            helper.assertTrue(scanCandidate(service,f,f.link())==null,"first locked observation invented a return");
+            for(int tick=1;tick<com.aeroportal.teleport.TeleportCooldown.HYSTERESIS_MAX_TICKS;tick++) {
+                setFixtureGameTime(clock,start+tick);
+                double distance=backOut && tick>=2?.3:-.2;
+                f.player().setPos(source.origin().x+1,source.origin().y+.5,source.origin().z+distance);
+                helper.assertTrue(scanCandidate(service,f,f.link())==null,"exit hysteresis allowed early return");
+            }
+            setFixtureGameTime(clock,savedTime);
+            Object candidate=scanCandidate(service,f,f.link());
+            if(backOut) {
+                helper.assertTrue(candidate==null,"return witness survived backing out to the exit side");
+            } else {
+                helper.assertTrue(candidate!=null,"complete disabled samples swallowed a real return during exit hysteresis");
+                double t=((Number)predictionRecordValue(candidate,"t")).doubleValue();
+                double tolerance=4.0*Math.ulp(Math.max(1.0,Math.abs(source.origin().z)))/(.3+.2);
+                helper.assertTrue(Math.abs(t-.6)<=tolerance,"deferred return lost its actual crossing endpoints/time");
+                setFixtureGameTime(clock,savedTime+1);
+                helper.assertTrue(scanCandidate(service,f,f.link())==null,"return witness was consumed more than once");
+            }
+        } finally {
+            try { setFixtureGameTime(clock,savedTime); }
+            finally { restorePredictionService(original); f.close(); }
+        }
+    }
+
+    /** Rotating logical poses plus one tick of latency make old client/server endpoints measurably different. */
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testDelayedRotatingSweepUsesCanonicalPhaseAndOwnOldEndpointTimes(GameTestHelper helper) {
+        PredictionFixture f=predictionFixture(helper,.3,32.0);
+        PortalTeleportService original=PortalTeleportService.instance();
+        PortalLink dynamic=null;
+        try {
+            ServerLevel level=f.player().serverLevel();
+            long now=level.getGameTime();
+            PortalGeometry src=f.link().a().resolve(f.links().frameProvider());
+            Vector3d b=new Vector3d(src.origin()).add(32,4,0);
+            UUID ship=UUID.randomUUID();
+            PortalEndpoint destination=PortalEndpoint.onSubLevel(ship,new Vector3d(),AXIS_W,AXIS_H,WIDTH,HEIGHT);
+            Pose oldPose=new Pose(b,new org.joml.Quaterniond());
+            Pose samplePose=new Pose(b,new org.joml.Quaterniond().rotationY(Math.PI*.5));
+            Pose receivePose=new Pose(b,new org.joml.Quaterniond().rotationY(Math.PI));
+            PortalFrameProvider oldProvider=space->space instanceof FrameSpace.SubLevel
+                    ?java.util.Optional.of(oldPose):java.util.Optional.of(Pose.IDENTITY);
+            PortalFrameProvider sampleProvider=space->space instanceof FrameSpace.SubLevel
+                    ?java.util.Optional.of(samplePose):java.util.Optional.of(Pose.IDENTITY);
+            PortalFrameProvider receiveProvider=space->space instanceof FrameSpace.SubLevel
+                    ?java.util.Optional.of(receivePose):java.util.Optional.of(Pose.IDENTITY);
+            PortalLinkManager manager=new PortalLinkManager(f.player().server,receiveProvider);
+            dynamic=manager.create(f.link().a(),destination,level.dimension(),level.dimension());
+            PortalTeleportService service=new PortalTeleportService(manager,new com.aeroportal.teleport.TeleportCooldown(10));
+            restorePredictionService(original);
+            com.aeroportal.teleport.PortalPoseHistory history=servicePoseHistory(service);
+            history.remember(dynamic,now-2,oldProvider);
+            history.remember(dynamic,now-1,sampleProvider);
+            history.remember(dynamic,now,receiveProvider);
+            Vector3d previous=src.fromLocal(new Vector3d(.8,.5,.3));
+            Vector3d mapping=src.fromLocal(new Vector3d(1,.5,-1.8));
+            Vector3d visual=src.fromLocal(new Vector3d(.85,.5,-.225));
+            Vector3d ownRender=src.fromLocal(new Vector3d(1.8,.5,.3));
+            Vector3d ownEntity=src.fromLocal(new Vector3d(1.7,.5,.4));
+            Vector3d expectedExit=new Vector3d(b).add(.675,.5,-1.675);
+            Vector3d expectedRender=new Vector3d(b).add(-1.425,.5,-.875);
+            Vector3d expectedEntity=new Vector3d(b).add(-1.525,.5,-.975);
+            f.player().setPos(mapping.x,mapping.y,mapping.z);
+            f.player().xo=ownRender.x;f.player().yo=ownRender.y;f.player().zo=ownRender.z;
+            f.player().xOld=ownEntity.x;f.player().yOld=ownEntity.y;f.player().zOld=ownEntity.z;
+            f.listener().resetPosition();
+            // Warm the actual rotating targets, including the old implementation's different target.
+            // Both must be collision-free so the old production reaches CLAIM rather than a fixture failure.
+            warmAndAssertClearExit(helper,f,expectedExit,"canonical rotating-phase");
+            warmAndAssertClearExit(helper,f,new Vector3d(b).add(1.425,.5,-.925),"old-production rotating-phase");
+            var hit=com.aeroportal.portal.PortalCrossingDetector.detectEyeApertureCrossing(src,src,previous,visual,
+                    f.player().getEyeHeight(),f.player().getBbWidth(),f.player().getBbHeight()).orElseThrow();
+            PortalPredictSweepPayload sent=new PortalPredictSweepPayload(1L,dynamic.id(),true,level.dimension().location(),
+                    now-1+.1,now-1+.25,previous,visual,mapping,previous,previous,.25,hit.local(),expectedExit,false);
+            io.netty.buffer.ByteBuf bytes=io.netty.buffer.Unpooled.buffer();
+            PortalPredictionResultPayload result;
+            try {
+                PortalPredictSweepPayload.STREAM_CODEC.encode(bytes,sent);
+                result=service.handleClientSweep(f.player(),PortalPredictSweepPayload.STREAM_CODEC.decode(bytes));
+            } finally { bytes.release(); }
+            helper.assertTrue(result.status()==PortalPredictionResultPayload.Status.ACCEPTED,
+                    "canonical rotating sweep with different old endpoints was rejected: "+result.reason());
+            helper.assertTrue(f.player().position().distanceToSqr(new Vec3(expectedExit.x,expectedExit.y,expectedExit.z))<1.0e-16,
+                    "authority recomputed current with its different old point instead of canonical client phase");
+            helper.assertTrue(new Vector3d(f.player().xo,f.player().yo,f.player().zo).distance(expectedRender)<1.0e-8,
+                    "server own render-old was replaced by client old or mapped with wrong logical tick");
+            helper.assertTrue(new Vector3d(f.player().xOld,f.player().yOld,f.player().zOld).distance(expectedEntity)<1.0e-8,
+                    "server own entity-old was replaced or lost its distinct endpoint/time");
+            helper.assertTrue(f.connection().positionResets()==0,"valid delayed rotating sweep emitted a hard reset");
+            helper.succeed();
+        } finally {
+            restorePredictionService(original);
+            if(dynamic!=null)f.links().remove(dynamic.id());
+            f.close();
+        }
+    }
+
+    private static void warmAndAssertClearExit(GameTestHelper helper,PredictionFixture f,Vector3d feet,String label) {
+        ServerLevel level=f.player().serverLevel();
+        double halfWidth=f.player().getBbWidth()*.5;
+        // Collision queries can touch a neighbouring chunk even when the centre is already loaded.
+        for(double dx:new double[]{-halfWidth,halfWidth}) {
+            for(double dz:new double[]{-halfWidth,halfWidth}) {
+                level.getChunk(BlockPos.containing(feet.x+dx,feet.y,feet.z+dz));
+            }
+        }
+        helper.assertTrue(level.hasChunkAt(BlockPos.containing(feet.x,feet.y,feet.z))
+                        && level.noCollision(f.player(),f.player().getBoundingBox().move(
+                                feet.x-f.player().getX(),feet.y-f.player().getY(),feet.z-f.player().getZ())),
+                label+" fixture exit must be loaded and clear before admission at "+feet);
+    }
+
+    private static void recordServiceExit(PortalTeleportService service,Entity entity,PortalGeometry geometry,double sign,long tick) {
+        try {
+            java.lang.reflect.Method method=PortalTeleportService.class.getDeclaredMethod("recordCooldown",
+                    Entity.class,PortalGeometry.class,double.class,long.class);
+            method.setAccessible(true);method.invoke(service,entity,geometry,sign,tick);
+        } catch(ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+    }
+
+    private static void restorePredictionService(PortalTeleportService service) {
+        try {
+            java.lang.reflect.Field field=PortalTeleportService.class.getDeclaredField("instance");
+            field.setAccessible(true);field.set(null,service);
+        } catch(ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+    }
+    private static void setFixtureGameTime(ServerLevel level,long time) {
+        try {
+            java.lang.reflect.Field field=ServerLevel.class.getDeclaredField("serverLevelData");
+            field.setAccessible(true);
+            net.minecraft.world.level.storage.ServerLevelData data=(net.minecraft.world.level.storage.ServerLevelData)field.get(level);
+            data.setGameTime(time);
+        } catch(ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+    }
+    private static Object scanCandidate(PortalTeleportService service,PredictionFixture f,PortalLink link) {
+        try {
+            java.lang.reflect.Method method=PortalTeleportService.class.getDeclaredMethod("handleSide",
+                    MinecraftServer.class,PortalLink.class,boolean.class,Map.class);
+            method.setAccessible(true);
+            Map<UUID,Object> pending=new java.util.HashMap<>();
+            method.invoke(service,f.player().server,link,true,pending);
+            return pending.get(f.player().getUUID());
+        } catch(ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+    }
+    private static com.aeroportal.teleport.PortalPoseHistory servicePoseHistory(PortalTeleportService service) {
+        try {
+            java.lang.reflect.Field field=PortalTeleportService.class.getDeclaredField("poseHistory");
+            field.setAccessible(true);return (com.aeroportal.teleport.PortalPoseHistory)field.get(service);
+        } catch(ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+    }
+
     private static PredictionFixture predictionFixture(GameTestHelper helper, double initialDistance) {
+        return predictionFixture(helper,initialDistance,0.0);
+    }
+
+    private static PredictionFixture predictionFixture(GameTestHelper helper, double initialDistance, double yOffset) {
         ServerLevel level = helper.getLevel();
         MinecraftServer server = level.getServer();
         PortalLinkManager links = AeroPortals.links();
         BlockPos base = helper.absolutePos(new BlockPos(1, 1, 1));
-        Vector3d a = new Vector3d(base.getX(), base.getY(), base.getZ());
+        Vector3d a = new Vector3d(base.getX(), base.getY()+yOffset, base.getZ());
         Vector3d b = new Vector3d(a).add(32.0, 0.0, 0.0);
         PortalLink link = links.create(PortalEndpoint.world(a, AXIS_W, AXIS_H, WIDTH, HEIGHT),
                 PortalEndpoint.world(b, AXIS_W, AXIS_H, WIDTH, HEIGHT), level.dimension(), level.dimension());
@@ -919,6 +1513,11 @@ public class PortalTeleportGameTest {
 
         private long positionResets() {
             return packets.stream().filter(ClientboundPlayerPositionPacket.class::isInstance).count();
+        }
+
+        private ClientboundPlayerPositionPacket lastPositionPacket() {
+            return packets.stream().filter(ClientboundPlayerPositionPacket.class::isInstance)
+                    .map(ClientboundPlayerPositionPacket.class::cast).reduce((a,b)->b).orElseThrow();
         }
     }
 }

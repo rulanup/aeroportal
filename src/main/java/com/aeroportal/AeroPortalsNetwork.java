@@ -13,6 +13,8 @@ import com.aeroportal.net.PortalTerrainPayload;
 import com.aeroportal.client.RemoteTerrainCache;
 import com.aeroportal.net.PortalLinkSyncPayload;
 import com.aeroportal.net.PortalPredictTeleportPayload;
+import com.aeroportal.net.PortalPredictSweepPayload;
+import com.aeroportal.net.PortalPredictionResultPayload;
 import com.aeroportal.teleport.PortalTeleportService;
 import java.util.UUID;
 import com.aeroportal.net.PortalViewSubscribePayload;
@@ -86,6 +88,21 @@ public final class AeroPortalsNetwork {
         // Version 2 is isolated to prediction: older peers do not negotiate this codec and retain
         // the server-authoritative crossing path. PayloadRegistrar defaults handlers to MAIN;
         // its MainThreadPayloadHandler runs enqueueWork inline when already on the server thread.
+        PayloadRegistrar sweepRegistrar = event.registrar("3").optional();
+        sweepRegistrar.playToServer(PortalPredictSweepPayload.TYPE, PortalPredictSweepPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof ServerPlayer player) {
+                        PortalTeleportService service = PortalTeleportService.instance();
+                        if (service != null && player.connection.hasChannel(PortalPredictionResultPayload.TYPE)) {
+                            PortalPredictionResultPayload result = service.handleClientSweep(player,payload);
+                            PacketDistributor.sendToPlayer(player,result);
+                        }
+                    }
+                }));
+        sweepRegistrar.playToClient(PortalPredictionResultPayload.TYPE, PortalPredictionResultPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() ->
+                        com.aeroportal.client.ClientPortalTeleportPrediction.acceptPredictionResult(payload)));
+
         PayloadRegistrar predictionRegistrar = event.registrar("2").optional();
         predictionRegistrar.playToServer(PortalPredictTeleportPayload.TYPE, PortalPredictTeleportPayload.STREAM_CODEC,
                 (payload, context) -> {
@@ -151,6 +168,11 @@ public final class AeroPortalsNetwork {
                 sequence, linkId, sideA,
                 feetBefore.x, feetBefore.y, feetBefore.z,
                 claimedExit.x, claimedExit.y, claimedExit.z));
+    }
+
+    /** Explicitly negotiated v3: v2 keeps its original 73-byte wire layout. */
+    public static void sendSweep(PortalPredictSweepPayload payload) {
+        PacketDistributor.sendToServer(payload);
     }
 
     /** 发送连接器双模式建门与空中撤销包（仅客户端调用）。 */

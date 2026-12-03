@@ -140,7 +140,7 @@ public final class PortalCrossingDetector {
     public static Optional<Crossing> detectApertureCrossing(PortalGeometry portal, Vector3d previous,
                                                             Vector3d current, double entityWidth,
                                                             double entityHeight) {
-        Optional<Crossing> hit = detectApertureCrossing(portal, previous, current);
+        Optional<Crossing> hit = intersectAperture(portal, previous, current, entityHeight);
         if (hit.isEmpty() || !isInsidePlayerAperture(portal, hit.get().local(), entityWidth, entityHeight)) {
             return Optional.empty();
         }
@@ -291,6 +291,11 @@ public final class PortalCrossingDetector {
      * 只有一份实现，两条路径不可能判出不同结论（除了坐标系本身带来的差别）。
      */
     private static Optional<Crossing> intersect(PortalGeometry portal, Vector3d previous, Vector3d current) {
+        return intersect(portal, previous, current, 0.0);
+    }
+
+    private static Optional<Crossing> intersect(PortalGeometry portal, Vector3d previous, Vector3d current,
+                                                double bodyHeight) {
         double d0 = portal.signedDistance(previous);
         double d1 = portal.signedDistance(current);
 
@@ -307,14 +312,26 @@ public final class PortalCrossingDetector {
 
         Vector3d hit = new Vector3d(previous).lerp(current, t);
         Vector3d local = portal.toLocal(hit);
-        if (!portal.containsLocal(local.x, local.y)) {
+        // A sized sweep is a feet trajectory. Apply the torso aperture here, before
+        // the point-only rectangle can discard a feet point just below the sill.
+        double centerY = local.y + (Double.isFinite(bodyHeight) && bodyHeight > 0.0 ? bodyHeight * 0.5 : 0.0);
+        if (!portal.containsLocal(local.x, centerY)) {
             return Optional.empty();
         }
         return Optional.of(new Crossing(hit, local, t));
     }
 
     private static Optional<Crossing> intersectAperture(PortalGeometry portal, Vector3d previous, Vector3d current) {
-        Optional<Crossing> base = intersect(portal, previous, current);
+        return intersectAperture(portal, previous, current, 0.0);
+    }
+
+    private static Optional<Crossing> intersectAperture(PortalGeometry portal, Vector3d previous, Vector3d current,
+                                                       double bodyHeight) {
+        return filterApertureMotion(portal,previous,current,intersect(portal,previous,current,bodyHeight));
+    }
+
+    private static Optional<Crossing> filterApertureMotion(PortalGeometry portal, Vector3d previous,
+                                                            Vector3d current, Optional<Crossing> base) {
         if (base.isEmpty()) {
             return Optional.empty();
         }
@@ -361,6 +378,22 @@ public final class PortalCrossingDetector {
      * 真要容错非单位姿态，该在 {@link Pose} 那一层统一修，而不是在这里只修一半 ——
      * 单侧归一化会把「正变换放大 |q|²」变成「净放大 |q|²」，看起来像好了，实际只是换了个错法。
      */
+    /** Visual swap uses interpolated eyes; body aperture uses the corresponding interpolated feet. */
+    public static Optional<Crossing> detectEyeApertureCrossing(PortalGeometry previousDoor, PortalGeometry currentDoor,
+            Vector3d previousFeet, Vector3d currentFeet, double eyeHeight, double width, double height) {
+        Vector3d p0=previousDoor.toLocal(new Vector3d(previousFeet).add(0,eyeHeight,0));
+        Vector3d p1=currentDoor.toLocal(new Vector3d(currentFeet).add(0,eyeHeight,0));
+        if(!Double.isFinite(p0.z)||!Double.isFinite(p1.z)||p0.z*p1.z>=0.0)return Optional.empty();
+        double t=p0.z/(p0.z-p1.z);
+        Vector3d eye=new Vector3d(p0).lerp(p1,t);
+        PortalGeometry localDoor=new PortalGeometry(new Vector3d(),new Vector3d(1,0,0),new Vector3d(0,1,0),
+                currentDoor.width(),currentDoor.height());
+        Vector3d feet=new Vector3d(previousDoor.toLocal(previousFeet)).lerp(currentDoor.toLocal(currentFeet),t);
+        if(!isInsidePlayerAperture(localDoor,feet,width,height))return Optional.empty();
+        var hit=filterApertureMotion(localDoor,p0,p1,Optional.of(new Crossing(new Vector3d(eye),new Vector3d(eye),t)));
+        return hit.map(h->new Crossing(currentDoor.fromLocal(eye),new Vector3d(eye),t));
+    }
+
     private static Vector3d intoFrame(Pose frame, Vector3d world) {
         Quaterniond inverse = new Quaterniond(frame.rotation()).conjugate();
         return inverse.transform(new Vector3d(world).sub(frame.position()));

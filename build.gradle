@@ -125,6 +125,25 @@ neoForge {
         }
         gameTestServer {
             type = "gameTestServer"
+            // 诊断开关：./gradlew runGameTestServer -PtraversalDiagnostics 打开传送/渲染事件时间线。
+            if (project.hasProperty('traversalDiagnostics')) {
+                jvmArguments.add('-Daeroportal.traversalDiagnostics=true')
+            }
+        }
+        // Explicit opt-in developer runs; all output stays separate from run/ and player installations.
+        traversalClient {
+            client()
+            gameDirectory = project.file(project.findProperty('traversalClientDir') ?: 'run-traversal/client')
+            jvmArguments.addAll('-Xms256m', '-Xmx2G', '-Daeroportal.traversalHarness=true')
+            programArguments.addAll('--quickPlayMultiplayer',
+                    (project.findProperty('traversalAddress') ?: '127.0.0.1:25573').toString())
+        }
+        traversalServer {
+            server()
+            gameDirectory = project.file(project.findProperty('traversalServerDir') ?: 'run-traversal/server')
+            jvmArguments.addAll('-Xms256m', '-Xmx2G', '-Daeroportal.traversalHarness=true')
+            programArguments.addAll('--nogui', '--port',
+                    (project.findProperty('traversalPort') ?: '25572').toString())
         }
     }
     mods {
@@ -164,4 +183,19 @@ jar {
                 "Implementation-Timestamp": new Date().format("yyyy-MM-dd'T'HH:mm:ssZ")
         ])
     }
+}
+// The existing installSableMod targets run/mods only. Traversal runs require their own explicit copies.
+if (project.hasProperty('sableMod')) {
+    tasks.register('installTraversalClientSable', Copy) {
+        dependsOn 'fetchSable'
+        from sableJar
+        into project.file(project.findProperty('traversalClientDir') ?: 'run-traversal/client').toPath().resolve('mods').toFile()
+    }
+    tasks.register('installTraversalServerSable', Copy) {
+        dependsOn 'fetchSable'
+        from sableJar
+        into project.file(project.findProperty('traversalServerDir') ?: 'run-traversal/server').toPath().resolve('mods').toFile()
+    }
+    tasks.matching { it.name == 'runTraversalClient' }.configureEach { dependsOn 'installTraversalClientSable' }
+    tasks.matching { it.name == 'runTraversalServer' }.configureEach { dependsOn 'installTraversalServerSable' }
 }

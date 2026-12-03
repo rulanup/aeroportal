@@ -33,13 +33,11 @@ import org.joml.Vector3d;
  * 玩家必然先"停在门里"一个 RTT，再突然出现在对面——这就是"明显的传送感"。
  * 这里让客户端在本地先过门，再发一个确认包让服务端把权威状态对齐到同一落点。
  *
- * <h2>为什么挂在 {@link ClientTickEvent.Post}</h2>
- * <p>顺序很关键：{@code Minecraft#tick} 里玩家的移动包（{@code ServerboundMovePlayerPacket}）
- * 是在 {@code LocalPlayer#tick} 末尾发出的，而本事件在整轮 tick <b>之后</b>才跑。
- * 于是时序恒为：本 tick 的移动包（旧位置）→ 我们的确认包 → 下 tick 的移动包（新位置）。
- * TCP 保证服务端按这个顺序处理，所以它先执行权威传送，再收到"新位置"的移动包——
- * 差值只剩下一 tick 的正常位移，不会触发原版"移动过快"的拉回。
- * 若改在 tick <b>之前</b>动位置，移动包会先带着新位置到达，服务端看到的是一次瞬移。
+ * <h2>实际帧相位与发送顺序</h2>
+ * <p>RenderFrame.Pre 在 camera.setup 前按实际插值眼位换边，原子映射后立即发送声明。
+ * 每仿真 tick 另采样补检测，下一 Tick.Pre 最迟在任何出口移动包之前提交未渲染的跨越。
+ * 声明始终先于出口移动包；不能退回延迟到下一 Tick.Post 的发送方式。
+ * 新端协商 v3 sweep/result；旧 v2 的固定 wire 格式及兼容入口保留。
  *
  * <h2>为什么只做同维度</h2>
  * <p>跨维度时客户端没有目标维度的 {@code ClientLevel}，无法预测；那条路径保持服务端权威
@@ -120,12 +118,14 @@ public final class ClientPortalTeleportPrediction {
 
     @SubscribeEvent
     public static void onClientTickPre(ClientTickEvent.Pre event) {
+        if (ClientPortalPredictionV3.negotiated()) ClientPortalPredictionV3.tickPre();
         flushPendingConfirmation();
     }
 
     @SubscribeEvent
     public static void onClientTick(ClientTickEvent.Post event) {
         tickCounter++;
+        if (ClientPortalPredictionV3.negotiated()) ClientPortalPredictionV3.tickPost();
     }
 
     /**
@@ -151,6 +151,7 @@ public final class ClientPortalTeleportPrediction {
     }
 
     static void reset() {
+        ClientPortalPredictionV3.reset();
         lastFeet = null;
         lastFeetTick = Long.MIN_VALUE;
         lastFrame.clear();
@@ -205,6 +206,10 @@ public final class ClientPortalTeleportPrediction {
 
     /** 本地检测 + 本地原子更新（渲染帧开始，早于相机计算）。 */
     static void detectAndApplyLocally() {
+        if (ClientPortalPredictionV3.negotiated()) {
+            ClientPortalPredictionV3.render();
+            return;
+        }
         Minecraft minecraft = Minecraft.getInstance();
         LocalPlayer player = minecraft.player;
         if (player == null || minecraft.level == null) {
@@ -267,10 +272,10 @@ public final class ClientPortalTeleportPrediction {
     }
 
     /**
-     * 把排队的确认包发出去（tick 末尾）。
+     * 在下一次原版 LocalPlayer.tick 发移动包之前补发未送出的旧版声明。
      *
-     * <p>顺序不可换：本 tick 的移动包先到服务端，服务端先做权威传送，再收到确认包——
-     * 差值只剩一 tick 的正常位移，不会触发"移动过快"拉回。渲染阶段直接发包会把这个顺序打乱。
+     * <p>RenderFrame.Pre正常当帧直发；这里只补发连接暂不可用的声明。
+     * 顺序保持源移动包 → 声明 → 下一次出口移动包。
      */
     static void flushPendingConfirmation() {
         Pending pending = pendingConfirmation;
@@ -282,7 +287,7 @@ public final class ClientPortalTeleportPrediction {
                 pending.preCrossFeet(), pending.predictedExit());
     }
 
-    /** 排队待发的确认包（渲染阶段只排队，tick 末尾才发）。 */
+    /** 仅连接暂不可用时待下一次Tick.Pre补发的旧版声明。 */
     private record Pending(long sequence, UUID linkId, Vector3d preCrossFeet, Vector3d predictedExit) {
     }
 
@@ -354,12 +359,15 @@ public final class ClientPortalTeleportPrediction {
                 player.getBbWidth(), player.getBbHeight());
         Vector3d rawMappedFeet = PortalTransform.mapPosition(src, dst, feet);
         Vector3d clearanceShift = new Vector3d(newFeet).sub(rawMappedFeet);
-        Vector3d newPreviousFeet = PortalTransform.mapPosition(src, dst, lastFeet).add(clearanceShift);
+        Vector3d newPreviousFeet = PortalTransform.mapPosition(src, dst,
+                new Vector3d(player.xo,player.yo,player.zo)).add(clearanceShift);
+        Vector3d newEntityPreviousFeet = PortalTransform.mapPosition(src, dst,
+                new Vector3d(player.xOld,player.yOld,player.zOld)).add(clearanceShift);
         var look = player.getLookAngle();
         Vector3d newLook = PortalTransform.rotateDirection(src, dst,
                 new Vector3d(look.x, look.y, look.z));
 
-        apply(player, newFeet, newPreviousFeet, velocity, newLook, src, dst);
+        apply(player, newFeet, newPreviousFeet, newEntityPreviousFeet, velocity, newLook, src, dst);
         PortalVisibilityGrace.GLOBAL.begin(Minecraft.getInstance().level,
                 Minecraft.getInstance().level.getGameTime(), System.nanoTime());
 
@@ -394,7 +402,7 @@ public final class ClientPortalTeleportPrediction {
      * 用错会让过门瞬间的插值区间横跨两扇门。
      */
     static void apply(LocalPlayer player, Vector3d newFeet, Vector3d newPreviousFeet,
-                      Vector3d velocity, Vector3d look, PortalGeometry src, PortalGeometry dst) {
+                      Vector3d newEntityPreviousFeet, Vector3d velocity, Vector3d look, PortalGeometry src, PortalGeometry dst) {
         float yaw = (float) Math.toDegrees(Math.atan2(-look.x, look.z));
         float pitch = (float) Math.toDegrees(-Math.asin(Math.max(-1.0, Math.min(1.0, look.y))));
         Rotation previous = mapPreviousRotation(src, dst, player.yRotO, player.xRotO, yaw);
@@ -405,9 +413,9 @@ public final class ClientPortalTeleportPrediction {
         player.xo = newPreviousFeet.x;
         player.yo = newPreviousFeet.y;
         player.zo = newPreviousFeet.z;
-        player.xOld = newPreviousFeet.x;
-        player.yOld = newPreviousFeet.y;
-        player.zOld = newPreviousFeet.z;
+        player.xOld = newEntityPreviousFeet.x;
+        player.yOld = newEntityPreviousFeet.y;
+        player.zOld = newEntityPreviousFeet.z;
 
         player.setDeltaMovement(velocity.x, velocity.y, velocity.z);
 
@@ -419,6 +427,16 @@ public final class ClientPortalTeleportPrediction {
         player.yHeadRotO = previousHead.yaw();
         player.setYBodyRot(yaw);
         player.yBodyRotO = previousBody.yaw();
+    }
+
+    /** MAIN-thread network result; an old transaction cannot overwrite a new player/world. */
+    public static void acceptPredictionResult(com.aeroportal.net.PortalPredictionResultPayload result) {
+        ClientPortalPredictionV3.result(result);
+    }
+
+    /** Observes native correction completion without changing its teleport ID or ACK ownership. */
+    public static void onAuthoritativePosition(int teleportId) {
+        ClientPortalPredictionV3.authoritativePosition(teleportId);
     }
 
     record Rotation(float yaw, float pitch) { }

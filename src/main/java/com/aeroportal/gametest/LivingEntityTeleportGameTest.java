@@ -2,7 +2,6 @@ package com.aeroportal.gametest;
 
 import com.aeroportal.AeroPortals;
 import com.aeroportal.portal.PortalEndpoint;
-import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLinkManager;
 import net.minecraft.core.BlockPos;
 import net.minecraft.gametest.framework.GameTest;
@@ -60,39 +59,35 @@ public class LivingEntityTeleportGameTest {
         Vector3d bOrigin = new Vector3d(bBase.getX(), bBase.getY(), bBase.getZ());
 
         PortalEndpoint a = PortalEndpoint.world(aOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT);
-        PortalEndpoint b = PortalEndpoint.world(bOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT);
+        // W'=-Z and H'=+Y gives N'=W'×H'=+X; source -Z therefore exits along +X.
+        PortalEndpoint b = PortalEndpoint.world(bOrigin, new Vector3d(0, 0, -1), AXIS_H, WIDTH, HEIGHT);
         links.create(a, b, level.dimension(), level.dimension());
 
-        // 站在门面中心略靠"进入侧"（法向 = +Z，所以进入侧是 -Z）。
-        // spawn 的坐标是相对结构原点的；为了精确定位到门面中心，spawn 之后再用 setPos 设绝对坐标
-        // （既有 ItemEntity 测试也是这个写法）。
         Zombie stand = helper.spawnWithNoFreeWill(EntityType.ZOMBIE, 1, 1, 1);
         stand.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z + 0.4);
-        // 关掉重力：门面在悬空位置，让僵尸掉下去会让位置断言失真。
         stand.setNoGravity(true);
-        // 无 AI（spawnWithNoFreeWill 已禁）且不可被推动，保证它只有我们自己给的速度。
         stand.setInvulnerable(true);
-        Vec3 startPos = stand.position();
-        // 沿 -Z 给一个固定速度，让它在几 tick 内穿过门面。
         stand.setDeltaMovement(0, 0, -CROSSING_SPEED);
-        final Vec3[] before = {startPos};
 
+        // Independent basis derivation above is the oracle; do not call the production velocity mapper here.
+        final Vector3d expectedDirection = new Vector3d(1, 0, 0);
         helper.onEachTick(() -> {
-            // 每 tick 都由测试重新施加一次速度：LivingEntity 的 travel() 会带阻力，
-            // 不补的话它会在门前面停住，测出来的就是"没穿过去"而不是"穿过去了"。
-            if (!stand.isRemoved()) {
-                stand.setDeltaMovement(0, 0, -CROSSING_SPEED);
-            }
-            // 传送发生 = 它被挪到了 B 门附近（同维度走 teleportTo，实体对象不换，只是位置变）。
+            helper.assertTrue(!stand.isRemoved(), "过门实体不应被移除");
+            // Observe the previous server tick before issuing more fixture velocity.
             if (stand.position().distanceToSqr(bOrigin.x + 1.0, bOrigin.y + 1.0, bOrigin.z) < 9.0) {
-                // 相对语义：d' = R·d。两扇门同向（R = I），所以速度方向不变、大小不变。
                 Vec3 dm = stand.getDeltaMovement();
-                helper.assertTrue(Math.abs(dm.z + CROSSING_SPEED) < 1e-6, "过门后应保持相对速度 -Z " + CROSSING_SPEED);
-                // 过门后不该出现"凭空多出来的一倍船速"这类被弹射的迹象。
-                helper.assertTrue(dm.length() <= CROSSING_SPEED + 1e-6, "不应出现被弹射的多余速度，实测 " + dm.length());
+                Vector3d actual = new Vector3d(dm.x, dm.y, dm.z);
+                helper.assertTrue(actual.length() > 0.1,
+                        "过门后相对速度不应被清零，实测 " + dm);
+                helper.assertTrue(actual.normalize().dot(expectedDirection) > 0.999999,
+                        "过门后速度应映射到 +X，实测 " + dm);
+                helper.assertTrue(dm.length() <= CROSSING_SPEED + 1e-6,
+                        "不应出现被弹射的多余速度，实测 " + dm.length());
                 helper.succeed();
+                return;
             }
-            // 兜底失败信息：把关键量都打出来，避免下次只能靠猜。
+            // Keep moving despite LivingEntity travel drag, but never overwrite a just-mapped result.
+            stand.setDeltaMovement(0, 0, -CROSSING_SPEED);
             helper.assertTrue(helper.getTick() < 180,
                     "180 tick 内没有到达目标门；当前 " + stand.position()
                             + " 门 " + bOrigin + " 速度 " + stand.getDeltaMovement());
@@ -297,9 +292,7 @@ public class LivingEntityTeleportGameTest {
                     }
                 }
                 case 2 -> {
-                    if (!zombie.isRemoved()) {
-                        zombie.setDeltaMovement(0, 0, CROSSING_SPEED);
-                    }
+                    // 先读返回后结果，随后仅在仍未过门时继续驱动，避免掩盖生产速度。
                     if (zombie.getX() < midX) {
                         // 已通过反向 Link 返回 A 侧：校验出口速度与朝向都指向 +Z（A 的外法线）
                         Vec3 dm = zombie.getDeltaMovement();
@@ -309,6 +302,8 @@ public class LivingEntityTeleportGameTest {
                                 "返回 A 侧时应面向 +Z 外侧（yaw≈0），实测 " + zombie.getYRot());
                         returnedATick[0] = now;
                         phase[0] = 3;
+                    } else if (!zombie.isRemoved()) {
+                        zombie.setDeltaMovement(0, 0, CROSSING_SPEED);
                     }
                     helper.assertTrue(now < 180, "180 tick 内未通过反向门 B -> A 返回: " + zombie.position());
                 }

@@ -10,4 +10,14 @@ import org.spongepowered.asm.mixin.gen.Accessor;
 public interface ServerGamePacketListenerAccessor {
     @Accessor("awaitingPositionFromClient")
     Vec3 aeroportal$getAwaitingPositionFromClient();
+
+    @Accessor("awaitingTeleport")
+    int aeroportal$getAwaitingTeleport();
+
+    @Accessor("firstGoodX") double aeroportal$getFirstGoodX();
+    @Accessor("firstGoodY") double aeroportal$getFirstGoodY();
+    @Accessor("firstGoodZ") double aeroportal$getFirstGoodZ();
+    @Accessor("lastGoodX") double aeroportal$getLastGoodX();
+    @Accessor("lastGoodY") double aeroportal$getLastGoodY();
+    @Accessor("lastGoodZ") double aeroportal$getLastGoodZ();
 }

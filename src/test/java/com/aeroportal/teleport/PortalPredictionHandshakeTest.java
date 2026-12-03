@@ -46,10 +46,34 @@ class PortalPredictionHandshakeTest {
         assertEquals(PortalPredictionHandshake.TickDecision.WAIT_FOR_CONFIRMATION,
                 handshake.onServerCrossing(PLAYER, PORTAL_A, true, true, 300L));
         assertEquals(Set.of(PLAYER), handshake.expire(300L + PortalPredictionHandshake.WITNESS_TTL_TICKS + 1));
-        assertEquals(PortalPredictionHandshake.TickDecision.WAIT_FOR_CONFIRMATION,
-                handshake.onServerCrossing(PLAYER, PORTAL_A, true, true,
-                        300L + PortalPredictionHandshake.WITNESS_TTL_TICKS + 2),
-                "a witness timeout only resets state; it must never become a position-reset packet");
+        // Keep the baseline test identity, but replace the old no-recovery contract:
+        // an opt-in client may miss its render sample, so the service must consume
+        // an expired real witness once and remember that fallback before hard teleport.
+        long applied=300L+PortalPredictionHandshake.WITNESS_TTL_TICKS+1;
+        handshake.onFallbackApplied(PLAYER,PORTAL_A,true,applied);
+        assertTrue(handshake.wasFallbackApplied(PLAYER,PORTAL_A,true,300.0,applied+1));
+        assertEquals(PortalPredictionHandshake.Confirmation.RECOVERED,
+                handshake.onClientConfirmation(PLAYER,1L,PORTAL_A,true,applied+1),
+                "late v2 confirmation must not apply an already recovered crossing again");
+        assertTrue(handshake.expire(applied+2).isEmpty(),"consumed fallback must not expire for another teleport");
+    }
+
+    @Test
+    void repeatedWitnessDoesNotExtendItsOriginalDeadline() {
+        PortalPredictionHandshake handshake=new PortalPredictionHandshake();
+        handshake.onServerCrossing(PLAYER,PORTAL_A,true,true,100L);
+        handshake.onServerCrossing(PLAYER,PORTAL_A,true,true,101L);
+        assertEquals(Set.of(PLAYER),handshake.expire(100L+PortalPredictionHandshake.WITNESS_TTL_TICKS+1));
+    }
+
+    @Test
+    void fallbackTombstoneDistinguishesDoorDirectionAndNewerSample() {
+        PortalPredictionHandshake handshake=new PortalPredictionHandshake();
+        handshake.onFallbackApplied(PLAYER,PORTAL_A,true,100L);
+        assertTrue(handshake.wasFallbackApplied(PLAYER,PORTAL_A,true,99.0,101L));
+        assertEquals(false,handshake.wasFallbackApplied(PLAYER,PORTAL_B,true,99.0,101L));
+        assertEquals(false,handshake.wasFallbackApplied(PLAYER,PORTAL_A,false,99.0,101L));
+        assertEquals(false,handshake.wasFallbackApplied(PLAYER,PORTAL_A,true,102.0,102L));
     }
 
     @Test

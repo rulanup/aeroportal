@@ -786,16 +786,17 @@ public final class PortalRenderHook {
     /**
      * 取当前的 frame provider（世界恒等 + 子层级姿态）。
      *
-     * <p>拿不到就退回恒等：链接管理器在 ServerStartedEvent 之后才存在，
-     * 而客户端渲染可能在更早的帧就跑起来。
+     * <p>独立客户端没有服务端链接管理器，因此直接读取客户端世界/Sable姿态来源。
      */
+    private static final PortalFrameProvider CLIENT_FRAME_PROVIDER = new com.aeroportal.frame.WorldFrameProvider();
+
     static PortalFrameProvider frameProvider() {
         PortalLinkManager manager = AeroPortals.links();
         if (manager != null) {
             return manager.frameProvider();
         }
-        // 分支写成语句而不是三元表达式：lambda 放在三元分支里需要目标类型推断，容易出歧义
-        return space -> Optional.of(Pose.IDENTITY);
+        // A remote client has no server link manager. Resolve real client Sable poses as well.
+        return CLIENT_FRAME_PROVIDER;
     }
 
     /** 把跨维度地形画在门框矩形内（独立 scissor 批次）。 */

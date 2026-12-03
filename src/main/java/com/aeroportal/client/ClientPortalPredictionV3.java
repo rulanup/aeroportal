@@ -1,0 +1,233 @@
+package com.aeroportal.client;
+
+import com.aeroportal.AeroPortalsNetwork;
+import com.aeroportal.compat.SableCompat;
+import com.aeroportal.frame.WorldFrameProvider;
+import com.aeroportal.net.PortalPredictSweepPayload;
+import com.aeroportal.net.PortalPredictionResultPayload;
+import com.aeroportal.portal.*;
+import com.aeroportal.teleport.*;
+import java.util.*;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Vector3d;
+
+/** Negotiated sweep protocol. Frame and simulation observations never share a mutable sample. */
+final class ClientPortalPredictionV3 {
+    private record Key(UUID id,boolean sideA) { }
+    private record Frames(Pose source,Pose destination) { }
+    private static final class Track {
+        final PortalLink link;
+        final boolean sideA;
+        final PortalPredictionSampler tick=new PortalPredictionSampler(),render=new PortalPredictionSampler();
+        final NavigableMap<Long,Frames> poses=new TreeMap<>();
+        Track(PortalLink link,boolean sideA) { this.link=link;this.sideA=sideA; }
+        PortalEndpoint source() { return sideA?link.a():link.b(); }
+        PortalEndpoint destination() { return sideA?link.b():link.a(); }
+    }
+    private record Candidate(Track track,PortalPredictionSampler.Sweep sweep,Frames frames) { }
+    private static final Map<Key,Track> tracks=new HashMap<>();
+    private static final PortalFrameProvider FRAMES=new WorldFrameProvider();
+    private static final PortalPredictionClientSession SESSION=new PortalPredictionClientSession();
+    private static final TeleportCooldown COOLDOWN=new TeleportCooldown(ClientPortalTeleportPrediction.COOLDOWN_TICKS);
+    private static LocalPlayer owner;
+    private static Object world;
+    private static Candidate queued;
+    private static long sequence;
+    private static long pausedAt;
+    private static long observedLevelTick=Long.MIN_VALUE;
+
+    private ClientPortalPredictionV3() { }
+    static boolean negotiated() {
+        var connection=Minecraft.getInstance().getConnection();
+        return connection!=null&&connection.hasChannel(PortalPredictSweepPayload.TYPE)
+                &&connection.hasChannel(PortalPredictionResultPayload.TYPE);
+    }
+    static void reset() {
+        tracks.clear();SESSION.clear();COOLDOWN.clear();queued=null;owner=null;world=null;pausedAt=0;observedLevelTick=Long.MIN_VALUE;
+    }
+    private static boolean bind() {
+        Minecraft mc=Minecraft.getInstance();
+        if(mc.player==null||mc.level==null||!negotiated()) { reset();return false; }
+        if(owner!=mc.player||world!=mc.level) { reset();owner=mc.player;world=mc.level; }
+        long logicalTick=mc.level.getGameTime();
+        if(logicalTick<observedLevelTick) { tracks.clear();queued=null; }
+        observedLevelTick=logicalTick;
+        long now=System.nanoTime();
+        if(mc.isPaused()) { if(pausedAt==0)pausedAt=now;return false; }
+        if(pausedAt!=0) { SESSION.defer(now-pausedAt);pausedAt=0;tracks.clear();queued=null; }
+        return true;
+    }
+    static void tickPre() {
+        if(!bind())return;
+        if(!retry())return;
+        // If no intervening frame can show the crossing, commit before the next LocalPlayer movement packet.
+        if(queued!=null&&SESSION.pending().isEmpty())apply(queued,1.0);
+        observe(false,1.0);
+    }
+    static void tickPost() { if(bind())observe(false,1.0); }
+    static void render() {
+        if(!bind()||PortalRenderHook.isRenderingPortalView())return;
+        if(!retry())return;
+        double alpha=Minecraft.getInstance().getTimer().getGameTimeDeltaPartialTick(false);
+        observe(true,Math.max(0,Math.min(1,alpha)));
+        if(queued!=null&&SESSION.pending().isEmpty())apply(queued,alpha);
+    }
+    private static boolean retry() {
+        long now=System.nanoTime();
+        SESSION.retry(now).ifPresent(payload->{
+            PortalTraversalDiagnostics.event(payload.recovery()?"client.timeoutRecovery":"client.retry",payload.sequence());
+            AeroPortalsNetwork.sendSweep(payload);
+        });
+        if(SESSION.expired(now)) {
+            PortalTraversalDiagnostics.event("client.timeoutDisconnect",SESSION.pending().orElseThrow().sequence());
+            Minecraft.getInstance().getConnection().getConnection().disconnect(
+                    Component.literal("Portal prediction recovery timed out; reconnect to resynchronise."));
+            reset();return false;
+        }
+        return true;
+    }
+    private static Frames frames(Track track) {
+        var a=FRAMES.poseOf(track.source().space());var b=FRAMES.poseOf(track.destination().space());
+        if(a.isEmpty()||b.isEmpty())return null;
+        return new Frames(new Pose(a.get().position(),a.get().rotation()),new Pose(b.get().position(),b.get().rotation()));
+    }
+    private static PortalGeometry geometry(PortalEndpoint endpoint,Pose pose) {
+        return endpoint.resolve(space->Optional.of(pose));
+    }
+    private static void observe(boolean render,double alpha) {
+        Minecraft mc=Minecraft.getInstance();LocalPlayer p=owner;
+        SableCompat.refresh(mc.level,mc.level.getGameTime());
+        var all=ClientPortalCache.links();Map<UUID,Integer> pairCounts=new HashMap<>();
+        for(var link:all)pairCounts.merge(link.pairId(),1,Integer::sum);
+        Set<Key> active=new HashSet<>();
+        for(var link:all) {
+            if(!link.dimA().equals(link.dimB())||!link.dimA().equals(mc.level.dimension()))continue;
+            for(int side=0;side<(pairCounts.getOrDefault(link.pairId(),1)==1?2:1);side++) {
+                boolean sideA=side==0;Key key=new Key(link.id(),sideA);active.add(key);
+                Track track=tracks.get(key);
+                if(track==null||!track.link.equals(link)) { track=new Track(link,sideA);tracks.put(key,track); }
+                Frames f=frames(track);
+                if(f==null) { track.tick.clear();track.render.clear();track.poses.clear();continue; }
+                long tick=mc.level.getGameTime();track.poses.put(tick,f);
+                track.poses.headMap(tick-3,false).clear();
+                while(track.poses.size()>4)track.poses.pollFirstEntry();
+                Vector3d feet=render?visualFeet(p,alpha):position(p);
+                PortalGeometry source=geometry(track.source(),f.source());
+                COOLDOWN.observePosition(p.getUUID(),position(p),tick);
+                boolean enabled=SESSION.pending().isEmpty()
+                        &&ClientPortalTeleportPrediction.isPredictionEligible(p.isPassenger(),p.isSleeping(),p.isDeadOrDying())
+                        &&!COOLDOWN.isOnCooldown(p.getUUID(),tick)
+                        &&!COOLDOWN.isBlockedByExitHysteresis(p.getUUID(),source,position(p),tick);
+                double time=tick+(render?Math.min(.999999,alpha):0.0);
+                var sample=new PortalPredictionSampler.Sample(feet,f.source(),time);
+                var hit=(render?track.render:track.tick).observe(track.source(),sample,p.getBbWidth(),p.getBbHeight(),p.getEyeHeight(),enabled);
+                if(hit.isPresent()) {
+                    Candidate incoming=new Candidate(track,hit.get(),f);
+                    if(queued==null||crossingTime(incoming)<crossingTime(queued))queued=incoming;
+                }
+            }
+        }
+        tracks.keySet().retainAll(active);
+        if(queued!=null&&!active.contains(new Key(queued.track().link.id(),queued.track().sideA)))queued=null;
+    }
+    private static double crossingTime(Candidate c) {
+        var s=c.sweep();return s.previous().time()+(s.current().time()-s.previous().time())*s.crossing().t();
+    }
+    private static Vector3d position(LocalPlayer p) { return new Vector3d(p.getX(),p.getY(),p.getZ()); }
+    private static Vector3d visualFeet(LocalPlayer p,double alpha) {
+        Vec3 eye=p.getEyePosition((float)alpha);
+        return new Vector3d(eye.x,eye.y-p.getEyeHeight(),eye.z);
+    }
+    private static void apply(Candidate candidate,double alpha) {
+        Minecraft mc=Minecraft.getInstance();LocalPlayer p=owner;Track track=candidate.track();
+        if(!ClientPortalTeleportPrediction.isPredictionEligible(p.isPassenger(),p.isSleeping(),p.isDeadOrDying())) {
+            queued=null;return;
+        }
+        alpha=Math.max(0,Math.min(1,alpha));
+        Frames now=frames(track);if(now==null) { queued=null;return; }
+        long tick=mc.level.getGameTime();
+        Frames old=track.poses.get(tick-1);
+        if(old==null) {
+            if(track.source().space() instanceof FrameSpace.World&&track.destination().space() instanceof FrameSpace.World)old=now;
+            else { queued=null;return; }
+        }
+        PortalGeometry src=geometry(track.source(),now.source()),dst=geometry(track.destination(),now.destination());
+        PortalGeometry previousSource=geometry(track.source(),candidate.sweep().previous().pose());
+        Vector3d visual=visualFeet(p,alpha);
+        var hit=PortalCrossingDetector.detectEyeApertureCrossing(previousSource,src,
+                candidate.sweep().previous().feet(),visual,p.getEyeHeight(),p.getBbWidth(),p.getBbHeight());
+        if(hit.isEmpty())return; // Camera has not crossed yet, even if this simulation tick has.
+        Vector3d current=position(p),xo=new Vector3d(p.xo,p.yo,p.zo),xOld=new Vector3d(p.xOld,p.yOld,p.zOld);
+        var mapped=PortalEndpointMapping.map(geometry(track.source(),old.source()),geometry(track.destination(),old.destination()),
+                src,dst,current,xo,xOld,alpha,p.getEyeHeight());
+        if(!mc.level.hasChunkAt(BlockPos.containing(mapped.current().x,mapped.current().y,mapped.current().z))) { queued=null;return; }
+        Vector3d velocity=PortalTransform.mapRelativeVelocity(src,dst,new Vector3d(p.getDeltaMovement().x,p.getDeltaMovement().y,p.getDeltaMovement().z));
+        double sign=PortalTransform.exitSign(src,dst,current,velocity);
+        var exit=PortalExitPlacement.resolveMapped(dst,mapped.current(),sign,p.getBbWidth(),p.getBbHeight(),
+                point->mc.level.noCollision(p,p.getBoundingBox().move(point.x-current.x,point.y-current.y,point.z-current.z)));
+        if(exit.isEmpty()) { queued=null;return; }
+        Vector3d collisionShift=new Vector3d(exit.get()).sub(mapped.current());
+        long next=++sequence;
+        var packet=new PortalPredictSweepPayload(next,track.link.id(),track.sideA,mc.level.dimension().location(),
+                candidate.sweep().previous().time(),tick+Math.min(.999999,alpha),
+                candidate.sweep().previous().feet(),visual,current,xo,xOld,alpha,hit.get().local(),exit.get(),false);
+        if(!SESSION.begin(packet,System.nanoTime()))return;
+        writeState(p,exit.get(),new Vector3d(mapped.renderPrevious()).add(collisionShift),
+                new Vector3d(mapped.entityPrevious()).add(collisionShift),velocity,
+                geometry(track.source(),old.source()),geometry(track.destination(),old.destination()),src,dst);
+        PortalTraversalDiagnostics.event("client.predicted",next,"door",track.link.id(),"sideA",track.sideA,
+                "dimension",packet.dimension(),"sampleTimes",packet.previousTime(),packet.currentTime(),
+                "pose",now,"source",current,"intersection",hit.get().local(),"claim",exit.get(),
+                "xo",xo,"xOld",xOld,"partialTick",alpha,"clearance",collisionShift);
+        PortalVisibilityGrace.GLOBAL.begin(mc.level,mc.level.getGameTime(),System.nanoTime());
+        // Send on the same frame/Pre-tick before any exit movement packet. TCP keeps each direction ordered.
+        AeroPortalsNetwork.sendSweep(packet);
+        COOLDOWN.record(p.getUUID(),tick);COOLDOWN.recordExit(p.getUUID(),dst,sign,tick);
+        tracks.clear();queued=null;
+    }
+    private static void writeState(LocalPlayer p,Vector3d current,Vector3d xo,Vector3d xOld,Vector3d velocity,
+            PortalGeometry oldSrc,PortalGeometry oldDst,PortalGeometry src,PortalGeometry dst) {
+        var look=p.getLookAngle();Vector3d mappedLook=PortalTransform.rotateDirection(src,dst,new Vector3d(look.x,look.y,look.z));
+        float yaw=(float)Math.toDegrees(Math.atan2(-mappedLook.x,mappedLook.z));
+        float pitch=(float)Math.toDegrees(-Math.asin(Math.max(-1,Math.min(1,mappedLook.y))));
+        var head=ClientPortalTeleportPrediction.mapPreviousRotation(src,dst,p.getYHeadRot(),p.getXRot(),yaw);
+        var body=ClientPortalTeleportPrediction.mapPreviousRotation(src,dst,p.yBodyRot,p.getXRot(),yaw);
+        var oldRot=ClientPortalTeleportPrediction.mapPreviousRotation(oldSrc,oldDst,p.yRotO,p.xRotO,yaw);
+        var oldHead=ClientPortalTeleportPrediction.mapPreviousRotation(oldSrc,oldDst,p.yHeadRotO,p.xRotO,yaw);
+        var oldBody=ClientPortalTeleportPrediction.mapPreviousRotation(oldSrc,oldDst,p.yBodyRotO,p.xRotO,yaw);
+        var bob=ClientPortalTeleportPrediction.mapPreviousRotation(src,dst,p.yBob,p.xBob,yaw);
+        var oldBob=ClientPortalTeleportPrediction.mapPreviousRotation(oldSrc,oldDst,p.yBobO,p.xBobO,yaw);
+        p.setPos(current.x,current.y,current.z);
+        p.xo=xo.x;p.yo=xo.y;p.zo=xo.z;p.xOld=xOld.x;p.yOld=xOld.y;p.zOld=xOld.z;
+        p.setDeltaMovement(velocity.x,velocity.y,velocity.z);
+        p.setYRot(yaw);p.setXRot(pitch);p.yRotO=oldRot.yaw();p.xRotO=oldRot.pitch();
+        p.setYHeadRot(head.yaw());p.yHeadRotO=oldHead.yaw();p.setYBodyRot(body.yaw());p.yBodyRotO=oldBody.yaw();
+        p.yBob=bob.yaw();p.xBob=bob.pitch();p.yBobO=oldBob.yaw();p.xBobO=oldBob.pitch();
+    }
+    static void result(PortalPredictionResultPayload result) {
+        if(!bind()||!SESSION.complete(result))return;
+        switch(result.status()) {
+            case ACCEPTED -> {
+                Vector3d shift=result.correction();
+                // A sub-centimetre confirmation is bookkeeping, not a fresh position reset.
+                if(shift.lengthSquared()>.0001) {
+                    LocalPlayer p=owner;p.setPos(p.getX()+shift.x,p.getY()+shift.y,p.getZ()+shift.z);
+                    p.xo+=shift.x;p.yo+=shift.y;p.zo+=shift.z;p.xOld+=shift.x;p.yOld+=shift.y;p.zOld+=shift.z;
+                }
+                PortalTraversalDiagnostics.event("client.accepted",result.sequence(),"correction",shift);
+            }
+            case DEFERRED -> PortalTraversalDiagnostics.event("client.deferred",result.sequence(),"reason",result.reason(),"teleportId",result.teleportId());
+            case REJECTED -> PortalTraversalDiagnostics.event("client.rejected",result.sequence(),"reason",result.reason(),"teleportId",result.teleportId());
+            case RECOVERED -> PortalTraversalDiagnostics.event("client.recovered",result.sequence(),"reason",result.reason(),"teleportId",result.teleportId());
+        }
+        tracks.clear();queued=null;
+    }
+    static void authoritativePosition(int teleportId) {
+        PortalTraversalDiagnostics.event("client.vanillaPosition",SESSION.pending().map(PortalPredictSweepPayload::sequence).orElse(0L),"teleportId",teleportId);
+        SESSION.clear();tracks.clear();queued=null;
+    }
+}

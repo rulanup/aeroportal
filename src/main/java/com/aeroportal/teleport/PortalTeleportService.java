@@ -3,6 +3,8 @@ package com.aeroportal.teleport;
 import com.aeroportal.AeroPortals;
 import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.net.PortalPredictTeleportPayload;
+import com.aeroportal.net.PortalPredictSweepPayload;
+import com.aeroportal.net.PortalPredictionResultPayload;
 import com.aeroportal.mixin.ServerGamePacketListenerAccessor;
 import com.aeroportal.client.LoadingScreenSuppression;
 import com.aeroportal.config.AeroPortalsConfig;
@@ -15,6 +17,10 @@ import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalLinkManager;
 import com.aeroportal.portal.PortalTransform;
+import com.aeroportal.portal.PortalEndpointMapping;
+import com.aeroportal.portal.PortalExitPlacement;
+import static com.aeroportal.net.PortalPredictionResultPayload.Status;
+import static com.aeroportal.net.PortalPredictionResultPayload.Reason;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -86,20 +92,39 @@ public final class PortalTeleportService {
 
     private final PortalLinkManager links;
     private final TeleportCooldown cooldown;
-    private final Map<SampleKey, Sample> samples = new HashMap<>();
+    private final Map<SampleKey, SampleState> samples = new HashMap<>();
+    private final Map<UUID, ExitReference> exitReferences = new HashMap<>();
     private final PortalPredictionHandshake predictionHandshake = new PortalPredictionHandshake();
+    private final PortalPoseHistory poseHistory = new PortalPoseHistory();
+    private final Map<UUID, PortalSweepSession> sweepSessions = new HashMap<>();
+    private final Map<UUID, PendingWitness> pendingWitnesses = new HashMap<>();
+    private final Map<UUID, ConsumedWitness> consumedWitnesses = new HashMap<>();
+    private record PendingWitness(ServerPlayer player,Object connection,int epoch,PendingTeleport candidate,
+                                  Vector3d sourceFeet,long firstTick) {
+        private PendingWitness { sourceFeet=new Vector3d(sourceFeet); }
+    }
+    private record ConsumedWitness(ServerPlayer player,Object connection,UUID portalId,boolean sideA,
+                                   long consumedAt,boolean recovered) { }
 
     private record SampleKey(UUID entityId, UUID linkId, boolean sideA) {
     }
 
-    private record Sample(Vector3d position, long tick) {
+    /** The tick is only for pruning; crossing endpoints live atomically inside the samplers. */
+    private record SampleState(PortalPredictionSampler sampler, long tick, ReturnProbe returns) { }
+    private record ExitReference(PortalGeometry geometry,double sign,long tick,ResourceKey<Level> dimension) { }
+    private static final class ReturnProbe {
+        private final ExitReference exit;
+        private final PortalPredictionSampler sampler=new PortalPredictionSampler();
+        private PortalPredictionSampler.Sample lastObserved;
+        private PortalPredictionSampler.Sweep deferred;
+        private ReturnProbe(ExitReference exit) { this.exit=exit; }
     }
 
     private static boolean teleportDebugEnabled() {
         return Boolean.getBoolean("aeroportal.teleportDebug");
     }
 
-    /** 动态门姿态与实体位置必须来自相邻服务端 tick，避免 t-2 位置配 t-1 姿态。 */
+    /** Legacy adjacent-observation predicate; retained for its existing regression contract. */
     static boolean isSampleContinuous(long previousTick, long currentTick) {
         return currentTick - previousTick == 1L;
     }
@@ -116,8 +141,8 @@ public final class PortalTeleportService {
     /**
      * 当前采样是否应保留上一个非零侧样本。
      *
-     * <p>判据：当前点恰好落在门平面上、而上一样本明显在某一侧。此时不覆盖样本、只刷新 tick，
-     * 于是下一 tick 仍从"已知的哪一侧"出发做跨面判定，既不会丢事件，也不会把平面点本身当成跨越。
+     * <p>判据：当前点恰好落在门平面上、而上一样本明显在某一侧。生产采样由
+     * {@link PortalPredictionSampler} 保留完整的非零侧观察；此纯判据保留既有测试契约。
      */
     static boolean shouldKeepPreviousSample(double previousDistance, double currentDistance) {
         return Math.abs(currentDistance) <= SAMPLE_PLANE_EPSILON
@@ -145,18 +170,6 @@ public final class PortalTeleportService {
         return instance;
     }
 
-    /**
-     * 上一 tick 的参考系姿态，按「门 + 哪一侧」存。
-     *
-     * <p>为什么不能按 {@code FrameSpace} 存：同一条船上的两扇门共用同一个 space，
-     * 同一 tick 内处理第二条时会读到刚写进去的当前姿态，差分退化成零而丢掉判定。
-     */
-    private final java.util.Map<FrameKey, Pose> lastFrame = new java.util.HashMap<>();
-
-    /** 「哪扇门的哪一侧」——参考系姿态的快照键。 */
-    private record FrameKey(java.util.UUID linkId, boolean sideA) {
-    }
-
     @SubscribeEvent
     public void onServerTick(ServerTickEvent.Post event) {
         MinecraftServer server = event.getServer();
@@ -164,6 +177,8 @@ public final class PortalTeleportService {
         Map<UUID, Integer> pairCounts = new HashMap<>();
         for (PortalLink link : allLinks) {
             pairCounts.merge(link.pairId(), 1, Integer::sum);
+            ServerLevel source=server.getLevel(link.dimA());
+            if(source!=null)poseHistory.remember(link,source.getGameTime(),links.frameProvider());
         }
         // 先收集本 tick 所有合法候选，再按射线参数 t 取"最先碰到的那一扇门"。
         // 掉帧后 prev->curr 可能是一条从入口门 A 前拉到出口门 B 附近的长弦，会同时与 A、B 相交；
@@ -178,9 +193,7 @@ public final class PortalTeleportService {
             }
         }
         applyPendingTeleports(pending, server);
-        for (UUID expiredPrediction : predictionHandshake.expire(server.overworld().getGameTime())) {
-            clearSamplesFor(expiredPrediction);
-        }
+        expireWitnesses(server);
         prune(server);
     }
 
@@ -193,9 +206,13 @@ public final class PortalTeleportService {
         UUID id = entity.getUUID();
         clearSamplesFor(id);
         predictionHandshake.forget(id);
+        pendingWitnesses.remove(id);
+        consumedWitnesses.remove(id);
+        sweepSessions.remove(id);
         // 跨维度传送时源维度会触发 CHANGED_DIMENSION 离开事件，此时不能清掉目标侧防乒乓冷却
         if (entity.getRemovalReason() != Entity.RemovalReason.CHANGED_DIMENSION) {
             cooldown.forget(id);
+            exitReferences.remove(id);
         }
     }
 
@@ -207,9 +224,13 @@ public final class PortalTeleportService {
         ResourceKey<Level> unloadedDim = unloaded.dimension();
         if (unloadedDim.equals(Level.OVERWORLD)) {
             samples.clear();
-            lastFrame.clear();
+            exitReferences.clear();
             cooldown.clear();
             predictionHandshake.clear();
+            pendingWitnesses.clear();
+            consumedWitnesses.clear();
+            sweepSessions.clear();
+            poseHistory.clear();
             return;
         }
         Set<UUID> linksOnDim = new HashSet<>();
@@ -218,8 +239,8 @@ public final class PortalTeleportService {
                 linksOnDim.add(link.id());
             }
         }
-        lastFrame.keySet().removeIf(k -> linksOnDim.contains(k.linkId()));
         samples.keySet().removeIf(k -> linksOnDim.contains(k.linkId()));
+        exitReferences.values().removeIf(exit -> exit.dimension().equals(unloadedDim));
     }
 
     private void handleSide(MinecraftServer server, PortalLink link, boolean sideA,
@@ -236,12 +257,8 @@ public final class PortalTeleportService {
                 new Vector3d(geometry.origin()), 32.0);
         // 移动门的判定必须在「门自己的参考系」里做，否则门的位移会被算成实体的位移：
         // 船朝人开来会凭空传送（假阳性），船带着人走会该传不传（假阴性）。
-        // 上一 tick 姿态取不到时退化成当前姿态，等价于旧的纯世界坐标行为（首次采样不判定）。
+        // Each entity/door keeps the pose paired with its own feet and observation time.
         Pose currentFrame = links.frameProvider().poseOf(endpoint.space()).orElse(Pose.IDENTITY);
-        FrameKey frameKey = new FrameKey(link.id(), sideA);
-        Pose previousFrame = lastFrame.getOrDefault(frameKey, currentFrame);
-        // 先写回再判定：本 tick 后续实体与下一 tick 都用它，且避免同一 tick 内被自己覆盖
-        lastFrame.put(frameKey, currentFrame);
         AABB search = boundingBox(geometry).inflate(SEARCH_MARGIN);
         // 高速飞行：本 tick 的位移线段两端都必须被采样到，否则跨面判定会被整段跳过。
         // 盒子按 MAX_CONTINUOUS_STEP 外扩后，单 tick ≤8 格的连续运动至少留下一次"门前样本"。
@@ -271,57 +288,37 @@ public final class PortalTeleportService {
             }
             Vector3d current = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
             cooldown.observePosition(entity.getUUID(), current, now);
-            // 防乒乓冷却与出口滞回锁定：未过冷却期或尚未脱离刚穿出的门角滞回区前，清除采样不触发反向穿越
-            if (cooldown.isOnCooldown(entity.getUUID(), now)
-                    || cooldown.isBlockedByExitHysteresis(entity.getUUID(), geometry, current, now)) {
-                if (teleportDebugEnabled() && entity instanceof LivingEntity) {
-                    AeroPortals.LOGGER.info("[teleport-debug] clear entity={} link={} sideA={} tick={} local={} cooldown={}",
-                            entity.getUUID(), link.id(), sideA, now, geometry.toLocal(current),
-                            cooldown.isOnCooldown(entity.getUUID(), now));
-                }
-                // 被冷却/滞回拦下的这一 tick **不能**把采样整段丢掉：等锁解除时这段跨面已经过去，
-                // 判定机会永久消失（实机表现为"该传没传"）。只刷新 tick、保留位置，
-                // 让锁解除后的第一 tick 仍能从"跨面前的那一侧"重新判定。
-                keepSamplePosition(new SampleKey(entity.getUUID(), link.id(), sideA), now);
-                continue;
-            }
+            boolean exitBlocked=cooldown.isBlockedByExitHysteresis(entity.getUUID(),geometry,current,now);
+            boolean enabled = !cooldown.isOnCooldown(entity.getUUID(), now) && !exitBlocked;
             SampleKey sampleKey = new SampleKey(entity.getUUID(), link.id(), sideA);
-            Sample previous = samples.get(sampleKey);
-            if (previous != null && isSampleContinuous(previous.tick(), now)
-                    && shouldKeepPreviousSample(geometry.signedDistance(previous.position()),
-                            geometry.signedDistance(current))) {
-                // 恰好压在门平面上的一 tick 不是跨越事件：保留上一个非零侧位置、只刷新 tick。
-                // 若把平面点存成新样本，下一 tick 的 d0 仍是 0，跨面会被永久吞掉。
-                samples.put(sampleKey, new Sample(previous.position(), now));
+            SampleState previousState = samples.get(sampleKey);
+            PortalPredictionSampler sampler = previousState == null
+                    ? new PortalPredictionSampler() : previousState.sampler();
+            PortalPredictionSampler.Sample observation=new PortalPredictionSampler.Sample(current,currentFrame,now);
+            // Disabled observations still advance all three fields. Plane observations retain all three.
+            Optional<PortalPredictionSampler.Sweep> sweep = sampler.observe(endpoint,observation,
+                    entity.getBbWidth(), entity.getBbHeight(), enabled);
+            ExitReference exit=exitReferences.get(entity.getUUID());
+            ReturnProbe returns=null;
+            if(exit!=null && now>=exit.tick() && now-exit.tick()<=TeleportCooldown.HYSTERESIS_MAX_TICKS
+                    && exit.dimension().equals(level.dimension())
+                    && TeleportCooldown.isSamePortalAperture(exit.geometry(),geometry)) {
+                returns=previousState!=null && previousState.returns()!=null && previousState.returns().exit==exit
+                        ?previousState.returns():new ReturnProbe(exit);
+                Optional<PortalPredictionSampler.Sweep> deferred=observeExitReturn(returns,endpoint,geometry,observation,
+                        entity,link,sideA,enabled,exitBlocked);
+                if(sweep.isEmpty())sweep=deferred;
+            }
+            samples.put(sampleKey, new SampleState(sampler, now,returns));
+            if (teleportDebugEnabled() && entity instanceof LivingEntity) {
+                AeroPortals.LOGGER.info("[teleport-debug] observe entity={} link={} sideA={} tick={} local={} enabled={} crossing={}",
+                        entity.getUUID(), link.id(), sideA, now, geometry.toLocal(current), enabled,
+                        sweep.map(value -> value.crossing().t()).orElse(null));
+            }
+            if (sweep.isEmpty()) {
                 continue;
             }
-            previous = samples.put(sampleKey, new Sample(current, now));
-            if (teleportDebugEnabled() && entity instanceof LivingEntity && previous == null) {
-                AeroPortals.LOGGER.info("[teleport-debug] first entity={} link={} sideA={} tick={} local={}",
-                        entity.getUUID(), link.id(), sideA, now, geometry.toLocal(current));
-            }
-            if (teleportDebugEnabled() && entity instanceof LivingEntity && previous != null) {
-                Vector3d local0 = geometry.toLocal(previous.position());
-                Vector3d local1 = geometry.toLocal(current);
-                AeroPortals.LOGGER.info("[teleport-debug] entity={} link={} sideA={} tick={} prevTick={} "
-                                + "d0={} d1={} u0={} v0={} u1={} v1={} width={} height={} "
-                                + "cooldown={} hysteresis={}",
-                        entity.getUUID(), link.id(), sideA, now, previous.tick(),
-                        local0.z, local1.z, local0.x, local0.y, local1.x, local1.y,
-                        geometry.width(), geometry.height(),
-                        cooldown.isOnCooldown(entity.getUUID(), now),
-                        cooldown.isBlockedByExitHysteresis(entity.getUUID(), geometry, current, now));
-            }
-            if (previous == null || !isSampleContinuous(previous.tick(), now)) {
-                // 只允许相邻 tick 配对，确保位置样本与上一帧门姿态处于同一时间差。
-                continue;
-            }
-            Optional<PortalCrossingDetector.Crossing> crossing = PortalCrossingDetector.detectApertureCrossing(
-                    endpoint, links.frameProvider(), previousFrame, previous.position(), current,
-                    entity.getBbWidth(), entity.getBbHeight());
-            if (crossing.isEmpty()) {
-                continue;
-            }
+            PortalCrossingDetector.Crossing crossing = sweep.get().crossing();
             // 判定放在冷却之前：被开关拒掉的一次不该算"过门"，
             // 否则改完配置重启后，站在门里的玩家还得再等一个冷却才过得去。
             ResourceKey<Level> destinationDim = sideA ? link.dimB() : link.dimA();
@@ -333,11 +330,44 @@ public final class PortalTeleportService {
             PortalGeometry destination = dstEndpoint.resolve(links.frameProvider());
             // 只登记候选，不在遍历过程中立刻传送：跨门的长弦会同时命中多扇门，
             // 必须先收集、再按 t 排序取最小，否则遍历顺序会决定结果。
-            PendingTeleport candidate = new PendingTeleport(crossing.get().t(), entity, level, link, sideA,
+            PendingTeleport candidate = new PendingTeleport(crossing.t(), entity, level, link, sideA,
                     geometry, destination, destinationDim);
             pending.merge(entity.getUUID(), candidate,
                     (existing, incoming) -> incoming.t() < existing.t() ? incoming : existing);
         }
+    }
+
+    /** A real return may cross while exit hysteresis is locked; keep its full evidence, never stale feet. */
+    private Optional<PortalPredictionSampler.Sweep> observeExitReturn(ReturnProbe probe,PortalEndpoint endpoint,
+            PortalGeometry geometry,PortalPredictionSampler.Sample current,Entity entity,PortalLink link,boolean sideA,
+            boolean enabled,boolean exitBlocked) {
+        if(probe.lastObserved!=null && (current.time()-probe.lastObserved.time()!=1.0
+                || current.feet().distance(probe.lastObserved.feet())>MAX_CONTINUOUS_STEP)) {
+            probe.deferred=null;
+            probe.sampler.clear();
+        }
+        Optional<PortalPredictionSampler.Sweep> crossing=probe.sampler.observe(endpoint,current,
+                entity.getBbWidth(),entity.getBbHeight(),true);
+        probe.lastObserved=current;
+        double orientation=geometry.normal().dot(probe.exit.geometry().normal())<0?-1.0:1.0;
+        double exitSide=geometry.signedDistance(current.feet())*probe.exit.sign()*orientation;
+        if(exitSide>=-SAMPLE_PLANE_EPSILON)probe.deferred=null; // Returned to the original exit side.
+        if(exitBlocked && crossing.isPresent() && exitSide<-SAMPLE_PLANE_EPSILON) {
+            PortalPredictionSampler.Sweep hit=crossing.get();
+            PortalGeometry before=endpoint.resolve(space->Optional.of(hit.previous().pose()));
+            double beforeOrientation=before.normal().dot(probe.exit.geometry().normal())<0?-1.0:1.0;
+            if(before.signedDistance(hit.previous().feet())*probe.exit.sign()*beforeOrientation>SAMPLE_PLANE_EPSILON) {
+                probe.deferred=hit;
+                PortalTraversalDiagnostics.event("server.return_deferred",0L,entity.getUUID(),link.id(),sideA,
+                        "previousTime="+hit.previous().time(),"currentTime="+hit.current().time());
+            }
+        }
+        if(!enabled || probe.deferred==null)return Optional.empty();
+        PortalPredictionSampler.Sweep saved=probe.deferred;
+        probe.deferred=null;
+        PortalTraversalDiagnostics.event("server.return_released",0L,entity.getUUID(),link.id(),sideA,
+                "crossingTime="+saved.current().time(),"now="+current.time());
+        return Optional.of(saved);
     }
 
     /**
@@ -376,9 +406,26 @@ public final class PortalTeleportService {
                 PortalPredictionHandshake.TickDecision decision = predictionHandshake.onServerCrossing(
                         player.getUUID(), candidate.link().id(), candidate.sideA(), predictionSupported, now);
                 if (decision == PortalPredictionHandshake.TickDecision.ALREADY_CONFIRMED) {
+                    pendingWitnesses.remove(player.getUUID());
                     continue;
                 }
                 if (decision == PortalPredictionHandshake.TickDecision.WAIT_FOR_CONFIRMATION) {
+                    ServerGamePacketListenerAccessor access=(ServerGamePacketListenerAccessor)player.connection;
+                    if(access.aeroportal$getAwaitingPositionFromClient()!=null || player.isChangingDimension()) {
+                        predictionHandshake.cancelPending(player.getUUID());
+                        pendingWitnesses.remove(player.getUUID());
+                        continue;
+                    }
+                    pendingWitnesses.compute(player.getUUID(),(id,previous)-> {
+                        if(previous!=null && previous.player()==player && previous.connection()==player.connection
+                                && previous.epoch()==access.aeroportal$getAwaitingTeleport()
+                                && previous.candidate().link().id().equals(candidate.link().id())
+                                && previous.candidate().sideA()==candidate.sideA())return previous;
+                        PortalTraversalDiagnostics.event("server.witness",0L,player.getUUID(),candidate.link().id(),
+                                player.level().dimension().location(),player.position());
+                        return new PendingWitness(player,player.connection,access.aeroportal$getAwaitingTeleport(),candidate,
+                                vector(player.position()),now);
+                    });
                     // The tick is a witness, not permission to reset a negotiated client's position.
                     // Store the live point so the same crossing is not rediscovered on the next tick.
                     refreshSampleAfterTeleport(player.getUUID(), candidate.link(), candidate.sideA(),
@@ -394,6 +441,107 @@ public final class PortalTeleportService {
         }
     }
 
+    private void expireWitnesses(MinecraftServer server) {
+        for (UUID id : predictionHandshake.expire(server.overworld().getGameTime())) {
+            recoverExpiredWitness(id,server);
+        }
+    }
+
+    private void recoverExpiredWitness(UUID id,MinecraftServer server) {
+        PendingWitness witness=pendingWitnesses.remove(id);
+        clearSamplesFor(id);
+        if(witness==null) {
+            PortalTraversalDiagnostics.event("server.witness_missing",0L,id,"expired owner has no saved candidate");
+            return;
+        }
+        ServerPlayer player=witness.player();
+        long now=server.overworld().getGameTime();
+        PendingTeleport candidate=witness.candidate();
+        PortalTraversalDiagnostics.event("server.witness_expired",0L,id,candidate.link().id(),
+                "firstTick="+witness.firstTick(),"now="+now,"source="+witness.sourceFeet(),"current="+player.position());
+        ServerGamePacketListenerAccessor access=(ServerGamePacketListenerAccessor)player.connection;
+        consumedWitnesses.put(id,new ConsumedWitness(player,witness.connection(),candidate.link().id(),candidate.sideA(),now,false));
+        if(player.isRemoved() || player.isDeadOrDying() || player.isSleeping() || player.isPassenger()
+                || player.connection!=witness.connection() || player.isChangingDimension()
+                || player.level()!=candidate.level() || access.aeroportal$getAwaitingTeleport()!=witness.epoch()
+                || access.aeroportal$getAwaitingPositionFromClient()!=null
+                || !links.get(candidate.link().id()).filter(candidate.link()::equals).isPresent()) {
+            PortalTraversalDiagnostics.event("server.witness_cancelled",0L,id,candidate.link().id(),"owner/epoch/level changed");
+            return;
+        }
+        Vector3d current=vector(player.position());
+        double elapsed=Math.max(1.0,now-witness.firstTick());
+        if(!isFinite(current) || current.distance(witness.sourceFeet())>Math.min(16.0,MAX_CONTINUOUS_STEP*elapsed)) {
+            PortalTraversalDiagnostics.event("server.witness_cancelled",0L,id,candidate.link().id(),"reason=discontinuous position",
+                    "source="+witness.sourceFeet(),"current="+current,"elapsed="+elapsed);
+            return;
+        }
+        var frame=poseHistory.at(candidate.link(),candidate.sideA(),player.serverLevel().getGameTime(),player.serverLevel().getGameTime());
+        if(frame.isEmpty()) {
+            PortalTraversalDiagnostics.event("server.witness_cancelled",0L,id,candidate.link().id(),"reason=missing logical pose",
+                    "tick="+player.serverLevel().getGameTime());
+            return;
+        }
+        PortalGeometry src=frame.get().source(),dst=frame.get().destination();
+        // The player may have backed out while waiting. Do not teleport a return to the original side.
+        if(src.signedDistance(current)*candidate.geometry().signedDistance(witness.sourceFeet())<=0) {
+            PortalTraversalDiagnostics.event("server.witness_cancelled",0L,id,candidate.link().id(),"reason=backed out",
+                    "distance="+src.signedDistance(current),"witnessDistance="+candidate.geometry().signedDistance(witness.sourceFeet()));
+            return;
+        }
+        Vector3d velocity=PortalTransform.mapRelativeVelocity(src,dst,vector(player.getDeltaMovement()));
+        double sign=PortalTransform.exitSign(src,dst,current,velocity);
+        Vector3d mappedExit=PortalTransform.mapPosition(src,dst,current);
+        var exit=PortalExitPlacement.resolveMapped(dst,mappedExit,sign,
+                player.getBbWidth(),player.getBbHeight(),point->canPlacePlayer(player,point));
+        if(exit.isEmpty()) {
+            PortalTraversalDiagnostics.event("server.witness_cancelled",0L,id,candidate.link().id(),
+                    player.serverLevel().hasChunkAt(BlockPos.containing(mappedExit.x,mappedExit.y,mappedExit.z))
+                            ?"reason=exit obstructed":"reason=destination chunk unavailable",
+                    "mappedExit="+new Vec3(mappedExit.x,mappedExit.y,mappedExit.z),"source="+current,
+                    PortalTraversalDiagnostics.enabled()?describePlacementCollision(player,mappedExit):"");
+            // Bounded safe terminal: an obstructed exit must never be entered, and the witness must not
+            // simply vanish (that leaves the negotiated client waiting forever). Recover once on the
+            // source side, and let the late declaration receive a tombstone instead of a second crossing.
+            predictionHandshake.onFallbackApplied(id,candidate.link().id(),candidate.sideA(),now);
+            int recovery=hardRecoverCurrent(player);
+            consumedWitnesses.put(id,new ConsumedWitness(player,witness.connection(),candidate.link().id(),
+                    candidate.sideA(),now,true));
+            refreshSampleAfterTeleport(id,candidate.link(),candidate.sideA(),current,now);
+            PortalTraversalDiagnostics.event("server.witness_source_recovery",0L,id,candidate.link().id(),
+                    "source="+current,"teleportId="+recovery);
+            return;
+        }
+        // Mark consumed before touching the listener: late declarations can only receive a tombstone result.
+        predictionHandshake.onFallbackApplied(id,candidate.link().id(),candidate.sideA(),now);
+        consumedWitnesses.put(id,new ConsumedWitness(player,witness.connection(),candidate.link().id(),candidate.sideA(),now,true));
+        Vector3d target=exit.get();
+        Vector3d look=PortalTransform.rotateDirection(src,dst,vector(player.getLookAngle()));
+        float yaw=(float)Math.toDegrees(Math.atan2(-look.x,look.z));
+        float pitch=(float)Math.toDegrees(-Math.asin(Math.max(-1.0,Math.min(1.0,look.y))));
+        com.aeroportal.compat.SableCompat.clearPlotPosition(player);
+        BlockPos anchor=BlockPos.containing(target.x,target.y,target.z);
+        player.serverLevel().getChunkSource().addRegionTicket(TicketType.PORTAL,new ChunkPos(anchor),3,anchor);
+        player.connection.teleport(target.x,target.y,target.z,yaw,pitch);
+        player.setDeltaMovement(velocity.x,velocity.y,velocity.z);
+        player.setYHeadRot(yaw);player.setYBodyRot(yaw);
+        player.connection.resetPosition();
+        player.serverLevel().getChunkSource().move(player);
+        refreshSampleAfterTeleport(id,candidate.link(),candidate.sideA(),target,now);
+        recordCooldown(player,dst,sign,now);
+        playTeleportFeedback(player.serverLevel(),target);
+        PortalTraversalDiagnostics.event("server.fallback",0L,id,candidate.link().id(),player.level().dimension().location(),
+                "source="+current,"exit="+target,"awaiting="+access.aeroportal$getAwaitingPositionFromClient(),
+                "id="+access.aeroportal$getAwaitingTeleport());
+    }
+
+    private void cancelSweepWitness(ServerPlayer player,long now) {
+        PendingWitness pending=pendingWitnesses.remove(player.getUUID());
+        predictionHandshake.cancelPending(player.getUUID());
+        if(pending!=null)consumedWitnesses.put(player.getUUID(),new ConsumedWitness(player,player.connection,
+                pending.candidate().link().id(),pending.candidate().sideA(),now,false));
+    }
+
     /**
      * 传送后把采样刷新到出口落点。
      *
@@ -403,7 +551,11 @@ public final class PortalTeleportService {
     private void refreshSampleAfterTeleport(UUID entityId, PortalLink link, boolean sideA,
                                             Vector3d exitPos, long now) {
         clearSamplesFor(entityId);
-        samples.put(new SampleKey(entityId, link.id(), sideA), new Sample(new Vector3d(exitPos), now));
+        PortalEndpoint endpoint = sideA ? link.a() : link.b();
+        Pose frame = links.frameProvider().poseOf(endpoint.space()).orElse(Pose.IDENTITY);
+        PortalPredictionSampler sampler = new PortalPredictionSampler();
+        sampler.observe(endpoint, new PortalPredictionSampler.Sample(exitPos, frame, now), 0.0, 0.0, false);
+        samples.put(new SampleKey(entityId, link.id(), sideA), new SampleState(sampler, now,null));
     }
 
     /** 预测落点与玩家当前位置的最大允许差距（格）。超过说明上报的源点/确认过期或已失步。 */
@@ -429,6 +581,217 @@ public final class PortalTeleportService {
      * <p><b>只处理同维度。</b>跨维度时客户端没有目标维度的 {@code ClientLevel}，无从预测；
      * 那条路径继续走 {@link #handleSide} 的服务端权威传送 + 加载屏抑制。
      */
+    /** Swept v3 admission. Only server-owned history and geometry can determine the exit. */
+    public PortalPredictionResultPayload handleClientSweep(ServerPlayer player, PortalPredictSweepPayload payload) {
+        long now=player.serverLevel().getGameTime();
+        if(player.connection==null || payload==null)throw new IllegalArgumentException("Missing traversal connection or payload");
+        ServerGamePacketListenerAccessor access=(ServerGamePacketListenerAccessor)player.connection;
+        PortalSweepSession session=sweepSessions.computeIfAbsent(player.getUUID(),id->new PortalSweepSession());
+        int epoch=access.aeroportal$getAwaitingTeleport();
+        var decision=session.inspect(player,player.connection,player.level().dimension().location(),epoch,payload,now);
+        if(access.aeroportal$getAwaitingPositionFromClient()!=null) {
+            PortalPredictionResultPayload deferred=sweepResult(player,payload,Status.DEFERRED,Reason.AWAITING,new Vector3d(),epoch);
+            // Never replace a terminal cached result merely because another owner is now pending.
+            if(decision.disposition()==PortalSweepSession.Disposition.NEW)
+                session.remember(payload,deferred,epoch,now,false);
+            traceSweep("server.deferred",player,payload,Reason.AWAITING,null);
+            return deferred;
+        }
+        if(decision.disposition()==PortalSweepSession.Disposition.MODIFIED
+                || decision.disposition()==PortalSweepSession.Disposition.STALE) {
+            Reason reason=decision.disposition()==PortalSweepSession.Disposition.MODIFIED?Reason.REPLAY:Reason.STALE;
+            traceSweep("server.rejected",player,payload,reason,null);
+            return sweepResult(player,payload,Status.REJECTED,reason,new Vector3d(),-1);
+        }
+        if(decision.disposition()==PortalSweepSession.Disposition.CACHED) {
+            // A recovery query after a soft success has nothing to repair: the authoritative position is
+            // already the accepted exit, so replaying the original result must not emit a vanilla reset.
+            if(payload.recovery() && !session.recoveryApplied(payload.sequence())
+                    && decision.result().status()==Status.ACCEPTED) {
+                traceSweep("server.recovery_replay",player,payload,decision.result().reason(),player.position());
+                return decision.result();
+            }
+            if(payload.recovery() && !session.recoveryApplied(payload.sequence())) {
+                int recovery=hardRecoverCurrent(player);
+                PortalPredictionResultPayload recovered=sweepResult(player,payload,Status.RECOVERED,Reason.RECOVERY,new Vector3d(),recovery);
+                session.remember(payload,recovered,recovery,now,true);
+                traceSweep("server.recovered",player,payload,Reason.RECOVERY,player.position());
+                return recovered;
+            }
+            traceSweep("server.duplicate",player,payload,decision.result().reason(),null);
+            return decision.result();
+        }
+        ConsumedWitness consumed=consumedWitnesses.get(player.getUUID());
+        if(consumed!=null && consumed.player()==player && consumed.connection()==player.connection
+                && consumed.portalId().equals(payload.linkId()) && consumed.sideA()==payload.sideA()
+                && Double.isFinite(payload.currentTime()) && payload.currentTime()<=consumed.consumedAt()
+                && payload.currentTime()>=consumed.consumedAt()-PortalPoseHistory.MAX_AGE_TICKS
+                && now<=consumed.consumedAt()+PortalPoseHistory.MAX_AGE_TICKS) {
+            Status status=consumed.recovered()?Status.RECOVERED:Status.REJECTED;
+            Reason reason=consumed.recovered()?Reason.RECOVERY:Reason.STALE;
+            PortalPredictionResultPayload terminal=sweepResult(player,payload,status,reason,new Vector3d(),-1);
+            session.remember(payload,terminal,epoch,now,true);
+            traceSweep("server.recovered",player,payload,reason,player.position());
+            return terminal;
+        }
+        traceSweep("server.received",player,payload,Reason.NONE,null);
+        if(player.isRemoved() || player.isDeadOrDying() || player.isSleeping() || player.isPassenger()
+                || player.isChangingDimension() || !player.connection.hasChannel(PortalPredictSweepPayload.TYPE))
+            return rejectSweep(player,payload,session,Reason.INVALID,now,false);
+        if(payload.sequence()<=0 || !payload.dimension().equals(player.level().dimension().location())
+                || !finiteSweep(payload))return rejectSweep(player,payload,session,Reason.INVALID,now,true);
+        double span=payload.currentTime()-payload.previousTime();
+        if(span<0 || span>3 || payload.previousTime()<now-PortalPoseHistory.MAX_AGE_TICKS
+                || payload.currentTime()>now+1.0 || payload.currentTime()<now-PortalPoseHistory.MAX_AGE_TICKS
+                || payload.partialTick()<0 || payload.partialTick()>1)
+            return rejectSweep(player,payload,session,Reason.STALE,now,true);
+        PortalLink link=links.get(payload.linkId()).orElse(null);
+        if(link==null || !(payload.sideA()?link.dimA():link.dimB()).equals(player.level().dimension())
+                || !link.dimA().equals(link.dimB()))return rejectSweep(player,payload,session,Reason.GEOMETRY,now,true);
+        // Select exactly one logical tick for each sample before checking any intersection.
+        var previous=poseHistory.at(link,payload.sideA(),payload.previousTime(),now);
+        var current=poseHistory.at(link,payload.sideA(),payload.currentTime(),now);
+        var clientOld=poseHistory.at(link,payload.sideA(),Math.floor(payload.currentTime())-1.0,now);
+        var ownOld=poseHistory.at(link,payload.sideA(),now-1.0,now);
+        if(previous.isEmpty() || current.isEmpty() || clientOld.isEmpty() || ownOld.isEmpty())
+            return rejectSweep(player,payload,session,Reason.STALE,now,true);
+        PortalGeometry src=current.get().source(),dst=current.get().destination();
+        Vector3d previousLocal=previous.get().source().toLocal(payload.previousFeet());
+        Vector3d currentLocal=src.toLocal(payload.currentFeet());
+        double maxStep=MAX_CONTINUOUS_STEP*Math.max(span,0.05)+1.0e-4;
+        Vector3d visual=new Vector3d(payload.renderPreviousFeet()).lerp(payload.mappingFeet(),payload.partialTick());
+        if(previousLocal.distance(currentLocal)>maxStep
+                || visual.distance(payload.currentFeet())>1.0e-4
+                || payload.mappingFeet().distance(payload.currentFeet())>MAX_CONTINUOUS_STEP
+                || payload.mappingFeet().distance(payload.renderPreviousFeet())>MAX_CONTINUOUS_STEP
+                || payload.mappingFeet().distance(payload.entityPreviousFeet())>MAX_CONTINUOUS_STEP
+                || payload.mappingFeet().distance(vector(player.position()))>PREDICTION_MAX_PLAYER_DISTANCE
+                || payload.renderPreviousFeet().distance(new Vector3d(player.xo,player.yo,player.zo))>MAX_CONTINUOUS_STEP
+                || payload.entityPreviousFeet().distance(new Vector3d(player.xOld,player.yOld,player.zOld))>MAX_CONTINUOUS_STEP)
+            return rejectSweep(player,payload,session,Reason.UNREACHABLE,now,true);
+        var crossing=PortalCrossingDetector.detectEyeApertureCrossing(previous.get().source(),src,
+                payload.previousFeet(),payload.currentFeet(),player.getEyeHeight(),player.getBbWidth(),player.getBbHeight());
+        if(crossing.isEmpty() || crossing.get().local().distance(payload.intersectionLocal())>1.0e-4)
+            return rejectSweep(player,payload,session,Reason.GEOMETRY,now,true);
+        if(cooldown.isOnCooldown(player.getUUID(),now)
+                || cooldown.isBlockedByExitHysteresis(player.getUUID(),src,payload.mappingFeet(),now))
+            return rejectSweep(player,payload,session,Reason.COOLDOWN,now,true);
+        // The validated client endpoints define the canonical visual phase, never the claimed exit.
+        PortalEndpointMapping.State mapped=PortalEndpointMapping.map(clientOld.get().source(),clientOld.get().destination(),src,dst,
+                payload.mappingFeet(),payload.renderPreviousFeet(),payload.entityPreviousFeet(),
+                payload.partialTick(),player.getEyeHeight());
+        Vector3d velocity=PortalTransform.mapRelativeVelocity(src,dst,vector(player.getDeltaMovement()));
+        double exitSign=PortalTransform.exitSign(src,dst,payload.mappingFeet(),velocity);
+        var placed=PortalExitPlacement.resolveMapped(dst,mapped.current(),exitSign,player.getBbWidth(),player.getBbHeight(),
+                point->canPlacePlayer(player,point));
+        if(placed.isEmpty())return rejectSweep(player,payload,session,Reason.UNREACHABLE,now,true);
+        Vector3d exit=placed.get();
+        if(!isFinite(exit) || exit.distance(payload.claimedExit())>PREDICTION_MAX_CLAIMED_EXIT_ERROR)
+            return rejectSweep(player,payload,session,Reason.CLAIM,now,true);
+        Vector3d clearance=new Vector3d(exit).sub(mapped.current());
+        // Our xo/xOld belong to the receive tick's previous simulation step, not the client's old tick.
+        Vector3d endpointShift=new Vector3d(mapped.correction()).add(clearance);
+        Vector3d renderOld=PortalTransform.mapPosition(ownOld.get().source(),ownOld.get().destination(),
+                new Vector3d(player.xo,player.yo,player.zo)).add(endpointShift);
+        Vector3d entityOld=PortalTransform.mapPosition(ownOld.get().source(),ownOld.get().destination(),
+                new Vector3d(player.xOld,player.yOld,player.zOld)).add(endpointShift);
+        Vec3 look=player.getLookAngle();
+        Vector3d rotated=PortalTransform.rotateDirection(src,dst,vector(look));
+        float yaw=(float)Math.toDegrees(Math.atan2(-rotated.x,rotated.z));
+        float pitch=(float)Math.toDegrees(-Math.asin(Math.max(-1.0,Math.min(1.0,rotated.y))));
+        var confirmation=predictionHandshake.onClientConfirmation(player.getUUID(),payload.sequence(),payload.linkId(),payload.sideA(),now);
+        if(confirmation!=PortalPredictionHandshake.Confirmation.ACCEPTED)
+            return rejectSweep(player,payload,session,Reason.REPLAY,now,false);
+        pendingWitnesses.remove(player.getUUID());
+        softTeleportSweep(player,exit,velocity,yaw,pitch,renderOld,entityOld);
+        com.aeroportal.compat.SableCompat.clearPlotPosition(player);
+        refreshSampleAfterTeleport(player.getUUID(),link,payload.sideA(),exit,now);
+        recordCooldown(player,dst,exitSign,now);
+        playTeleportFeedback(player.serverLevel(),exit);
+        PortalPredictionResultPayload accepted=sweepResult(player,payload,Status.ACCEPTED,Reason.NONE,
+                new Vector3d(exit).sub(payload.claimedExit()),-1);
+        session.remember(payload,accepted,epoch,now,false);
+        traceSweep("server.accepted",player,payload,Reason.NONE,"exit="+exit+" clearance="+clearance);
+        return accepted;
+    }
+
+    private PortalPredictionResultPayload rejectSweep(ServerPlayer player,PortalPredictSweepPayload payload,
+            PortalSweepSession session,Reason reason,long now,boolean recover) {
+        int epoch=((ServerGamePacketListenerAccessor)player.connection).aeroportal$getAwaitingTeleport();
+        cancelSweepWitness(player,now);
+        int teleportId=recover?hardRecoverCurrent(player):-1;
+        if(recover)epoch=teleportId;
+        PortalPredictionResultPayload rejected=sweepResult(player,payload,Status.REJECTED,reason,new Vector3d(),teleportId);
+        session.remember(payload,rejected,epoch,now,recover);
+        traceSweep("server.rejected",player,payload,reason,player.position());
+        return rejected;
+    }
+
+    private static PortalPredictionResultPayload sweepResult(ServerPlayer player,PortalPredictSweepPayload payload,
+            Status status,Reason reason,Vector3d correction,int teleportId) {
+        return new PortalPredictionResultPayload(payload.sequence(),player.level().dimension().location(),status,reason,correction,teleportId);
+    }
+    private static boolean finiteSweep(PortalPredictSweepPayload p) {
+        return Double.isFinite(p.previousTime()) && Double.isFinite(p.currentTime()) && Double.isFinite(p.partialTick())
+                && isFinite(p.previousFeet()) && isFinite(p.currentFeet()) && isFinite(p.mappingFeet())
+                && isFinite(p.renderPreviousFeet()) && isFinite(p.entityPreviousFeet())
+                && isFinite(p.intersectionLocal()) && isFinite(p.claimedExit());
+    }
+    private static Vector3d vector(Vec3 value) { return new Vector3d(value.x,value.y,value.z); }
+    private static boolean canPlacePlayer(ServerPlayer player,Vector3d point) {
+        if(!isFinite(point) || !player.serverLevel().hasChunkAt(BlockPos.containing(point.x,point.y,point.z)))return false;
+        AABB box=player.getBoundingBox().move(point.x-player.getX(),point.y-player.getY(),point.z-player.getZ());
+        return player.serverLevel().noCollision(player,box.deflate(1.0e-7));
+    }
+    private static String describePlacementCollision(ServerPlayer player,Vector3d point) {
+        AABB box=player.getBoundingBox().move(point.x-player.getX(),point.y-player.getY(),point.z-player.getZ()).deflate(1.0e-7);
+        int blockCount=0;
+        java.util.List<String> blocks=new java.util.ArrayList<>();
+        for(var shape:player.serverLevel().getBlockCollisions(player,box)) {
+            if(shape.isEmpty())continue;
+            blockCount++;
+            if(blocks.size()<4) {
+                AABB bounds=shape.bounds();
+                BlockPos cell=BlockPos.containing((bounds.minX+bounds.maxX)*.5,(bounds.minY+bounds.maxY)*.5,
+                        (bounds.minZ+bounds.maxZ)*.5);
+                blocks.add(cell+"="+player.serverLevel().getBlockState(cell)+" bounds="+bounds);
+            }
+        }
+        return "box="+box+" blockShapes="+blockCount+" blocks="+blocks
+                +" entityShapes="+player.serverLevel().getEntityCollisions(player,box).size();
+    }
+
+    private static int hardRecoverCurrent(ServerPlayer player) {
+        // Only callers which have established no awaiting owner may enter here.
+        com.aeroportal.compat.SableCompat.clearPlotPosition(player);
+        player.connection.teleport(player.getX(),player.getY(),player.getZ(),player.getYRot(),player.getXRot());
+        player.connection.resetPosition();
+        player.serverLevel().getChunkSource().move(player);
+        return ((ServerGamePacketListenerAccessor)player.connection).aeroportal$getAwaitingTeleport();
+    }
+    private static void softTeleportSweep(ServerPlayer player,Vector3d exit,Vector3d velocity,float yaw,float pitch,
+            Vector3d renderOld,Vector3d entityOld) {
+        player.setPos(exit.x,exit.y,exit.z);
+        player.setDeltaMovement(velocity.x,velocity.y,velocity.z);
+        player.setYRot(yaw); player.setXRot(pitch); player.setYHeadRot(yaw); player.setYBodyRot(yaw);
+        player.xo=renderOld.x; player.yo=renderOld.y; player.zo=renderOld.z;
+        player.xOld=entityOld.x; player.yOld=entityOld.y; player.zOld=entityOld.z;
+        player.yRotO=yaw; player.xRotO=pitch; player.yHeadRotO=yaw; player.yBodyRotO=yaw;
+        player.connection.resetPosition();
+        player.serverLevel().getChunkSource().move(player);
+    }
+    private static void traceSweep(String phase,ServerPlayer player,PortalPredictSweepPayload payload,Reason reason,Object result) {
+        if(!PortalTraversalDiagnostics.enabled())return;
+        ServerGamePacketListenerAccessor a=(ServerGamePacketListenerAccessor)player.connection;
+        PortalTraversalDiagnostics.event(phase,payload.sequence(),reason,payload.linkId(),player.level().dimension().location(),
+                "source="+payload.previousFeet()+" -> "+payload.currentFeet(),"hit="+payload.intersectionLocal(),
+                "mapping="+payload.mappingFeet(),"claim="+payload.claimedExit(),result,
+                "ownOld="+new Vec3(player.xo,player.yo,player.zo)+" / "+new Vec3(player.xOld,player.yOld,player.zOld),
+                "alpha="+payload.partialTick(),"first="+new Vec3(a.aeroportal$getFirstGoodX(),a.aeroportal$getFirstGoodY(),a.aeroportal$getFirstGoodZ()),
+                "last="+new Vec3(a.aeroportal$getLastGoodX(),a.aeroportal$getLastGoodY(),a.aeroportal$getLastGoodZ()),
+                "awaiting="+a.aeroportal$getAwaitingPositionFromClient(),"id="+a.aeroportal$getAwaitingTeleport());
+    }
+
     public void handleClientPrediction(ServerPlayer player, long sequence, UUID linkId, boolean sideA,
                                        Vector3d feetBefore, Vector3d claimedExit) {
         if (player.isRemoved() || player.isDeadOrDying() || player.isSleeping() || player.isPassenger()
@@ -480,15 +843,14 @@ public final class PortalTeleportService {
             return;
         }
         // Sequence/door idempotence is updated only after all geometric and cooldown checks pass.
-        for (UUID expiredPrediction : predictionHandshake.expire(now)) {
-            clearSamplesFor(expiredPrediction);
-        }
+        expireWitnesses(player.server);
         if (predictionHandshake.onClientConfirmation(player.getUUID(), sequence, linkId, sideA, now)
                 != PortalPredictionHandshake.Confirmation.ACCEPTED) {
             return;
         }
         Vector3d exit = teleport(level, player, src, dst, toDim, now, feetBefore, true);
         if (exit != null) {
+            pendingWitnesses.remove(player.getUUID());
             // 客户端已经先把自己挪到了门后；服务端这里必须立刻把采样对齐到出口落点，
             // 否则下一 tick 会拿"穿门前旧样本 -> 门后新位置"这段预测位移当成物理过面，
             // 再触发一次 B -> A 把玩家甩回入口门后方。
@@ -822,19 +1184,6 @@ public final class PortalTeleportService {
         }
     }
 
-    /**
-     * 只刷新样本时间戳、保留其位置。
-     *
-     * <p>用于"本 tick 被冷却/滞回拦下"的情形：位置不动，下一 tick 仍能构成连续线段，
-     * 从而在锁解除后补上这次跨面判定。
-     */
-    private void keepSamplePosition(SampleKey key, long now) {
-        Sample existing = samples.get(key);
-        if (existing != null) {
-            samples.put(key, new Sample(existing.position(), now));
-        }
-    }
-
     private void clearSamplesFor(UUID entityId) {
         samples.keySet().removeIf(key -> key.entityId().equals(entityId));
     }
@@ -842,10 +1191,12 @@ public final class PortalTeleportService {
     private void recordCooldown(Entity entity, PortalGeometry exitPortal, double exitSign, long gameTime) {
         cooldown.record(entity.getUUID(), gameTime);
         cooldown.recordExit(entity.getUUID(), exitPortal, exitSign, gameTime);
+        exitReferences.put(entity.getUUID(),new ExitReference(exitPortal,exitSign>=0?1.0:-1.0,gameTime,entity.level().dimension()));
         // 载具带乘客穿门时顺带给所有乘客记录冷却与出口滞回，避免乘客在冷却期内下车立刻被吸回原门
         for (Entity passenger : entity.getIndirectPassengers()) {
             cooldown.record(passenger.getUUID(), gameTime);
             cooldown.recordExit(passenger.getUUID(), exitPortal, exitSign, gameTime);
+            exitReferences.put(passenger.getUUID(),new ExitReference(exitPortal,exitSign>=0?1.0:-1.0,gameTime,entity.level().dimension()));
         }
     }
 
@@ -853,11 +1204,15 @@ public final class PortalTeleportService {
         long now = server.overworld().getGameTime();
         samples.entrySet().removeIf(e -> now - e.getValue().tick() > SAMPLE_MAX_AGE);
         cooldown.prune(now);
+        exitReferences.values().removeIf(exit -> now-exit.tick()>TeleportCooldown.HYSTERESIS_MAX_TICKS);
         Set<UUID> activeIds = new HashSet<>();
         for (PortalLink link : links.all()) {
             activeIds.add(link.id());
         }
-        lastFrame.keySet().removeIf(k -> !activeIds.contains(k.linkId()));
+        samples.keySet().removeIf(k -> !activeIds.contains(k.linkId()));
+        poseHistory.retain(activeIds);
+        sweepSessions.values().forEach(session->session.prune(now));
+        consumedWitnesses.entrySet().removeIf(e->now-e.getValue().consumedAt()>PortalPoseHistory.MAX_AGE_TICKS);
     }
 
     private static AABB boundingBox(PortalGeometry g) {
