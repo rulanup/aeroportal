@@ -71,6 +71,13 @@ class ClientPortalTeleportPredictionTest {
     }
 
     @Test
+    void flightStepStaysBelowTheJumpResetThreshold() {
+        // 疾跑飞行 4.5 格/tick 必须远小于重置阈值，否则一步跨过门面就被当成 /tp 丢掉。
+        assertTrue(ClientPortalTeleportPrediction.MAX_STEP_DISTANCE >= 8.0,
+                "采样重置阈值过小，高速飞行会被当成瞬移：" + ClientPortalTeleportPrediction.MAX_STEP_DISTANCE);
+    }
+
+    @Test
     void stalledFrameWithFiveClientTicksPredictsOnlyOnce() {
         // 掉帧时一帧内会补跑多个 tick：预测成功后整段卡顿窗口都必须落在冷却期内，
         // 否则同一段位移会被再判一次 B -> A，把玩家甩回入口门后方一个门间距。

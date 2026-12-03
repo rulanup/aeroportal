@@ -59,11 +59,35 @@ class PortalPredictionGateTest {
     }
 
     @Test
+    void acceptsHighSpeedPredictionWhenTheClientAlreadyReachedTheExit() {
+        // 门对相距 64 格：客户端先预测到 B，服务端此时看到的玩家位置可能已经在出口附近。
+        assertTrue(PortalTeleportService.shouldAcceptPrediction(true, 64.0, 0.4, true, false, 0.5),
+                "已在预期出口附近的预测必须被接受，否则会橡皮筋拉回门 A 后方");
+        // 源点仍必须贴着门面：离门面太远一律拒绝
+        assertFalse(PortalTeleportService.shouldAcceptPrediction(true, 64.0, 2.5, true, false, 0.5));
+        // 既不在源点、也不在出口：仍拒绝（保留原有防伪造边界）
+        assertFalse(PortalTeleportService.shouldAcceptPrediction(true, 64.0, 0.4, true, false, 64.0));
+        // 还贴着源点：照旧接受
+        assertTrue(PortalTeleportService.shouldAcceptPrediction(true, 2.0, 0.4, true, false, 64.0));
+        // 冷却/跨维度仍一票否决
+        assertFalse(PortalTeleportService.shouldAcceptPrediction(true, 64.0, 0.4, true, true, 0.5));
+        assertFalse(PortalTeleportService.shouldAcceptPrediction(false, 64.0, 0.4, true, false, 0.5));
+    }
+
+    @Test
     void onlyAdjacentServerSamplesMayUseThePreviousFramePose() {
         // 动态门姿态按 tick 更新；位置样本若跳过一 tick，不能与上一帧姿态配对。
         assertTrue(PortalTeleportService.isSampleContinuous(10L, 11L));
         assertFalse(PortalTeleportService.isSampleContinuous(10L, 12L));
         assertFalse(PortalTeleportService.isSampleContinuous(12L, 10L));
+    }
+
+    @Test
+    void continuousStepLimitCoversCreativeFlight() {
+        // 创造模式疾跑飞行（含速度药水）实测 1.1~4.5 格/tick；上限必须留足余量，
+        // 否则一步跨过门面会被当成 /tp 跳变而丢弃跨面判定。
+        assertTrue(PortalTeleportService.MAX_CONTINUOUS_STEP >= 8.0,
+                "单 tick 连续位移上限过小，高速飞行会被误判为瞬移：" + PortalTeleportService.MAX_CONTINUOUS_STEP);
     }
 
     @Test

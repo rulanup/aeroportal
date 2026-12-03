@@ -60,6 +60,14 @@ public final class ClientPortalTeleportPrediction {
      */
     public static final int COOLDOWN_TICKS = 10;
 
+    /**
+     * 采样重置阈值（格）：只有超过这个距离的位移才当成一次性瞬移。
+     *
+     * <p>创造模式疾跑飞行（含斜向、速度药水）约 {@code 1.1 ~ 4.5} 格/tick，远低于此值；
+     * 若把阈值压到十几格以下，高速飞行的一步就会被当成 /tp 而丢掉跨面判定。
+     */
+    public static final double MAX_STEP_DISTANCE = 12.0;
+
     private static Vector3d lastFeet;
     private static long lastFeetTick = Long.MIN_VALUE;
     private static final Map<FrameKey, Pose> lastFrame = new HashMap<>();
@@ -218,8 +226,9 @@ public final class ClientPortalTeleportPrediction {
             lastFeetTick = tickCounter;
             return;
         }
-        if (lastFeet.distanceSquared(feet) > 16.0 * 16.0) {
-            // 发生非连续瞬移或长距拉回时重置采样点，避免形成长弦误穿门
+        if (lastFeet.distanceSquared(feet) > MAX_STEP_DISTANCE * MAX_STEP_DISTANCE) {
+            // 只对真正的一次性瞬移（/tp 等 > 12 格）重置采样点，避免形成长弦误穿门。
+            // 创造模式疾跑飞行实测 1.1~4.5 格/tick，必须照常参与线段求交，不能当成跳变丢掉。
             lastFeet = feet;
             lastFeetTick = tickCounter;
             return;

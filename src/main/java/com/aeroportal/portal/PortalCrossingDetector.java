@@ -152,10 +152,18 @@ public final class PortalCrossingDetector {
         Objects.requireNonNull(portal, "portal");
         Objects.requireNonNull(local, "local");
         double marginU = PortalTransform.safeHorizontalMargin(entityWidth);
-        double marginV = entityHeight > 0.0 && Double.isFinite(entityHeight)
-                ? entityHeight : 0.0;
-        return local.x >= marginU && local.x <= portal.width() - marginU
-                && local.y >= 0.0 && local.y <= portal.height() - marginV;
+        double height = entityHeight > 0.0 && Double.isFinite(entityHeight) ? entityHeight : 0.0;
+        if (local.x < marginU || local.x > portal.width() - marginU) {
+            return false;
+        }
+        if (height > portal.height()) {
+            // 整体比门洞还高：不可能完整穿过，不能因为躯干中心恰好落在洞里就放行。
+            return false;
+        }
+        // 采样点是**脚底**。飞行时脚底可能已低于门槛，而躯干才正对门洞，
+        // 因此按"躯干中心是否落在门洞竖直范围内"判定；脚底接地行走时中心是 height/2，同样通过。
+        double bodyCenter = local.y + height * 0.5;
+        return bodyCenter >= 0.0 && bodyCenter <= portal.height();
     }
 
     public static Optional<Crossing> detectApertureCrossing(PortalEndpoint portal, PortalFrameProvider frames,

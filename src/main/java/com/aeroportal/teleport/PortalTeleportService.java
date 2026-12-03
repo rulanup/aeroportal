@@ -45,7 +45,23 @@ import org.joml.Vector3d;
 public final class PortalTeleportService {
 
     private static final int SAMPLE_MAX_AGE = 40;
-    private static final double SEARCH_MARGIN = 2.0;
+
+    /**
+     * 单 tick 连续位移上限（格）。
+     *
+     * <p>创造模式疾跑飞行（含斜向、速度药水）实测约 {@code 1.1 ~ 4.5} 格/tick；这里留到 8 格，
+     * 只把真正的一次性瞬移（{@code /tp} 等 &gt; 12 格）当成跳变。
+     */
+    public static final double MAX_CONTINUOUS_STEP = 8.0;
+
+    /**
+     * 搜索盒在门面外扩的距离（格）。
+     *
+     * <p><b>必须至少覆盖一个 tick 的位移</b>：服务端只用"实体当前坐标"去查这个盒子。
+     * 盒子太小时，高速实体会在<b>已经越过门面之后</b>才第一次落进盒子——那时记下的第一个样本
+     * 就在门后，跨面线段永远拼不出来，表现正是"直接飞穿过去、不传送"。
+     */
+    private static final double SEARCH_MARGIN = MAX_CONTINUOUS_STEP;
 
     /**
      * 传送反馈参数。
@@ -219,6 +235,8 @@ public final class PortalTeleportService {
         // 先写回再判定：本 tick 后续实体与下一 tick 都用它，且避免同一 tick 内被自己覆盖
         lastFrame.put(frameKey, currentFrame);
         AABB search = boundingBox(geometry).inflate(SEARCH_MARGIN);
+        // 高速飞行：本 tick 的位移线段两端都必须被采样到，否则跨面判定会被整段跳过。
+        // 盒子按 MAX_CONTINUOUS_STEP 外扩后，单 tick ≤8 格的连续运动至少留下一次"门前样本"。
 
         long now = server.overworld().getGameTime();
         for (Entity entity : level.getEntitiesOfClass(Entity.class, search)) {
@@ -253,7 +271,10 @@ public final class PortalTeleportService {
                             entity.getUUID(), link.id(), sideA, now, geometry.toLocal(current),
                             cooldown.isOnCooldown(entity.getUUID(), now));
                 }
-                clearSamplesFor(entity.getUUID());
+                // 被冷却/滞回拦下的这一 tick **不能**把采样整段丢掉：等锁解除时这段跨面已经过去，
+                // 判定机会永久消失（实机表现为"该传没传"）。只刷新 tick、保留位置，
+                // 让锁解除后的第一 tick 仍能从"跨面前的那一侧"重新判定。
+                keepSamplePosition(new SampleKey(entity.getUUID(), link.id(), sideA), now);
                 continue;
             }
             SampleKey sampleKey = new SampleKey(entity.getUUID(), link.id(), sideA);
@@ -403,12 +424,15 @@ public final class PortalTeleportService {
                 src, srcLocal, player.getBbWidth(), player.getBbHeight());
         boolean blocked = cooldown.isOnCooldown(player.getUUID(), now)
                 || cooldown.isBlockedByExitHysteresis(player.getUUID(), src, feetBefore, now);
+        PortalGeometry predictedExit = (sideA ? link.b() : link.a()).resolve(links.frameProvider());
+        Vector3d expectedExit = PortalTransform.mapPosition(src, predictedExit, feetBefore);
         boolean accepted = shouldAcceptPrediction(
                 fromDim.equals(toDim),
                 player.position().distanceTo(new Vec3(feetBefore.x, feetBefore.y, feetBefore.z)),
                 Math.abs(src.signedDistance(feetBefore)),
                 insideAperture,
-                blocked);
+                blocked,
+                player.position().distanceTo(new Vec3(expectedExit.x, expectedExit.y, expectedExit.z)));
         if (!accepted) {
             return;
         }
@@ -443,14 +467,33 @@ public final class PortalTeleportService {
     public static boolean shouldAcceptPrediction(boolean sameDimension, double playerDistance,
                                                  double portalDistance, boolean insideAperture,
                                                  boolean onCooldown) {
+        return shouldAcceptPrediction(sameDimension, playerDistance, portalDistance, insideAperture,
+                onCooldown, Double.NaN);
+    }
+
+    /**
+     * 预测确认的准入判定（含"客户端已经落到出口"这一分支）。
+     *
+     * <p><b>为什么需要 {@code distanceToPredictedExit}：</b>高速飞行时客户端的移动包可能先于
+     * 确认包抵达，服务端看到的玩家位置已经在门 B 附近——此时它离上报的源点（门 A 前）可能有
+     * 五十多格。只按"离源点不能太远"判定就会把一次合法的高速穿门拒掉，随后把玩家拉回门 A 后方，
+     * 也就是橡皮筋。只要玩家要么还在源点附近、要么已经落在预期出口附近，都应当接受。
+     *
+     * @param distanceToPredictedExit 玩家当前位置到"按源点算出的出口落点"的距离；未知传 {@code NaN}
+     */
+    public static boolean shouldAcceptPrediction(boolean sameDimension, double playerDistance,
+                                                 double portalDistance, boolean insideAperture,
+                                                 boolean onCooldown, double distanceToPredictedExit) {
         if (!sameDimension || !insideAperture || onCooldown) {
             return false;
         }
         if (!Double.isFinite(playerDistance) || !Double.isFinite(portalDistance)) {
             return false;
         }
-        return playerDistance <= PREDICTION_MAX_PLAYER_DISTANCE
-                && portalDistance <= PREDICTION_MAX_PORTAL_DISTANCE;
+        boolean nearSource = playerDistance <= PREDICTION_MAX_PLAYER_DISTANCE;
+        boolean alreadyAtExit = Double.isFinite(distanceToPredictedExit)
+                && distanceToPredictedExit <= PREDICTION_MAX_PLAYER_DISTANCE;
+        return (nearSource || alreadyAtExit) && portalDistance <= PREDICTION_MAX_PORTAL_DISTANCE;
     }
 
     /**
@@ -662,6 +705,19 @@ public final class PortalTeleportService {
             if (passenger instanceof ServerPlayer serverPlayer) {
                 AeroPortalsNetwork.sendSuppressLoading(serverPlayer, LoadingScreenSuppression.DEFAULT_DURATION_TICKS);
             }
+        }
+    }
+
+    /**
+     * 只刷新样本时间戳、保留其位置。
+     *
+     * <p>用于"本 tick 被冷却/滞回拦下"的情形：位置不动，下一 tick 仍能构成连续线段，
+     * 从而在锁解除后补上这次跨面判定。
+     */
+    private void keepSamplePosition(SampleKey key, long now) {
+        Sample existing = samples.get(key);
+        if (existing != null) {
+            samples.put(key, new Sample(existing.position(), now));
         }
     }
 

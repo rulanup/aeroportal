@@ -109,6 +109,46 @@ class PortalCrossingDetectorTest {
     }
 
     @Test
+    void highSpeedFlightCrossingsStillHitTheAperture() {
+        PortalGeometry door = new PortalGeometry(new Vector3d(0, 64, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+
+        // 创造模式疾跑飞行常见步长：1.8 格/tick
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(door,
+                        new Vector3d(1.0, 65, -0.9), new Vector3d(1.0, 65, 0.9), 0.6, 1.8).isPresent(),
+                "1.8 格/tick 必须正常触发");
+        // 3.2 格/tick（速度药水 / 飞行加速）
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(door,
+                        new Vector3d(1.0, 65, -1.6), new Vector3d(1.0, 65, 1.6), 0.6, 1.8).isPresent(),
+                "3.2 格/tick 必须正常触发");
+
+        // 斜向高速：横向与法向同时大幅变化，不能被"高横向比蹭框"过滤误拦
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(door,
+                        new Vector3d(0.8, 65, -1.6), new Vector3d(1.2, 65, 1.6), 0.6, 1.8).isPresent(),
+                "斜向高速穿门必须正常触发");
+
+        // 反向对照：真正贴着侧柱且几乎无法向位移的慢速蹭边仍要拦住
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(door,
+                        new Vector3d(0.10, 65, 0.02), new Vector3d(0.12, 65, -0.02), 0.6, 1.8).isEmpty(),
+                "贴框慢速蹭边仍须拒绝");
+    }
+
+    @Test
+    void flyingBodyCenterStillPassesTheApertureWhileTallEntitiesAreRejected() {
+        PortalGeometry door = new PortalGeometry(new Vector3d(0, 64, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        // 飞行时脚底低于门槛 0.6 格，躯干中心仍在门洞内：必须放行
+        assertTrue(PortalCrossingDetector.isInsidePlayerAperture(
+                door, new Vector3d(1.0, -0.6, 0.0), 0.6, 1.8));
+        // 躯干中心已高出门顶：拒绝
+        assertFalse(PortalCrossingDetector.isInsidePlayerAperture(
+                door, new Vector3d(1.0, 2.2, 0.0), 0.6, 1.8));
+        // 整体比门洞高的实体不可能完整穿过
+        assertFalse(PortalCrossingDetector.isInsidePlayerAperture(
+                door, new Vector3d(1.0, 0.0, 0.0), 0.6, 3.2));
+    }
+
+    @Test
     void sideFrameMicroWobbleDoesNotCountAsAnApertureCrossing() {
         // 轨迹只在左门柱安全带内横向微晃；中心线虽过面，实体碰撞箱仍会擦柱，必须拒绝。
         assertTrue(PortalCrossingDetector.detectApertureCrossing(
