@@ -146,14 +146,19 @@ public final class PortalTeleportService {
         for (PortalLink link : allLinks) {
             pairCounts.merge(link.pairId(), 1, Integer::sum);
         }
+        // 先收集本 tick 所有合法候选，再按射线参数 t 取"最先碰到的那一扇门"。
+        // 掉帧后 prev->curr 可能是一条从入口门 A 前拉到出口门 B 附近的长弦，会同时与 A、B 相交；
+        // 若按遍历顺序先碰到 B，就会执行 B -> A 的逆向变换，把实体甩到 A 后方一个门间距处。
+        Map<UUID, PendingTeleport> pending = new HashMap<>();
         for (PortalLink link : allLinks) {
-            handleSide(server, link, true);
+            handleSide(server, link, true, pending);
             // 成对双向门已各自拥有独立的正/反 Link（均以 dimA 为入口），
             // 只对历史单条 Link 才兜底扫 B 侧，避免同一扇物理门每 tick 被重复扫描两次。
             if (pairCounts.getOrDefault(link.pairId(), 1) == 1) {
-                handleSide(server, link, false);
+                handleSide(server, link, false, pending);
             }
         }
+        applyPendingTeleports(pending, server);
         prune(server);
     }
 
@@ -193,7 +198,8 @@ public final class PortalTeleportService {
         samples.keySet().removeIf(k -> linksOnDim.contains(k.linkId()));
     }
 
-    private void handleSide(MinecraftServer server, PortalLink link, boolean sideA) {
+    private void handleSide(MinecraftServer server, PortalLink link, boolean sideA,
+                            Map<UUID, PendingTeleport> pending) {
         ServerLevel level = server.getLevel(sideA ? link.dimA() : link.dimB());
         if (level == null) {
             return;
@@ -296,9 +302,61 @@ public final class PortalTeleportService {
             }
             PortalEndpoint dstEndpoint = sideA ? link.b() : link.a();
             PortalGeometry destination = dstEndpoint.resolve(links.frameProvider());
-            // 门可能在动（船上）。速度必须两侧都算：只扣不加等于后退，只加不扣等于速度翻倍。
-            teleport(level, entity, geometry, destination, destinationDim, now);
+            // 只登记候选，不在遍历过程中立刻传送：跨门的长弦会同时命中多扇门，
+            // 必须先收集、再按 t 排序取最小，否则遍历顺序会决定结果。
+            PendingTeleport candidate = new PendingTeleport(crossing.get().t(), entity, level, link, sideA,
+                    geometry, destination, destinationDim);
+            pending.merge(entity.getUUID(), candidate,
+                    (existing, incoming) -> incoming.t() < existing.t() ? incoming : existing);
         }
+    }
+
+    /**
+     * 本 tick 待执行的传送（先收集后执行）。
+     *
+     * <p>{@code t} 是交点在 {@code prev -> curr} 线段上的归一化位置：越小表示越早被碰到。
+     */
+    private record PendingTeleport(double t, Entity entity, ServerLevel level, PortalLink link, boolean sideA,
+                                   PortalGeometry geometry, PortalGeometry destination,
+                                   ResourceKey<Level> destinationDim) {
+    }
+
+    /**
+     * 按 {@code t} 升序执行本 tick 的传送，每个实体只传一次。
+     *
+     * <p>传完立刻把该实体的采样刷新到出口落点并终止它本 tick 的后续候选——否则下一 tick 会把
+     * "A -> B 的那段预测/长位移"当成一次新的物理过面，再触发 {@code B -> A} 把玩家甩回去。
+     */
+    private void applyPendingTeleports(Map<UUID, PendingTeleport> pending, MinecraftServer server) {
+        if (pending.isEmpty()) {
+            return;
+        }
+        java.util.List<PendingTeleport> ordered = new java.util.ArrayList<>(pending.values());
+        ordered.sort(java.util.Comparator.comparingDouble(PendingTeleport::t));
+        long now = server.overworld().getGameTime();
+        for (PendingTeleport candidate : ordered) {
+            Entity entity = candidate.entity();
+            if (entity.isRemoved()) {
+                continue;
+            }
+            Vector3d exit = teleport(candidate.level(), entity, candidate.geometry(),
+                    candidate.destination(), candidate.destinationDim(), now);
+            if (exit != null) {
+                refreshSampleAfterTeleport(entity.getUUID(), candidate.link(), candidate.sideA(), exit, now);
+            }
+        }
+    }
+
+    /**
+     * 传送后把采样刷新到出口落点。
+     *
+     * <p>清掉该实体残留的所有旧采样（它们还停在入口门那一侧），再写入一条"出口落点"样本：
+     * 下一 tick 的线段就从落点开始，不会把这次传送的位移当成新的过面。
+     */
+    private void refreshSampleAfterTeleport(UUID entityId, PortalLink link, boolean sideA,
+                                            Vector3d exitPos, long now) {
+        clearSamplesFor(entityId);
+        samples.put(new SampleKey(entityId, link.id(), sideA), new Sample(new Vector3d(exitPos), now));
     }
 
     /** 预测落点与玩家当前位置的最大允许差距（格）。超过说明上报的源点不可信。 */
@@ -355,7 +413,13 @@ public final class PortalTeleportService {
             return;
         }
         PortalGeometry dst = (sideA ? link.b() : link.a()).resolve(links.frameProvider());
-        teleport(level, player, src, dst, toDim, now, feetBefore);
+        Vector3d exit = teleport(level, player, src, dst, toDim, now, feetBefore);
+        if (exit != null) {
+            // 客户端已经先把自己挪到了门后；服务端这里必须立刻把采样对齐到出口落点，
+            // 否则下一 tick 会拿"穿门前旧样本 -> 门后新位置"这段预测位移当成物理过面，
+            // 再触发一次 B -> A 把玩家甩回入口门后方。
+            refreshSampleAfterTeleport(player.getUUID(), link, sideA, exit, now);
+        }
     }
 
     public static boolean shouldAcceptPrediction(boolean sameDimension, double playerDistance,
@@ -429,9 +493,9 @@ public final class PortalTeleportService {
                 link.id(), destinationDim.location());
     }
 
-    private void teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
-                          ResourceKey<Level> destinationDim, long gameTime) {
-        teleport(level, entity, src, dst, destinationDim, gameTime,
+    private Vector3d teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
+                              ResourceKey<Level> destinationDim, long gameTime) {
+        return teleport(level, entity, src, dst, destinationDim, gameTime,
                 new Vector3d(entity.getX(), entity.getY(), entity.getZ()));
     }
 
@@ -447,8 +511,9 @@ public final class PortalTeleportService {
      * "源点必须贴着这扇门、且与玩家当前位置相距不远"验过了，客户端能决定的只有
      * "从门平面上哪一点穿过"，而这一点本来就由它自己决定。
      */
-    private void teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
-                          ResourceKey<Level> destinationDim, long gameTime, Vector3d sourcePos) {
+    /** @return 传送后的世界落点；未执行（目标维度缺失等）时为 {@code null} */
+    private Vector3d teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
+                              ResourceKey<Level> destinationDim, long gameTime, Vector3d sourcePos) {
         Vector3d pos = new Vector3d(sourcePos);
 
         // 速度用**相对语义**：getDeltaMovement() 在 Sable 载具上只含实体自身运动，
@@ -516,12 +581,12 @@ public final class PortalTeleportService {
             clearSamplesFor(entity.getUUID());
             recordCooldown(entity, dst, exitSign, gameTime);
             playTeleportFeedback(level, newPos);
-            return;
+            return newPos;
         }
 
         ServerLevel target = level.getServer().getLevel(destinationDim);
         if (target == null) {
-            return;
+            return null;
         }
         target.getChunkSource().addRegionTicket(TicketType.PORTAL, new ChunkPos(anchor), 3, anchor);
         // 在切维数据包发出前先激活客户端抑制窗口，保证 SuppressLoading 包先于 Respawn 包抵达
@@ -545,6 +610,7 @@ public final class PortalTeleportService {
             playTeleportFeedback(target, newPos);
         }
         clearSamplesFor(entity.getUUID());
+        return moved != null ? newPos : null;
     }
 
     /**

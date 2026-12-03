@@ -76,7 +76,38 @@ public final class PortalCrossingDetector {
      * <p>{@code point} 是<b>当前帧</b>的世界坐标；{@code local} 是门面局部坐标 {@code (u, v, d)}，
      * 与坐标系无关（{@code u}/{@code v} 沿门的两个轴、{@code d} 沿法向，交点上恒为 0）。
      */
-    public record Crossing(Vector3d point, Vector3d local) {
+    public record Crossing(Vector3d point, Vector3d local, double t) {
+    }
+
+    /** 候选交点及其所属对象：{@code t} 是交点在 {@code prev -> curr} 线段上的归一化位置。 */
+    public record Candidate<T>(double t, T value) {
+    }
+
+    /**
+     * 在多个候选门中取**沿运动方向最先碰到**的那一个（{@code t} 最小）。
+     *
+     * <p><b>为什么必须按 {@code t} 排序、而不是按遍历顺序：</b>掉帧时客户端会一次补跑多个 tick，
+     * 采样线段可能从入口门 A 前一直拉到出口门 B 附近（{@code prevPos≈A}、{@code currPos≈B}）。
+     * 这条长弦会同时与 A（{@code t≈0}）和 B（{@code t≈1}）相交。若先遍历到 B，就会执行
+     * {@code B -> A} 的逆向变换，把实体沿位移反向甩到 A 后方恰好一个门间距处——正是掉帧时
+     * "被传到入口门后面"的成因。取最小 {@code t} 才等价于"实体真正先穿过哪一扇门"。
+     *
+     * <p>纯函数、无状态：服务端 tick 与客户端预测共用同一份顺序语义。
+     */
+    public static <T> java.util.Optional<T> firstByRayOrder(java.util.List<Candidate<T>> candidates) {
+        if (candidates == null || candidates.isEmpty()) {
+            return java.util.Optional.empty();
+        }
+        Candidate<T> best = null;
+        for (Candidate<T> candidate : candidates) {
+            if (candidate == null || !Double.isFinite(candidate.t())) {
+                continue;
+            }
+            if (best == null || candidate.t() < best.t()) {
+                best = candidate;
+            }
+        }
+        return best == null ? java.util.Optional.empty() : java.util.Optional.of(best.value());
     }
 
     /**
@@ -181,7 +212,8 @@ public final class PortalCrossingDetector {
             return Optional.empty();
         }
         Crossing localCrossing = hit.get();
-        return Optional.of(new Crossing(currentFrame.transform(localCrossing.point()), localCrossing.local()));
+        return Optional.of(new Crossing(currentFrame.transform(localCrossing.point()), localCrossing.local(),
+                localCrossing.t()));
     }
 
     /**
@@ -240,7 +272,8 @@ public final class PortalCrossingDetector {
         // 落点换回世界：上层（传送、粒子、音效）只认世界坐标。
         // 用**当前**帧变换而不是上一帧：门在动，「上一 tick 门在哪」已经不是「门现在在哪」，
         // 上层要的正是此刻的位置（PortalTeleportService 拿实体的当前坐标做映射，与这里一致）。
-        return Optional.of(new Crossing(currentFrame.transform(localCrossing.point()), localCrossing.local()));
+        return Optional.of(new Crossing(currentFrame.transform(localCrossing.point()), localCrossing.local(),
+                localCrossing.t()));
     }
 
     /**
@@ -269,7 +302,7 @@ public final class PortalCrossingDetector {
         if (!portal.containsLocal(local.x, local.y)) {
             return Optional.empty();
         }
-        return Optional.of(new Crossing(hit, local));
+        return Optional.of(new Crossing(hit, local, t));
     }
 
     private static Optional<Crossing> intersectAperture(PortalGeometry portal, Vector3d previous, Vector3d current) {

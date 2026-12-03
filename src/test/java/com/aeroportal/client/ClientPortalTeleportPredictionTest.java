@@ -71,6 +71,23 @@ class ClientPortalTeleportPredictionTest {
     }
 
     @Test
+    void stalledFrameWithFiveClientTicksPredictsOnlyOnce() {
+        // 掉帧时一帧内会补跑多个 tick：预测成功后整段卡顿窗口都必须落在冷却期内，
+        // 否则同一段位移会被再判一次 B -> A，把玩家甩回入口门后方一个门间距。
+        long predictedAt = 100L;
+        long cooldownUntil = predictedAt + ClientPortalTeleportPrediction.COOLDOWN_TICKS;
+        assertTrue(ClientPortalTeleportPrediction.COOLDOWN_TICKS >= 5,
+                "冷却窗口必须覆盖一帧内可能的补帧 tick 数，实测 " + ClientPortalTeleportPrediction.COOLDOWN_TICKS);
+        for (long tick = predictedAt + 1; tick <= predictedAt + 5; tick++) {
+            assertFalse(ClientPortalTeleportPrediction.shouldDetectNow(false, false, tick < cooldownUntil, true),
+                    "tick=" + tick + " 仍在预测后的冷却窗口内，必须拒绝再次判定");
+        }
+        // 窗口结束后恢复正常判定，不能把冷却变成永久锁死。
+        assertTrue(ClientPortalTeleportPrediction.shouldDetectNow(false, false, cooldownUntil < cooldownUntil, true));
+        assertTrue(ClientPortalTeleportPrediction.shouldDetectNow(false, false, false, true));
+    }
+
+    @Test
     void testPredictionUsesStrictPlayerSizedInnerAperture() {
         PortalGeometry door = new PortalGeometry(
                 new Vector3d(), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0);

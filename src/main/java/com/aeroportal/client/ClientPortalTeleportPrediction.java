@@ -69,6 +69,16 @@ public final class ClientPortalTeleportPrediction {
     private static double lastExitSign = 1.0;
     private static long lastExitTick = Long.MIN_VALUE;
 
+    /**
+     * 刚预测穿出的那扇出口门，以及拒绝反向候选的截止 tick。
+     *
+     * <p>低 FPS 时一帧内可能补跑多个 tick；预测完 {@code A -> B} 后，玩家位置已经被写成 B 侧落点，
+     * 而"上一帧采样"还停在 A 前。若同一次卡顿窗口内再判一次，就会用这段位移触发
+     * {@code B -> A}，把玩家甩回入口门后方。锁定到冷却结束即可覆盖整个补帧窗口。
+     */
+    private static PortalGeometry predictedExitPortal;
+    private static long predictedUntilTick = Long.MIN_VALUE;
+
     private record FrameKey(UUID linkId, boolean sideA) {
     }
 
@@ -134,6 +144,8 @@ public final class ClientPortalTeleportPrediction {
         lastExitPortal = null;
         lastExitSign = 1.0;
         lastExitTick = Long.MIN_VALUE;
+        predictedExitPortal = null;
+        predictedUntilTick = Long.MIN_VALUE;
         pendingConfirmation = null;
     }
 
@@ -213,13 +225,20 @@ public final class ClientPortalTeleportPrediction {
             return;
         }
         PortalFrameProvider frames = PortalRenderHook.frameProvider();
+        java.util.List<PortalCrossingDetector.Candidate<CrossingCandidate>> candidates = new java.util.ArrayList<>();
         for (PortalLink link : ClientPortalCache.links()) {
             if (!link.dimA().equals(link.dimB()) || !link.dimA().equals(minecraft.level.dimension())) {
                 continue;
             }
-            if (tryCross(player, link, frames, feet)) {
-                return;
-            }
+            detectCandidate(player, link, frames, feet).ifPresent(candidates::add);
+        }
+        // 掉帧补帧时 prev -> curr 可能是一条同时穿过入口门 A 与出口门 B 的长弦。
+        // 只认 t 最小（最先碰到）的那一扇：否则遍历顺序一旦先碰到 B，就会执行 B -> A 的
+        // 逆向变换，把玩家沿位移反向甩到 A 后方恰好一个门间距处。
+        java.util.Optional<CrossingCandidate> earliest = PortalCrossingDetector.firstByRayOrder(candidates);
+        if (earliest.isPresent()
+                && tryCross(player, earliest.get().link(), frames, feet, earliest.get().crossing())) {
+            return;
         }
         lastFeet = feet;
         lastFeetTick = tickCounter;
@@ -246,8 +265,18 @@ public final class ClientPortalTeleportPrediction {
 
     private static volatile Pending pendingConfirmation;
 
-    private static boolean tryCross(LocalPlayer player, PortalLink link, PortalFrameProvider frames,
-                                    Vector3d feet) {
+    /** 一次候选过面：所属门、交点与射线参数。 */
+    private record CrossingCandidate(double t, PortalLink link, PortalCrossingDetector.Crossing crossing) {
+    }
+
+    /**
+     * 检测某一扇门本帧是否被穿过（只做判定，不产生副作用地传送）。
+     *
+     * <p>丢帧窗口内若刚刚预测过 {@code A -> B}，则拒绝"从出口门再穿回去"的反向候选：
+     * 那时的长位移是补帧造成的位移，不是物理走过门 B，重复触发会把玩家甩回入口门。
+     */
+    private static Optional<PortalCrossingDetector.Candidate<CrossingCandidate>> detectCandidate(
+            LocalPlayer player, PortalLink link, PortalFrameProvider frames, Vector3d feet) {
         PortalEndpoint endpoint = link.a();
         Pose currentFrame = frames.poseOf(endpoint.space()).orElse(Pose.IDENTITY);
         FrameKey key = new FrameKey(link.id(), true);
@@ -255,13 +284,38 @@ public final class ClientPortalTeleportPrediction {
         // 先写回再判定：下一 tick 用当前姿态做"上一 tick"，顺序反了差分恒为零
         lastFrame.put(key, currentFrame);
 
+        PortalGeometry src = endpoint.resolve(frames);
+        if (isReverseOfPendingPrediction(src)) {
+            return Optional.empty();
+        }
         Optional<PortalCrossingDetector.Crossing> crossing =
                 PortalCrossingDetector.detectApertureCrossing(endpoint, frames, previousFrame, lastFeet, feet,
                         player.getBbWidth(), player.getBbHeight());
         if (crossing.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(new PortalCrossingDetector.Candidate<>(
+                crossing.get().t(), new CrossingCandidate(crossing.get().t(), link, crossing.get())));
+    }
+
+    /**
+     * 该门是否就是"刚预测穿出"的那扇门（即反向）。
+     *
+     * <p>锁定窗口内拒绝它，防止低 FPS 补帧时用同一段位移再触发一次反向传送。
+     */
+    private static boolean isReverseOfPendingPrediction(PortalGeometry candidateSource) {
+        if (predictedExitPortal == null || candidateSource == null) {
             return false;
         }
+        if (tickCounter >= predictedUntilTick && pendingConfirmation == null) {
+            return false;
+        }
+        return TeleportCooldown.isSamePortalAperture(predictedExitPortal, candidateSource);
+    }
 
+    private static boolean tryCross(LocalPlayer player, PortalLink link, PortalFrameProvider frames,
+                                    Vector3d feet, PortalCrossingDetector.Crossing crossing) {
+        PortalEndpoint endpoint = link.a();
         PortalGeometry src = endpoint.resolve(frames);
         if (shouldBlockByExitHysteresis(src, feet, lastExitPortal, lastExitSign, tickCounter - lastExitTick)) {
             return false;
@@ -298,6 +352,8 @@ public final class ClientPortalTeleportPrediction {
         lastExitPortal = dst;
         lastExitSign = exitSign;
         lastExitTick = tickCounter;
+        predictedExitPortal = dst;
+        predictedUntilTick = cooldownUntil;
         // 穿门后插值端点必须立刻换成映射后的位置，否则下一 tick 会从旧位置再判一次
         lastFeet = newFeet;
         lastFeetTick = tickCounter;
