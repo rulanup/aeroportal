@@ -9,6 +9,7 @@ import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
@@ -62,6 +63,34 @@ public abstract class EntityRenderDispatcherMixin {
             if (entity == minecraft.player || entity.shouldRender(camX, camY, camZ)) {
                 cir.setReturnValue(true);
             }
+        }
+    }
+
+    /**
+     * 离屏通道渲染本地玩家前，临时把投影换成标准透视。
+     *
+     * <p>斜投影的近平面贴在出口门面上；玩家半身探过门面时，探过去的那半截落在近平面后方会被裁掉。
+     * 实体不需要靠近平面做门面遮挡，因此这里单独用标准投影渲染它，返回时立即恢复斜投影。
+     */
+    @Inject(method = "render", at = @At("HEAD"))
+    private void aeroportal$beginUnclippedLocalPlayerRender(Entity entity, double x, double y, double z,
+                                                            float yRot, float partialTick,
+                                                            com.mojang.blaze3d.vertex.PoseStack poseStack,
+                                                            net.minecraft.client.renderer.MultiBufferSource bufferSource,
+                                                            int packedLight, CallbackInfo ci) {
+        if (entity == Minecraft.getInstance().player) {
+            PortalRenderHook.beginUnclippedLocalPlayerProjection();
+        }
+    }
+
+    @Inject(method = "render", at = @At("RETURN"))
+    private void aeroportal$endUnclippedLocalPlayerRender(Entity entity, double x, double y, double z,
+                                                          float yRot, float partialTick,
+                                                          com.mojang.blaze3d.vertex.PoseStack poseStack,
+                                                          net.minecraft.client.renderer.MultiBufferSource bufferSource,
+                                                          int packedLight, CallbackInfo ci) {
+        if (entity == Minecraft.getInstance().player) {
+            PortalRenderHook.endUnclippedLocalPlayerProjection();
         }
     }
 }

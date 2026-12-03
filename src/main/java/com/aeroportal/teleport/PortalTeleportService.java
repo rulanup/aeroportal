@@ -437,7 +437,7 @@ public final class PortalTeleportService {
             return;
         }
         PortalGeometry dst = (sideA ? link.b() : link.a()).resolve(links.frameProvider());
-        Vector3d exit = teleport(level, player, src, dst, toDim, now, feetBefore);
+        Vector3d exit = teleport(level, player, src, dst, toDim, now, feetBefore, true);
         if (exit != null) {
             // 客户端已经先把自己挪到了门后；服务端这里必须立刻把采样对齐到出口落点，
             // 否则下一 tick 会拿"穿门前旧样本 -> 门后新位置"这段预测位移当成物理过面，
@@ -555,8 +555,52 @@ public final class PortalTeleportService {
      * "从门平面上哪一点穿过"，而这一点本来就由它自己决定。
      */
     /** @return 传送后的世界落点；未执行（目标维度缺失等）时为 {@code null} */
+    /**
+     * 是否走"静默落位"（不下发 {@code ClientboundPlayerPositionPacket}）。
+     *
+     * <p>客户端预测过门时它<b>已经</b>把自己挪到了出口，服务端只需要把权威位置对齐到同一落点。
+     * 若此时仍走 {@code ServerPlayer#teleportTo} → {@code connection.teleport}，原版会发一个位置重置包
+     * 并把 {@code awaitingPositionFromClient} 置位：客户端插值被清零、期间移动包被丢弃，
+     * 表现就是过门瞬间卡一下。静默落位只写服务端状态，客户端的插值增量因此保持连续。
+     */
+    public static boolean shouldUseSoftTeleport(boolean clientPredicted, boolean sameDimension,
+                                                boolean serverPlayer) {
+        return clientPredicted && sameDimension && serverPlayer;
+    }
+
+    /**
+     * 静默落位：只更新服务端权威状态，不发位置重置包。
+     *
+     * <p>同时把"上一 tick 位置"写成<b>映射后的上一 tick 位置</b>，让插值区间两端都落在门后，
+     * 其他客户端看到的也是同一幅位移，不会出现一条横跨两扇门的长拖影。
+     */
+    private static void softTeleport(ServerPlayer player, Vector3d pos, Vector3d vel,
+                                     float yaw, float pitch, Vector3d mappedPrevious) {
+        player.setPos(pos.x, pos.y, pos.z);
+        player.setDeltaMovement(vel.x, vel.y, vel.z);
+        player.setYRot(yaw);
+        player.setXRot(pitch);
+        player.setYHeadRot(yaw);
+        player.setYBodyRot(yaw);
+        player.xo = mappedPrevious.x;
+        player.yo = mappedPrevious.y;
+        player.zo = mappedPrevious.z;
+        player.xOld = mappedPrevious.x;
+        player.yOld = mappedPrevious.y;
+        player.zOld = mappedPrevious.z;
+        player.yRotO = yaw;
+        player.xRotO = pitch;
+        // 刻意不调用 connection.teleport(...)：它才是"卡一下"的来源。
+    }
+
     private Vector3d teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
                               ResourceKey<Level> destinationDim, long gameTime, Vector3d sourcePos) {
+        return teleport(level, entity, src, dst, destinationDim, gameTime, sourcePos, false);
+    }
+
+    private Vector3d teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
+                              ResourceKey<Level> destinationDim, long gameTime, Vector3d sourcePos,
+                              boolean clientPredicted) {
         Vector3d pos = new Vector3d(sourcePos);
 
         // 速度用**相对语义**：getDeltaMovement() 在 Sable 载具上只含实体自身运动，
@@ -610,13 +654,23 @@ public final class PortalTeleportService {
         if (destinationDim.equals(level.dimension())) {
             // 同维度远距离传送同样给落点区块挂 PORTAL 票据，确保跨区块落地的实体保持 ENTITY_TICKING
             level.getChunkSource().addRegionTicket(TicketType.PORTAL, new ChunkPos(anchor), 3, anchor);
-            entity.teleportTo(newPos.x, newPos.y, newPos.z);
-            entity.setDeltaMovement(newVel.x, newVel.y, newVel.z);
-            entity.setYRot(yaw);
-            entity.setXRot(pitch);
-            if (entity instanceof LivingEntity living) {
-                living.setYHeadRot(yaw);
-                living.setYBodyRot(yaw);
+            // 客户端已经预测到同一落点时走静默落位：不重置插值、不丢移动包。
+            // 只有当服务端算出的落点与客户端当前位置足够接近时才这么做——否则仍用
+            // teleportTo 下发权威位置，让客户端被纠正，避免两边长期错位。
+            boolean soft = shouldUseSoftTeleport(clientPredicted, true, entity instanceof ServerPlayer)
+                    && entity.position().distanceToSqr(newPos.x, newPos.y, newPos.z) <= 4.0;
+            if (soft) {
+                softTeleport((ServerPlayer) entity, newPos, newVel, yaw, pitch,
+                        PortalTransform.mapPosition(src, dst, sourcePos));
+            } else {
+                entity.teleportTo(newPos.x, newPos.y, newPos.z);
+                entity.setDeltaMovement(newVel.x, newVel.y, newVel.z);
+                entity.setYRot(yaw);
+                entity.setXRot(pitch);
+                if (entity instanceof LivingEntity living) {
+                    living.setYHeadRot(yaw);
+                    living.setYBodyRot(yaw);
+                }
             }
             // Sable 可能在这个实体上记着"我在哪艘船的 plot 坐标"；同维度传送后它仍指向旧船，
             // 下一 tick 的 updateSubLevelPosition 会把实体重投影回去（表现为过门后闪回）。

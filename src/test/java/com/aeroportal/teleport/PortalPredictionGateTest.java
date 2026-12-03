@@ -1,7 +1,11 @@
 package com.aeroportal.teleport;
 
+import com.aeroportal.portal.PortalGeometry;
+import com.aeroportal.portal.PortalTransform;
+import org.joml.Vector3d;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -80,6 +84,37 @@ class PortalPredictionGateTest {
         assertTrue(PortalTeleportService.isSampleContinuous(10L, 11L));
         assertFalse(PortalTeleportService.isSampleContinuous(10L, 12L));
         assertFalse(PortalTeleportService.isSampleContinuous(12L, 10L));
+    }
+
+    @Test
+    void softTeleportOnlyForPredictedSameDimensionPlayers() {
+        // 客户端已预测到同一落点 → 只对齐服务端状态，不下发位置重置包（避免过门卡顿）
+        assertTrue(PortalTeleportService.shouldUseSoftTeleport(true, true, true));
+        // 服务端权威路径（没有客户端预测）仍必须下发位置包，否则客户端不会动
+        assertFalse(PortalTeleportService.shouldUseSoftTeleport(false, true, true));
+        // 跨维度必须走 changeDimension，不能静默落位
+        assertFalse(PortalTeleportService.shouldUseSoftTeleport(true, false, true));
+        // 非玩家实体没有"客户端预测"这回事
+        assertFalse(PortalTeleportService.shouldUseSoftTeleport(true, true, false));
+    }
+
+    @Test
+    void mappedPreviousPositionKeepsTheSameInterpolationDelta() {
+        PortalGeometry src = new PortalGeometry(new Vector3d(0, 64, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        PortalGeometry dst = new PortalGeometry(new Vector3d(64, 64, 0),
+                new Vector3d(-1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        Vector3d previous = new Vector3d(1.0, 65.0, 0.4);
+        Vector3d current = new Vector3d(1.0, 65.0, -0.2);
+
+        Vector3d mappedPrevious = PortalTransform.mapPosition(src, dst, previous);
+        Vector3d mappedCurrent = PortalTransform.mapPosition(src, dst, current);
+
+        // 门变换是刚体变换：映射后"上一 tick 位置 → 本 tick 位置"的位移模长必须与过门前一致。
+        // 静默落位正是靠这一点保持插值增量连续，不会出现横跨两扇门的长拖影。
+        assertEquals(previous.distance(current), mappedPrevious.distance(mappedCurrent), 1e-9,
+                "映射后的插值增量必须与过门前同幅");
+        assertTrue(mappedPrevious.distance(mappedCurrent) > 0.0);
     }
 
     @Test

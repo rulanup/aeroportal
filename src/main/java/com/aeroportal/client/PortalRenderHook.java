@@ -87,6 +87,9 @@ public final class PortalRenderHook {
     public static volatile boolean lastMvStackDecoupled;
     /** 最近一层离屏通道中，实体批次使用的全局投影是否与 terrain 显式投影一致。 */
     public static volatile boolean lastProjectionAligned;
+    /** LocalPlayer 标准投影的嵌套栈（渲染线程专用）。 */
+    private static final java.util.Deque<ProjectionState> unclippedLocalPlayerProjections =
+            new java.util.ArrayDeque<>();
     private static volatile boolean probeLocalPlayerRenderedInPass;
     private static volatile boolean probeLocalPlayerSupplemented;
     /**
@@ -1253,7 +1256,16 @@ public final class PortalRenderHook {
                     buffers.endBatch();
                     PoseStack entityPose = new PoseStack();
                     int light = dispatcher.getPackedLightCoords(player, partialTick);
-                    dispatcher.render(player, px, py, pz, rotY, partialTick, entityPose, buffers, light);
+                    // 半身探过门面时，斜近平面会把探过去的那半截切掉；
+                    // 补画同样改用标准投影，画完立刻恢复斜投影（异常也恢复）。
+                    boolean unclipped = beginUnclippedLocalPlayerProjection();
+                    try {
+                        dispatcher.render(player, px, py, pz, rotY, partialTick, entityPose, buffers, light);
+                    } finally {
+                        if (unclipped) {
+                            endUnclippedLocalPlayerProjection();
+                        }
+                    }
                 },
                 () -> {
                     try {
@@ -1373,6 +1385,55 @@ public final class PortalRenderHook {
             maxZ = Math.max(maxZ, v.z);
         }
         return new AABB(minX, minY, minZ, maxX, maxY, maxZ);
+    }
+
+    /**
+     * 离屏层里渲染 {@code LocalPlayer} 时是否应临时改用**标准（未斜切）投影**。
+     *
+     * <p>斜投影把近平面贴在出口门面上，玩家半身探过门面时，探过去的那半截身体落在近平面后方，
+     * 会被 GPU 直接切掉（IP 的 {@code FrontClipping} 处理的就是同一件事）。实体不需要门面裁剪
+     * ——门面遮挡由门框几何本身负责——所以对 LocalPlayer 单独用标准透视即可完整显示。
+     */
+    static boolean shouldUseUnclippedLocalPlayerProjection(boolean offscreen, boolean isLocalPlayer,
+                                                           Matrix4f standardProjection) {
+        return offscreen && isLocalPlayer && standardProjection != null;
+    }
+
+    /** 临时改用标准投影，返回是否真的切换了（调用方必须按返回值成对调用 {@link #endUnclippedLocalPlayerProjection()}）。 */
+    public static boolean beginUnclippedLocalPlayerProjection() {
+        if (!PortalRenderContext.isRendering()) {
+            return false;
+        }
+        return beginUnclippedLocalPlayerProjection(PortalRenderContext.standardProjection());
+    }
+
+    /**
+     * 渲染 LocalPlayer 期间该用的投影矩阵：有标准投影就用它，否则保持当前（斜投影）。
+     *
+     * <p>纯函数，单测可直接打；{@link RenderSystem} 的写入只在渲染线程发生，不能进单测。
+     */
+    static Matrix4f unclippedProjectionFor(Matrix4f standard, Matrix4f current) {
+        return standard == null ? current : new Matrix4f(standard);
+    }
+
+    /** 显式给定标准投影的版本。 */
+    static boolean beginUnclippedLocalPlayerProjection(Matrix4f standard) {
+        if (standard == null) {
+            return false;
+        }
+        unclippedLocalPlayerProjections.push(ProjectionState.captureCurrent());
+        RenderSystem.setProjectionMatrix(
+                unclippedProjectionFor(standard, RenderSystem.getProjectionMatrix()),
+                VertexSorting.DISTANCE_TO_ORIGIN);
+        return true;
+    }
+
+    /** 恢复斜投影（异常路径也必须走到）。 */
+    public static void endUnclippedLocalPlayerProjection() {
+        ProjectionState saved = unclippedLocalPlayerProjections.poll();
+        if (saved != null) {
+            saved.apply();
+        }
     }
 
     static boolean projectionMatricesEqual(Matrix4f expected, Matrix4f actual) {

@@ -434,6 +434,33 @@ class PortalRenderContextTest {
         }
     }
     @Test
+    void unclippedLocalPlayerProjectionSwapsToStandardAndRestoresOblique() {
+        // 玩家跨在门平面上（d ∈ [-0.3, +0.3]）时，离屏渲染它必须用未斜切的标准投影，
+        // 否则探过去的那半截会落在斜近平面后方被裁掉。
+        assertTrue(PortalRenderHook.shouldUseUnclippedLocalPlayerProjection(true, true, new Matrix4f()));
+        assertFalse(PortalRenderHook.shouldUseUnclippedLocalPlayerProjection(false, true, new Matrix4f()),
+                "主画面通道不得介入");
+        assertFalse(PortalRenderHook.shouldUseUnclippedLocalPlayerProjection(true, false, new Matrix4f()),
+                "其它实体仍走斜投影（门面遮挡靠它）");
+        assertFalse(PortalRenderHook.shouldUseUnclippedLocalPlayerProjection(true, true, null),
+                "没有标准投影时不得切换");
+
+        Matrix4f oblique = new Matrix4f().perspective((float) Math.toRadians(70), 16f / 9f, 0.05f, 256f);
+        oblique.m31(0.27f);
+        Matrix4f standard = new Matrix4f().perspective((float) Math.toRadians(70), 16f / 9f, 0.05f, 256f);
+
+        // 渲染 LocalPlayer 期间必须换成标准投影，而不是继续用斜投影。
+        Matrix4f chosen = PortalRenderHook.unclippedProjectionFor(standard, oblique);
+        assertTrue(PortalRenderHook.projectionMatricesEqual(standard, chosen),
+                "LocalPlayer 渲染必须使用未斜切的标准投影");
+        assertFalse(PortalRenderHook.projectionMatricesEqual(oblique, chosen),
+                "不得继续使用斜投影，否则半身会被近平面削掉");
+
+        // 没有标准投影时保持当前矩阵（退化路径不能把画面打黑）。
+        assertSame(oblique, PortalRenderHook.unclippedProjectionFor(null, oblique));
+    }
+
+    @Test
     void offscreenProjectionStateUsesExactPortalMatrixAndRejectsParentMatrix() {
         Matrix4f parent = new Matrix4f().perspective((float) Math.toRadians(70.0), 16f / 9f, 0.05f, 256f);
         Matrix4f portal = new Matrix4f(parent).m31(0.27f).m32(-0.11f);
