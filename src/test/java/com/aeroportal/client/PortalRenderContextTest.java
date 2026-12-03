@@ -207,4 +207,85 @@ class PortalRenderContextTest {
         assertTrue(diag.contains("virtCamLocal="));
         assertTrue(diag.contains("mvDecoupled=true"));
     }
+
+    @Test
+    void straightOnAndAngledLocalPlayerRemainsVisibleAtZeroPointTwoToFiveMeters() {
+        // 面对面拓扑：源门 A 在 z=10.5 朝向 +Z，目标门 B 在 z=0.5 朝向 +Z（透过 A 直视可见自己镜像）
+        PortalGeometry srcA = new PortalGeometry(
+                new Vector3d(0.0, 64.0, 10.5),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+        PortalGeometry dstB = new PortalGeometry(
+                new Vector3d(0.0, 64.0, 0.5),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+        Matrix4f standardProj = new Matrix4f().perspective((float) Math.toRadians(70.0), 16f / 9f, 0.05f, 256f);
+
+        // 覆盖 0.2m ~ 5.0m 站位，同时检验正对直视（yaw=180°, pitch=0°）与侧斜看（±15°, ±35°）
+        float[] yawOffsets = {0.0f, -15.0f, 15.0f, -35.0f, 35.0f};
+        double[] distances = {0.20, 0.50, 1.00, 2.00, 3.50, 5.00};
+        for (double dist : distances) {
+            double pz = 10.5 + dist;
+            Vec3 entityPos = new Vec3(1.0, 64.0, pz);
+            Vec3 eyePos = new Vec3(1.0, 65.62, pz);
+            AABB box = new AABB(0.7, 64.0, pz - 0.3, 1.3, 65.8, pz + 0.3);
+
+            for (float yawDelta : yawOffsets) {
+                Quaternionf camRot = new Quaternionf().rotationYXZ(
+                        (float) Math.toRadians(180.0 - (180.0 + yawDelta)), 0.0f, 0.0f);
+                Pose virt = PortalCameraMath.virtualCamera(srcA, dstB,
+                        new Pose(new Vector3d(eyePos.x, eyePos.y, eyePos.z), new Quaterniond(camRot)));
+                assertNotNull(virt);
+
+                Quaternionf virtQ = new Quaternionf(virt.rotation());
+                Matrix4f virtView = PortalCameraOrientation.viewMatrix(virtQ);
+                Frustum standardFrustum = new Frustum(virtView, standardProj);
+                standardFrustum.prepare(virt.position().x, virt.position().y, virt.position().z);
+                Vec3 virtCamPos = new Vec3(virt.position().x, virt.position().y, virt.position().z);
+
+                PortalRenderContext.LocalPlayerDecision decision = PortalRenderContext.evaluateLocalPlayerOffscreen(
+                        srcA, dstB, standardFrustum, virtCamPos,
+                        true, false, true, eyePos, box, box, entityPos, false);
+
+                assertTrue(decision.shouldRender(),
+                        "dist=" + dist + " yawDelta=" + yawDelta + " 时 LocalPlayer 必须稳定放行: " + decision);
+                assertTrue(decision.defaultOk());
+                assertTrue(decision.normallyOk());
+                assertTrue(decision.inSource());
+                assertTrue(decision.frustumOk());
+            }
+        }
+
+        // 边界情形：即使实体微跨过出口门背面（inDestination=false），只要物理上仍在入口门前（inSource=true）且在标准视锥内，仍须放行
+        PortalGeometry closeDst = new PortalGeometry(
+                new Vector3d(0.0, 64.0, 12.0),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+        Vec3 frontPos = new Vec3(1.0, 64.0, 11.0); // d_srcA=+0.5（在入口前），d_closeDst=-1.0（在出口背后）
+        Vec3 frontEye = new Vec3(1.0, 65.62, 11.0);
+        AABB frontBox = new AABB(0.7, 64.0, 10.7, 1.3, 65.8, 11.3);
+        Quaternionf lookTowardPlayer = new Quaternionf().rotationY((float) Math.PI); // 看向 +Z
+        Frustum frontFrustum = new Frustum(PortalCameraOrientation.viewMatrix(lookTowardPlayer), standardProj);
+        frontFrustum.prepare(1.0, 65.62, 8.0);
+        PortalRenderContext.LocalPlayerDecision sourceOnlyDecision = PortalRenderContext.evaluateLocalPlayerOffscreen(
+                srcA, closeDst, frontFrustum, new Vec3(1.0, 65.62, 8.0),
+                true, false, true, frontEye, frontBox, frontBox, frontPos, false);
+        assertFalse(sourceOnlyDecision.inDestination());
+        assertTrue(sourceOnlyDecision.inSource());
+        assertTrue(sourceOnlyDecision.shouldRender(), "物理上位于入口门前时不得被出口背侧检查误剔除");
+
+        // 诊断字符串覆盖 /aeroportal debug dump 的 LocalPlayer shouldRender 与分支状态
+        String lpDiag = PortalRenderHook.formatLocalPlayerFilterDiagnostics(
+                new PortalRenderContext.LocalPlayerProbe(true, sourceOnlyDecision, true));
+        assertTrue(lpDiag.contains("lpShouldRender=true"));
+        assertTrue(lpDiag.contains("inSrc=true"));
+        assertTrue(lpDiag.contains("inDst=false"));
+        assertTrue(lpDiag.contains("frustum=true"));
+        assertTrue(lpDiag.contains("secCompiled=true"));
+        assertEquals("lpShouldRender=unseen",
+                PortalRenderHook.formatLocalPlayerFilterDiagnostics(PortalRenderContext.LocalPlayerProbe.NONE));
+    }
 }

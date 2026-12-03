@@ -1,5 +1,7 @@
 package com.aeroportal.client;
 
+import com.aeroportal.portal.PortalGeometry;
+import org.joml.Vector3d;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -50,5 +52,20 @@ class ClientPortalTeleportPredictionTest {
         // 连续调用 reset 必须幂等且不抛异常
         ClientPortalTeleportPrediction.reset();
         assertTrue(ClientPortalTeleportPrediction.shouldDetectNow(false, false, false, true));
+    }
+
+    @Test
+    void testCornerMicroOscillationDoesNotBounceBackWithinHysteresis() {
+        PortalGeometry exitDoor = new PortalGeometry(
+                new Vector3d(0, 64, 0.5), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        // 门角停留微动（elapsed=4 tick < 20，且 |d| <= 0.35）：滞回必须拦截二次反穿
+        assertTrue(ClientPortalTeleportPrediction.shouldBlockByExitHysteresis(
+                exitDoor, exitDoor.fromLocal(new Vector3d(0.02, 0.0, 0.28)), exitDoor, 1.0, 4L));
+        assertTrue(ClientPortalTeleportPrediction.shouldBlockByExitHysteresis(
+                exitDoor, exitDoor.fromLocal(new Vector3d(0.01, 0.0, -0.02)), exitDoor, 1.0, 12L));
+
+        // 实体真正沿出口方向远离 > 0.35 格且经过防抖窗口后解除锁定
+        assertFalse(ClientPortalTeleportPrediction.shouldBlockByExitHysteresis(
+                exitDoor, exitDoor.fromLocal(new Vector3d(0.5, 0.0, 0.40)), exitDoor, 1.0, 5L));
     }
 }

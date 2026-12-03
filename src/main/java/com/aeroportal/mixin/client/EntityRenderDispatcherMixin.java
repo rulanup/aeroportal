@@ -1,6 +1,7 @@
 package com.aeroportal.mixin.client;
 
 import com.aeroportal.client.PortalRenderContext;
+import com.aeroportal.client.PortalRenderHook;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
@@ -33,6 +34,20 @@ public abstract class EntityRenderDispatcherMixin {
         if (!PortalRenderContext.isRendering()) {
             return;
         }
+        Minecraft minecraft = Minecraft.getInstance();
+        if (entity == minecraft.player) {
+            PortalRenderContext.LocalPlayerDecision decision = PortalRenderContext.evaluateCurrentLocalPlayer(entity);
+            if (PortalRenderHook.currentRenderDepth() == 1 && decision != null) {
+                boolean sectionCompiled = minecraft.level != null
+                        && (minecraft.level.isOutsideBuildHeight(entity.blockPosition().getY())
+                                || minecraft.levelRenderer.isSectionCompiled(entity.blockPosition()));
+                PortalRenderContext.recordOuterLocalPlayerProbe(decision, sectionCompiled);
+            }
+            if (decision != null) {
+                cir.setReturnValue(decision.shouldRender());
+                return;
+            }
+        }
         if (!PortalRenderContext.shouldRenderClientEntity(entity)) {
             cir.setReturnValue(false);
             return;
@@ -44,7 +59,7 @@ public abstract class EntityRenderDispatcherMixin {
                 cir.setReturnValue(false);
                 return;
             }
-            if (entity == Minecraft.getInstance().player || entity.shouldRender(camX, camY, camZ)) {
+            if (entity == minecraft.player || entity.shouldRender(camX, camY, camZ)) {
                 cir.setReturnValue(true);
             }
         }

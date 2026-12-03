@@ -51,4 +51,10 @@ class PortalPredictionGateTest {
         assertFalse(PortalTeleportService.shouldAcceptPrediction(true, Double.NaN, 0.1, false));
         assertFalse(PortalTeleportService.shouldAcceptPrediction(true, 0.5, Double.POSITIVE_INFINITY, false));
     }
+
+    @Test
+    void rejectsPredictionOutsideStrictApertureBounds() {
+        assertFalse(PortalTeleportService.shouldAcceptPrediction(true, 0.5, 0.1, false, false));
+        assertTrue(PortalTeleportService.shouldAcceptPrediction(true, 0.5, 0.1, true, false));
+    }
 }

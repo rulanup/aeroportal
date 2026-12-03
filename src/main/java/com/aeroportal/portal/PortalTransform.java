@@ -12,6 +12,12 @@ import org.joml.Vector3d;
  */
 public final class PortalTransform {
 
+    /**
+     * 实体传送出口安全净距（格）：沿出口穿过方向推离门平面至少该距离，
+     * 防止贴门/斜擦门角时落点贴死在 {@code d=0} 表面或嵌入出口门框柱体导致即刻反弹重穿。
+     */
+    public static final double DEFAULT_EXIT_CLEARANCE = 0.28;
+
     private PortalTransform() {
     }
 
@@ -40,6 +46,49 @@ public final class PortalTransform {
     public static Vector3d mapPosition(PortalGeometry src, PortalGeometry dst, Vector3d p) {
         Vector3d local = src.toLocal(p);
         return dst.fromLocal(new Vector3d(dst.width() - local.x, local.y, -local.z));
+    }
+
+    /**
+     * 判定传送出口方向符号（+1 沿 {@code dst.normal()} 正侧，-1 沿负侧）：
+     * 优先取刚穿过源门时的 {@code -d_src} 符号；若恰好落在 {@code d=0} 平面上则按旋转后相对速度在出口法向上的投影兜底。
+     */
+    public static double exitSign(PortalGeometry src, PortalGeometry dst, Vector3d sourcePos, Vector3d exitVelocity) {
+        double dSrc = src.signedDistance(sourcePos);
+        if (Math.abs(dSrc) > 1.0e-9) {
+            return dSrc < 0.0 ? 1.0 : -1.0;
+        }
+        if (exitVelocity != null) {
+            double vDot = exitVelocity.dot(dst.normal());
+            if (Math.abs(vDot) > 1.0e-9) {
+                return vDot >= 0.0 ? 1.0 : -1.0;
+            }
+        }
+        return 1.0;
+    }
+
+    /**
+     * 传送专用安全落点映射（不改变渲染链 {@link #mapPosition} 的严格刚体语义）：
+     * <ul>
+     *   <li>将横向/纵向坐标严格钳制在目标门洞有效内孔 {@code [0, width] × [0, height]}（消除“里→外”拐角甩出）；</li>
+     *   <li>沿出口穿过方向推离门平面至少 {@code exitClearance} 格（避免刚过门就因碰撞抖动触发二次反穿）。</li>
+     * </ul>
+     */
+    public static Vector3d mapExitPosition(PortalGeometry src, PortalGeometry dst, Vector3d sourcePos,
+                                           double fallbackExitSign, double exitClearance) {
+        Vector3d local = src.toLocal(sourcePos);
+        double u = Math.max(0.0, Math.min(dst.width(), dst.width() - local.x));
+        double v = Math.max(0.0, Math.min(dst.height(), local.y));
+        double mappedD = -local.z;
+        double clearance = Math.max(0.0, exitClearance);
+        double sign = Math.abs(mappedD) > 1.0e-9
+                ? Math.signum(mappedD)
+                : (fallbackExitSign >= 0.0 ? 1.0 : -1.0);
+        double d = sign * Math.max(Math.abs(mappedD), clearance);
+        return dst.fromLocal(new Vector3d(u, v, d));
+    }
+
+    public static Vector3d mapExitPosition(PortalGeometry src, PortalGeometry dst, Vector3d sourcePos) {
+        return mapExitPosition(src, dst, sourcePos, 1.0, DEFAULT_EXIT_CLEARANCE);
     }
 
     /**

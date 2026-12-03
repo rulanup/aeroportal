@@ -561,6 +561,7 @@ public final class PortalRenderHook {
         Vec3 localPlayerPos = minecraft.player != null ? minecraft.player.position() : null;
         String playerDiag = formatPlayerDiagnostics(
                 probeSource, probeDestination, localPlayerPos, virtualPos, lastMvStackDecoupled);
+        String lpFilterDiag = formatLocalPlayerFilterDiagnostics(PortalRenderContext.outerLocalPlayerProbe());
         String recursionDiag = formatRecursionDiagnostics(
                 probeConfiguredMaxDepth, frameMaxRenderDepth, probeMaxReachedDepth,
                 probeSkipDepthLimit, probeSkipFrustum, probeSkipScissorEmpty,
@@ -607,6 +608,7 @@ public final class PortalRenderHook {
                         + " inner=" + PortalSectionProbe.describeInner(1)
                         + " " + recursionDiag
                         + " " + playerDiag
+                        + " " + lpFilterDiag
                         + (lastFailure == null ? "" : " lastFailure=" + lastFailure));
         PortalRenderDebugLogger.publish(snapshot);
     }
@@ -661,6 +663,27 @@ public final class PortalRenderHook {
                 + " virtCamWorld=" + vWorld
                 + " virtCamLocal=" + vLocal
                 + " mvDecoupled=" + mvStackDecoupled;
+    }
+
+    /** 格式化最外层离屏通道（depth=1）的 LocalPlayer 裁剪分支诊断信息，供 /aeroportal debug dump 输出。 */
+    static String formatLocalPlayerFilterDiagnostics(PortalRenderContext.LocalPlayerProbe probe) {
+        if (probe == null || !probe.sampled() || probe.decision() == null) {
+            return "lpShouldRender=unseen";
+        }
+        PortalRenderContext.LocalPlayerDecision d = probe.decision();
+        return String.format(java.util.Locale.ROOT,
+                "lpShouldRender=%s lpBranch(default=%s,normal=%s,inSrc=%s,inDst=%s,frustum=%s,secCompiled=%s,"
+                        + "virtDist=%.3f,srcD=%.3f,dstD=%.3f)",
+                d.shouldRender(),
+                d.defaultOk(),
+                d.normallyOk(),
+                d.inSource(),
+                d.inDestination(),
+                d.frustumOk(),
+                probe.sectionCompiled(),
+                d.virtualCameraDistance(),
+                d.sourceSignedDistance(),
+                d.destinationSignedDistance());
     }
 
     /** 从投影矩阵反解垂直视场角（度）。矩阵里可能含 bob/hurt 变换，作为诊断量足够。 */
@@ -787,6 +810,7 @@ public final class PortalRenderHook {
     static void resetFrameProbes() {
         PortalSectionProbe.reset();
         SectionListLock.resetAll();
+        PortalRenderContext.resetLocalPlayerProbe();
         probeRenderedPortals = 0;
         probeNestedSkipped = 0;
         probeNestedFallback = "none";

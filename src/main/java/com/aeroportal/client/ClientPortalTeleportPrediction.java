@@ -9,6 +9,7 @@ import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalTransform;
 import com.aeroportal.portal.Pose;
+import com.aeroportal.teleport.TeleportCooldown;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -63,6 +64,9 @@ public final class ClientPortalTeleportPrediction {
     private static final Map<FrameKey, Pose> lastFrame = new HashMap<>();
     private static long tickCounter;
     private static long cooldownUntil = Long.MIN_VALUE;
+    private static PortalGeometry lastExitPortal;
+    private static double lastExitSign = 1.0;
+    private static long lastExitTick = Long.MIN_VALUE;
 
     private record FrameKey(UUID linkId, boolean sideA) {
     }
@@ -125,7 +129,49 @@ public final class ClientPortalTeleportPrediction {
         lastFeet = null;
         lastFrame.clear();
         cooldownUntil = Long.MIN_VALUE;
+        lastExitPortal = null;
+        lastExitSign = 1.0;
+        lastExitTick = Long.MIN_VALUE;
         pendingConfirmation = null;
+    }
+
+    /** 检查刚过门后在出口门附近是否仍处于防反弹滞回锁定中（脱离 {@value TeleportCooldown#EXIT_HYSTERESIS_DISTANCE} 格或超时即放行）。 */
+    static boolean shouldBlockByExitHysteresis(PortalGeometry candidate, Vector3d currentPos,
+                                               PortalGeometry exitPortal, double exitSign, long elapsedTicks) {
+        if (exitPortal == null || candidate == null || elapsedTicks < 0
+                || elapsedTicks >= TeleportCooldown.HYSTERESIS_MAX_TICKS) {
+            return false;
+        }
+        if (!TeleportCooldown.isSamePortalAperture(exitPortal, candidate)) {
+            return false;
+        }
+        if (elapsedTicks < TeleportCooldown.MIN_ANTI_BOUNCE_TICKS) {
+            return true;
+        }
+        if (currentPos != null) {
+            double exitDist = exitPortal.signedDistance(currentPos) * (exitSign >= 0.0 ? 1.0 : -1.0);
+            if (exitDist > TeleportCooldown.EXIT_HYSTERESIS_DISTANCE) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void observeExitPosition(Vector3d feet) {
+        if (lastExitPortal == null) {
+            return;
+        }
+        long elapsed = tickCounter - lastExitTick;
+        if (elapsed >= TeleportCooldown.HYSTERESIS_MAX_TICKS) {
+            lastExitPortal = null;
+            return;
+        }
+        if (elapsed >= 1) {
+            double exitDist = lastExitPortal.signedDistance(feet) * lastExitSign;
+            if (exitDist > TeleportCooldown.EXIT_HYSTERESIS_DISTANCE) {
+                lastExitPortal = null;
+            }
+        }
     }
 
     /** 本地检测 + 本地原子更新（渲染帧开始，早于相机计算）。 */
@@ -147,6 +193,7 @@ public final class ClientPortalTeleportPrediction {
             return;
         }
         Vector3d feet = new Vector3d(player.getX(), player.getY(), player.getZ());
+        observeExitPosition(feet);
         if (!shouldDetectNow(false, false, tickCounter < cooldownUntil, lastFeet != null)) {
             lastFeet = feet;
             return;
@@ -200,13 +247,20 @@ public final class ClientPortalTeleportPrediction {
         }
 
         PortalGeometry src = endpoint.resolve(frames);
+        if (shouldBlockByExitHysteresis(src, feet, lastExitPortal, lastExitSign, tickCounter - lastExitTick)) {
+            return false;
+        }
         PortalGeometry dst = link.b().resolve(frames);
 
-        Vector3d newFeet = PortalTransform.mapPosition(src, dst, feet);
-        Vector3d newPreviousFeet = PortalTransform.mapPosition(src, dst, lastFeet);
         var delta = player.getDeltaMovement();
         Vector3d velocity = PortalTransform.mapRelativeVelocity(src, dst,
                 new Vector3d(delta.x, delta.y, delta.z));
+        double exitSign = PortalTransform.exitSign(src, dst, feet, velocity);
+        Vector3d newFeet = PortalTransform.mapExitPosition(
+                src, dst, feet, exitSign, PortalTransform.DEFAULT_EXIT_CLEARANCE);
+        Vector3d rawMappedFeet = PortalTransform.mapPosition(src, dst, feet);
+        Vector3d clearanceShift = new Vector3d(newFeet).sub(rawMappedFeet);
+        Vector3d newPreviousFeet = PortalTransform.mapPosition(src, dst, lastFeet).add(clearanceShift);
         var look = player.getLookAngle();
         Vector3d newLook = PortalTransform.rotateDirection(src, dst,
                 new Vector3d(look.x, look.y, look.z));
@@ -224,6 +278,9 @@ public final class ClientPortalTeleportPrediction {
         }
 
         cooldownUntil = tickCounter + COOLDOWN_TICKS;
+        lastExitPortal = dst;
+        lastExitSign = exitSign;
+        lastExitTick = tickCounter;
         // 穿门后插值端点必须立刻换成映射后的位置，否则下一 tick 会从旧位置再判一次
         lastFeet = newFeet;
         return true;

@@ -43,7 +43,26 @@ public final class PortalRenderContext {
                         PortalScreenBounds.Bounds scissorBounds) {
     }
 
+    /** 离屏通道中针对本地玩家（LocalPlayer）各裁剪分支的逐项判定结果，供渲染与诊断快照复用。 */
+    public record LocalPlayerDecision(
+            boolean shouldRender,
+            boolean defaultOk,
+            boolean normallyOk,
+            boolean inSource,
+            boolean inDestination,
+            boolean frustumOk,
+            double virtualCameraDistance,
+            double sourceSignedDistance,
+            double destinationSignedDistance) {
+    }
+
+    /** 单帧最外层离屏通道（depth=1）采样到的本地玩家过滤状态快照。 */
+    public record LocalPlayerProbe(boolean sampled, LocalPlayerDecision decision, boolean sectionCompiled) {
+        public static final LocalPlayerProbe NONE = new LocalPlayerProbe(false, null, false);
+    }
+
     private static final Deque<Layer> STACK = new ArrayDeque<>();
+    private static volatile LocalPlayerProbe outerLocalPlayerProbe = LocalPlayerProbe.NONE;
 
     private PortalRenderContext() {
     }
@@ -197,6 +216,96 @@ public final class PortalRenderContext {
         return activeFrustum.isVisible(cullingBox.inflate(ENTITY_FRUSTUM_INFLATE));
     }
 
+    /** 重置本帧最外层离屏通道的本地玩家判定探针（每帧主画面入口调用）。 */
+    public static void resetLocalPlayerProbe() {
+        outerLocalPlayerProbe = LocalPlayerProbe.NONE;
+    }
+
+    /** 记录最外层离屏通道（depth=1）里 {@code EntityRenderDispatcher#shouldRender} 对本地玩家的完整分支结果。 */
+    public static void recordOuterLocalPlayerProbe(LocalPlayerDecision decision, boolean sectionCompiled) {
+        if (decision == null) {
+            return;
+        }
+        outerLocalPlayerProbe = new LocalPlayerProbe(true, decision, sectionCompiled);
+    }
+
+    /** 读取最近一次采样到的本地玩家过滤诊断探针。 */
+    public static LocalPlayerProbe outerLocalPlayerProbe() {
+        return outerLocalPlayerProbe;
+    }
+
+    /**
+     * 离屏通道本地玩家综合判定（纯逻辑，供运行期 Mixin 与单测共用）：
+     * <ul>
+     *   <li>必须满足同维度且非旁观者（{@link #shouldRenderPlayerDefault}）；</li>
+     *   <li>满足非极端贴脸（{@link #shouldRenderPlayerNormally}，> {@value #MIN_LOCAL_PLAYER_DISTANCE} 格）；</li>
+     *   <li>只要实体物理上处于<b>入口门前</b>（{@code source}）<b>或</b><b>出口门前</b>（{@code destination}）
+     *       即放行空间半空间检查（不再因仅偏重某侧导致直视/跨门消失）；</li>
+     *   <li>视锥检验使用未斜切的 {@code standardFrustum}（外扩 {@value #ENTITY_FRUSTUM_INFLATE} 格）。</li>
+     * </ul>
+     */
+    public static LocalPlayerDecision evaluateLocalPlayerOffscreen(
+            PortalGeometry source,
+            PortalGeometry destination,
+            Frustum standardFrustum,
+            Vec3 virtualCameraPos,
+            boolean sameLevel,
+            boolean isSpectator,
+            boolean isFirstPerson,
+            Vec3 eyePos,
+            AABB localPlayerBox,
+            AABB cullingBox,
+            Vec3 entityPos,
+            boolean noCulling) {
+        boolean defaultOk = shouldRenderPlayerDefault(true, sameLevel, isSpectator);
+        boolean normallyOk = shouldRenderPlayerNormally(isFirstPerson, eyePos, localPlayerBox, virtualCameraPos);
+        boolean inSource = source == null || shouldRenderLocalPlayerInPortal(source, cullingBox, entityPos);
+        boolean inDest = destination == null || shouldRenderLocalPlayerInPortal(destination, cullingBox, entityPos);
+        boolean frustumOk = shouldPassOffscreenFrustum(standardFrustum, cullingBox, noCulling);
+        double virtCamDist = (eyePos != null && virtualCameraPos != null)
+                ? eyePos.distanceTo(virtualCameraPos)
+                : Double.NaN;
+        double srcSigned = (source != null && entityPos != null)
+                ? source.signedDistance(new Vector3d(entityPos.x, entityPos.y, entityPos.z))
+                : Double.NaN;
+        double dstSigned = (destination != null && entityPos != null)
+                ? destination.signedDistance(new Vector3d(entityPos.x, entityPos.y, entityPos.z))
+                : Double.NaN;
+        boolean apertureVisible = (source != null && inSource) || (destination != null && inDest)
+                || (source == null && destination == null);
+        boolean shouldRender = defaultOk && normallyOk && apertureVisible && frustumOk;
+        return new LocalPlayerDecision(
+                shouldRender, defaultOk, normallyOk, inSource, inDest, frustumOk,
+                virtCamDist, srcSigned, dstSigned);
+    }
+
+    /** 评估当前离屏通道栈顶下的本地玩家过滤判定（运行期便捷入口）。 */
+    public static LocalPlayerDecision evaluateCurrentLocalPlayer(Entity entity) {
+        Layer layer = current();
+        Minecraft minecraft = Minecraft.getInstance();
+        LocalPlayer localPlayer = minecraft.player;
+        if (layer == null || entity == null || entity != localPlayer) {
+            return null;
+        }
+        boolean sameLevel = minecraft.level != null && minecraft.level == localPlayer.level();
+        boolean isFirstPerson = minecraft.options.getCameraType().isFirstPerson();
+        float partialTick = minecraft.getTimer().getGameTimeDeltaPartialTick(false);
+        Vec3 eyePos = localPlayer.getEyePosition(partialTick);
+        return evaluateLocalPlayerOffscreen(
+                layer.source(),
+                layer.destination(),
+                layer.standardFrustum(),
+                layer.virtualCameraPos(),
+                sameLevel,
+                localPlayer.isSpectator(),
+                isFirstPerson,
+                eyePos,
+                localPlayer.getBoundingBox(),
+                entity.getBoundingBoxForCulling(),
+                entity.position(),
+                entity.noCulling);
+    }
+
     /**
      * 客户端实体裁剪总入口：仅在 {@link #isRendering()} 为 {@code true} 时参与判定。
      */
@@ -208,19 +317,12 @@ public final class PortalRenderContext {
         Minecraft minecraft = Minecraft.getInstance();
         LocalPlayer localPlayer = minecraft.player;
         if (entity == localPlayer) {
-            boolean sameLevel = minecraft.level != null && minecraft.level == localPlayer.level();
-            if (!shouldRenderPlayerDefault(true, sameLevel, localPlayer.isSpectator())) {
-                return false;
-            }
-            boolean isFirstPerson = minecraft.options.getCameraType().isFirstPerson();
-            float partialTick = minecraft.getTimer().getGameTimeDeltaPartialTick(false);
-            Vec3 eyePos = localPlayer.getEyePosition(partialTick);
-            if (!shouldRenderPlayerNormally(isFirstPerson, eyePos, localPlayer.getBoundingBox(),
-                    layer.virtualCameraPos())) {
-                return false;
-            }
-            return shouldRenderLocalPlayerInPortal(
-                    layer.destination(), entity.getBoundingBoxForCulling(), entity.position());
+            LocalPlayerDecision decision = evaluateCurrentLocalPlayer(entity);
+            return decision == null
+                    || (decision.defaultOk() && decision.normallyOk()
+                            && ((layer.source() != null && decision.inSource())
+                                    || (layer.destination() != null && decision.inDestination())
+                                    || (layer.source() == null && layer.destination() == null)));
         }
         return shouldRenderEntityInPortal(layer.destination(), entity.getBoundingBoxForCulling(), entity.position());
     }

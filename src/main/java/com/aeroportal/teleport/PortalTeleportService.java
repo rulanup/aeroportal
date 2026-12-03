@@ -208,12 +208,14 @@ public final class PortalTeleportService {
                     continue;
                 }
             }
-            // 防乒乓冷却：冷却期内跳过传送触发检测，并清除旧采样以免解禁首 tick 用过期线段误判
-            if (cooldown.isOnCooldown(entity.getUUID(), now)) {
+            Vector3d current = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
+            cooldown.observePosition(entity.getUUID(), current, now);
+            // 防乒乓冷却与出口滞回锁定：未过冷却期或尚未脱离刚穿出的门角滞回区前，清除采样不触发反向穿越
+            if (cooldown.isOnCooldown(entity.getUUID(), now)
+                    || cooldown.isBlockedByExitHysteresis(entity.getUUID(), geometry, current, now)) {
                 clearSamplesFor(entity.getUUID());
                 continue;
             }
-            Vector3d current = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
             SampleKey sampleKey = new SampleKey(entity.getUUID(), link.id(), sideA);
             Sample previous = samples.put(sampleKey, new Sample(current, now));
             if (previous == null) {
@@ -278,16 +280,26 @@ public final class PortalTeleportService {
         }
         PortalGeometry src = (sideA ? link.a() : link.b()).resolve(links.frameProvider());
         long now = level.getGameTime();
+        Vector3d srcLocal = src.toLocal(feetBefore);
+        boolean insideAperture = src.containsLocal(srcLocal.x, srcLocal.y);
+        boolean blocked = cooldown.isOnCooldown(player.getUUID(), now)
+                || cooldown.isBlockedByExitHysteresis(player.getUUID(), src, feetBefore, now);
         boolean accepted = shouldAcceptPrediction(
                 fromDim.equals(toDim),
                 player.position().distanceTo(new Vec3(feetBefore.x, feetBefore.y, feetBefore.z)),
                 Math.abs(src.signedDistance(feetBefore)),
-                cooldown.isOnCooldown(player.getUUID(), now));
+                insideAperture,
+                blocked);
         if (!accepted) {
             return;
         }
         PortalGeometry dst = (sideA ? link.b() : link.a()).resolve(links.frameProvider());
         teleport(level, player, src, dst, toDim, now, feetBefore);
+    }
+
+    public static boolean shouldAcceptPrediction(boolean sameDimension, double playerDistance,
+                                                 double portalDistance, boolean onCooldown) {
+        return shouldAcceptPrediction(sameDimension, playerDistance, portalDistance, true, onCooldown);
     }
 
     /**
@@ -297,14 +309,16 @@ public final class PortalTeleportService {
      * {@code ServerLevel} / {@code ServerPlayer}，纯 JUnit 里造不出来，而"什么样的上报可以接受"
      * 恰恰是最该被钉住的一条规则。
      *
-     * @param sameDimension 两侧是否同维度（跨维度不走预测）
+     * @param sameDimension  两侧是否同维度（跨维度不走预测）
      * @param playerDistance 上报源点与玩家当前位置的距离
      * @param portalDistance 上报源点到门平面的距离
-     * @param onCooldown 该玩家是否还在冷却期
+     * @param insideAperture 上报源点是否严格落在源门有效内孔 {@code [0, width] × [0, height]} 内
+     * @param onCooldown     该玩家是否还在冷却期或出口滞回锁定中
      */
     public static boolean shouldAcceptPrediction(boolean sameDimension, double playerDistance,
-                                                 double portalDistance, boolean onCooldown) {
-        if (!sameDimension || onCooldown) {
+                                                 double portalDistance, boolean insideAperture,
+                                                 boolean onCooldown) {
+        if (!sameDimension || !insideAperture || onCooldown) {
             return false;
         }
         if (!Double.isFinite(playerDistance) || !Double.isFinite(portalDistance)) {
@@ -375,7 +389,6 @@ public final class PortalTeleportService {
     private void teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
                           ResourceKey<Level> destinationDim, long gameTime, Vector3d sourcePos) {
         Vector3d pos = new Vector3d(sourcePos);
-        Vector3d newPos = PortalTransform.mapPosition(src, dst, pos);
 
         // 速度用**相对语义**：getDeltaMovement() 在 Sable 载具上只含实体自身运动，
         // **不含船速**（Sable 靠每 tick 改写位置携带实体，全 jar 没有任何路径把船速写进 dm）。
@@ -386,6 +399,9 @@ public final class PortalTeleportService {
         Vec3 delta = entity.getDeltaMovement();
         Vector3d newVel = PortalTransform.mapRelativeVelocity(src, dst,
                 new Vector3d(delta.x, delta.y, delta.z));
+        double exitSign = PortalTransform.exitSign(src, dst, pos, newVel);
+        Vector3d newPos = PortalTransform.mapExitPosition(
+                src, dst, pos, exitSign, PortalTransform.DEFAULT_EXIT_CLEARANCE);
 
         // 孤儿乘客兜底：正常情况下列表里根本不会有"载具在范围内的乘客"（循环开头已经跳过），
         // 能走到这里的乘客说明它的载具不在本门附近——那就不存在"被载具带走"这回事，
@@ -436,7 +452,7 @@ public final class PortalTeleportService {
             // 下一 tick 的 updateSubLevelPosition 会把实体重投影回去（表现为过门后闪回）。
             com.aeroportal.compat.SableCompat.clearPlotPosition(entity);
             clearSamplesFor(entity.getUUID());
-            recordCooldown(entity, gameTime);
+            recordCooldown(entity, dst, exitSign, gameTime);
             playTeleportFeedback(level, newPos);
             return;
         }
@@ -459,9 +475,10 @@ public final class PortalTeleportService {
             // 万一 changeDimension 保留了实体的 Sable 扩展状态，也不会被拉回。
             com.aeroportal.compat.SableCompat.clearPlotPosition(moved);
             clearSamplesFor(moved.getUUID());
-            recordCooldown(moved, gameTime);
+            recordCooldown(moved, dst, exitSign, gameTime);
             if (!moved.getUUID().equals(entity.getUUID())) {
                 cooldown.record(entity.getUUID(), gameTime);
+                cooldown.recordExit(entity.getUUID(), dst, exitSign, gameTime);
             }
             playTeleportFeedback(target, newPos);
         }
@@ -524,11 +541,13 @@ public final class PortalTeleportService {
         samples.keySet().removeIf(key -> key.entityId().equals(entityId));
     }
 
-    private void recordCooldown(Entity entity, long gameTime) {
+    private void recordCooldown(Entity entity, PortalGeometry exitPortal, double exitSign, long gameTime) {
         cooldown.record(entity.getUUID(), gameTime);
-        // 载具带乘客穿门时顺带给所有乘客记录冷却，避免乘客在冷却期内下车立刻被吸回原门
+        cooldown.recordExit(entity.getUUID(), exitPortal, exitSign, gameTime);
+        // 载具带乘客穿门时顺带给所有乘客记录冷却与出口滞回，避免乘客在冷却期内下车立刻被吸回原门
         for (Entity passenger : entity.getIndirectPassengers()) {
             cooldown.record(passenger.getUUID(), gameTime);
+            cooldown.recordExit(passenger.getUUID(), exitPortal, exitSign, gameTime);
         }
     }
 
