@@ -61,6 +61,7 @@ public final class ClientPortalTeleportPrediction {
     public static final int COOLDOWN_TICKS = 10;
 
     private static Vector3d lastFeet;
+    private static long lastFeetTick = Long.MIN_VALUE;
     private static final Map<FrameKey, Pose> lastFrame = new HashMap<>();
     private static long tickCounter;
     private static long cooldownUntil = Long.MIN_VALUE;
@@ -127,6 +128,7 @@ public final class ClientPortalTeleportPrediction {
 
     static void reset() {
         lastFeet = null;
+        lastFeetTick = Long.MIN_VALUE;
         lastFrame.clear();
         cooldownUntil = Long.MIN_VALUE;
         lastExitPortal = null;
@@ -166,7 +168,7 @@ public final class ClientPortalTeleportPrediction {
             lastExitPortal = null;
             return;
         }
-        if (elapsed >= 1) {
+        if (elapsed >= TeleportCooldown.MIN_ANTI_BOUNCE_TICKS) {
             double exitDist = lastExitPortal.signedDistance(feet) * lastExitSign;
             if (exitDist > TeleportCooldown.EXIT_HYSTERESIS_DISTANCE) {
                 lastExitPortal = null;
@@ -190,17 +192,24 @@ public final class ClientPortalTeleportPrediction {
         // 都交给服务端 tick 扫描（那边对 isPassenger 有完整处理）。
         if (player.isPassenger()) {
             lastFeet = null;
+            lastFeetTick = Long.MIN_VALUE;
             return;
         }
         Vector3d feet = new Vector3d(player.getX(), player.getY(), player.getZ());
         observeExitPosition(feet);
+        if (lastFeet != null && tickCounter - lastFeetTick > 1L) {
+            // 丢帧/停渲染后，旧脚位与当前门姿态不再是相邻采样，必须重新建立配对。
+            lastFeet = null;
+        }
         if (!shouldDetectNow(false, false, tickCounter < cooldownUntil, lastFeet != null)) {
             lastFeet = feet;
+            lastFeetTick = tickCounter;
             return;
         }
         if (lastFeet.distanceSquared(feet) > 16.0 * 16.0) {
             // 发生非连续瞬移或长距拉回时重置采样点，避免形成长弦误穿门
             lastFeet = feet;
+            lastFeetTick = tickCounter;
             return;
         }
         PortalFrameProvider frames = PortalRenderHook.frameProvider();
@@ -213,6 +222,7 @@ public final class ClientPortalTeleportPrediction {
             }
         }
         lastFeet = feet;
+        lastFeetTick = tickCounter;
     }
 
     /**
@@ -246,7 +256,8 @@ public final class ClientPortalTeleportPrediction {
         lastFrame.put(key, currentFrame);
 
         Optional<PortalCrossingDetector.Crossing> crossing =
-                PortalCrossingDetector.detectApertureCrossing(endpoint, frames, previousFrame, lastFeet, feet);
+                PortalCrossingDetector.detectApertureCrossing(endpoint, frames, previousFrame, lastFeet, feet,
+                        player.getBbWidth(), player.getBbHeight());
         if (crossing.isEmpty()) {
             return false;
         }
@@ -289,6 +300,7 @@ public final class ClientPortalTeleportPrediction {
         lastExitTick = tickCounter;
         // 穿门后插值端点必须立刻换成映射后的位置，否则下一 tick 会从旧位置再判一次
         lastFeet = newFeet;
+        lastFeetTick = tickCounter;
         return true;
     }
 

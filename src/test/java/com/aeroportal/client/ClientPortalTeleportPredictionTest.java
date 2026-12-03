@@ -1,5 +1,6 @@
 package com.aeroportal.client;
 
+import com.aeroportal.portal.PortalCrossingDetector;
 import com.aeroportal.portal.PortalGeometry;
 import org.joml.Vector3d;
 import org.junit.jupiter.api.Test;
@@ -67,5 +68,17 @@ class ClientPortalTeleportPredictionTest {
         // 实体真正沿出口方向远离 > 0.35 格且经过防抖窗口后解除锁定
         assertFalse(ClientPortalTeleportPrediction.shouldBlockByExitHysteresis(
                 exitDoor, exitDoor.fromLocal(new Vector3d(0.5, 0.0, 0.40)), exitDoor, 1.0, 5L));
+    }
+
+    @Test
+    void testPredictionUsesStrictPlayerSizedInnerAperture() {
+        PortalGeometry door = new PortalGeometry(
+                new Vector3d(), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0);
+        assertTrue(PortalCrossingDetector.isInsidePlayerAperture(
+                door, new Vector3d(1.0, 1.0, 0.0), 0.6, 1.8));
+        assertFalse(PortalCrossingDetector.isInsidePlayerAperture(
+                door, new Vector3d(0.08, 1.0, 0.0), 0.6, 1.8));
+        assertFalse(PortalCrossingDetector.isInsidePlayerAperture(
+                door, new Vector3d(1.0, 2.9, 0.0), 0.6, 1.8));
     }
 }

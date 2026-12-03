@@ -85,6 +85,8 @@ public final class PortalRenderHook {
     public static volatile boolean lastPoseExact;
     /** 最近一次离屏通道是否已将 RenderSystem ModelViewStack 隔离为单位矩阵（解除实体对主相机联动）。 */
     public static volatile boolean lastMvStackDecoupled;
+    /** 最近一层离屏通道中，实体批次使用的全局投影是否与 terrain 显式投影一致。 */
+    public static volatile boolean lastProjectionAligned;
     private static volatile boolean probeLocalPlayerRenderedInPass;
     private static volatile boolean probeLocalPlayerSupplemented;
     /**
@@ -1062,6 +1064,8 @@ public final class PortalRenderHook {
                 int savedDrawFbo = GL30.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
                 int savedReadFbo = GL30.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
 
+                // 主 FBO 上尚未提交的 entity/lines 批次不能跨 FBO 带入离屏层；先在父目标完成提交。
+                minecraft.renderBuffers().bufferSource().endBatch();
                 minecraftAccess.aeroportal$setMainRenderTarget(portalFb);
                 portalFb.bindWrite(true);
                 GlStateManager._clearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -1098,7 +1102,13 @@ public final class PortalRenderHook {
                 modelViewStack.identity();
                 RenderSystem.applyModelViewMatrix();
                 lastMvStackDecoupled = true;
-                try {
+                // LevelRenderer 的 terrain 路径使用 renderLevel 显式传入的 projection，实体 shader/RenderType
+                // 使用 RenderSystem 当前全局 projection；两者必须在同一递归层绑定同一矩阵，否则实体深度
+                // 会按主相机矩阵写入，正对门时被门内地形深度错误遮挡。RenderSystem 的 backupProjectionMatrix
+                // 是单槽保存，递归层必须各自保存完整 projection + sorting，不能互相覆盖。
+                ProjectionState portalProjection = ProjectionState.capture(projection, VertexSorting.DISTANCE_TO_ORIGIN);
+                try (ProjectionScope ignoredProjection = ProjectionScope.renderSystem(portalProjection)) {
+                    lastProjectionAligned = projectionMatricesEqual(projection, RenderSystem.getProjectionMatrix());
                     minecraft.levelRenderer.renderLevel(
                             event.getPartialTick(),
                             false,
@@ -1114,6 +1124,7 @@ public final class PortalRenderHook {
                     cameraMovedRenders++;
                     viewRendered = true;
                 } finally {
+                    // ProjectionScope 已在 try-with-resources close 中恢复父层 projection + sorting。
                     modelViewStack.popMatrix();
                     RenderSystem.applyModelViewMatrix();
                     // 先恢复别人的 GL 状态，再还原我们自己的渲染目标
@@ -1212,6 +1223,7 @@ public final class PortalRenderHook {
 
         MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
         EntityRenderDispatcher dispatcher = minecraft.getEntityRenderDispatcher();
+        final ProjectionScope[] entityProjectionScope = new ProjectionScope[1];
         supplementOffscreenLocalPlayerStep(
                 alreadyRendered,
                 decision,
@@ -1235,8 +1247,8 @@ public final class PortalRenderHook {
                     mvStack.pushMatrix();
                     mvStack.mul(view);
                     RenderSystem.applyModelViewMatrix();
-                    RenderSystem.backupProjectionMatrix();
-                    RenderSystem.setProjectionMatrix(projection, VertexSorting.DISTANCE_TO_ORIGIN);
+                    entityProjectionScope[0] = ProjectionScope.renderSystem(
+                            ProjectionState.capture(projection, VertexSorting.DISTANCE_TO_ORIGIN));
                     // 刷空 renderLevel 尾段残留顶点后再绘制本层 LocalPlayer，避免不同投影矩阵串帧
                     buffers.endBatch();
                     PoseStack entityPose = new PoseStack();
@@ -1249,7 +1261,9 @@ public final class PortalRenderHook {
                         buffers.endBatch();
                     } finally {
                         dispatcher.setRenderShadow(minecraft.options.entityShadows().get());
-                        RenderSystem.restoreProjectionMatrix();
+                        if (entityProjectionScope[0] != null) {
+                            entityProjectionScope[0].close();
+                        }
                         RenderSystem.getModelViewStack().popMatrix();
                         RenderSystem.applyModelViewMatrix();
                     }
@@ -1359,6 +1373,52 @@ public final class PortalRenderHook {
             maxZ = Math.max(maxZ, v.z);
         }
         return new AABB(minX, minY, minZ, maxX, maxY, maxZ);
+    }
+
+    static boolean projectionMatricesEqual(Matrix4f expected, Matrix4f actual) {
+        return expected != null && actual != null && expected.equals(actual);
+    }
+
+    /** 局部递归投影状态：每层持有自己的矩阵快照，避免 RenderSystem 单槽 backup 被嵌套覆盖。 */
+    record ProjectionState(Matrix4f projection, VertexSorting sorting) {
+        static ProjectionState capture(Matrix4f projection, VertexSorting sorting) {
+            return new ProjectionState(new Matrix4f(projection), sorting);
+        }
+
+        static ProjectionState captureCurrent() {
+            return capture(RenderSystem.getProjectionMatrix(), RenderSystem.getVertexSorting());
+        }
+
+        void apply() {
+            RenderSystem.setProjectionMatrix(new Matrix4f(projection), sorting);
+        }
+    }
+
+    /** 可嵌套、异常安全的投影 scope；构造时先捕获父状态，再写入当前门层状态。 */
+    static final class ProjectionScope implements AutoCloseable {
+        private final ProjectionState saved;
+        private final java.util.function.Consumer<ProjectionState> setter;
+        private boolean closed;
+
+        ProjectionScope(java.util.function.Supplier<ProjectionState> capture,
+                        java.util.function.Consumer<ProjectionState> setter,
+                        ProjectionState portal) {
+            this.saved = capture.get();
+            this.setter = setter;
+            setter.accept(portal);
+        }
+
+        static ProjectionScope renderSystem(ProjectionState portal) {
+            return new ProjectionScope(ProjectionState::captureCurrent, ProjectionState::apply, portal);
+        }
+
+        @Override
+        public void close() {
+            if (!closed) {
+                closed = true;
+                setter.accept(saved);
+            }
+        }
     }
 
     /**

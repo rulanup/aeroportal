@@ -105,6 +105,28 @@ public final class PortalCrossingDetector {
         return intersectAperture(portal, previous, current);
     }
 
+    /** 严格按实体碰撞箱尺寸收窄门洞内孔；旧无尺寸入口保留点轨迹语义。 */
+    public static Optional<Crossing> detectApertureCrossing(PortalGeometry portal, Vector3d previous,
+                                                            Vector3d current, double entityWidth,
+                                                            double entityHeight) {
+        Optional<Crossing> hit = detectApertureCrossing(portal, previous, current);
+        if (hit.isEmpty() || !isInsidePlayerAperture(portal, hit.get().local(), entityWidth, entityHeight)) {
+            return Optional.empty();
+        }
+        return hit;
+    }
+
+    public static boolean isInsidePlayerAperture(PortalGeometry portal, Vector3d local,
+                                                  double entityWidth, double entityHeight) {
+        Objects.requireNonNull(portal, "portal");
+        Objects.requireNonNull(local, "local");
+        double marginU = PortalTransform.safeHorizontalMargin(entityWidth);
+        double marginV = entityHeight > 0.0 && Double.isFinite(entityHeight)
+                ? entityHeight : 0.0;
+        return local.x >= marginU && local.x <= portal.width() - marginU
+                && local.y >= 0.0 && local.y <= portal.height() - marginV;
+    }
+
     public static Optional<Crossing> detectApertureCrossing(PortalEndpoint portal, PortalFrameProvider frames,
                                                             Pose previousFrame, Vector3d previousWorld,
                                                             Vector3d currentWorld) {
@@ -117,13 +139,35 @@ public final class PortalCrossingDetector {
         return detectApertureCrossing(portal, previousFrame, currentFrame, previousWorld, currentWorld);
     }
 
+    public static Optional<Crossing> detectApertureCrossing(PortalEndpoint portal, PortalFrameProvider frames,
+                                                            Pose previousFrame, Vector3d previousWorld,
+                                                            Vector3d currentWorld, double entityWidth,
+                                                            double entityHeight) {
+        Objects.requireNonNull(portal, "portal");
+        if (portal.space() instanceof FrameSpace.World) {
+            return detectApertureCrossing(portal.resolve(IDENTITY_FRAMES), previousWorld, currentWorld,
+                    entityWidth, entityHeight);
+        }
+        Objects.requireNonNull(frames, "frames");
+        Pose currentFrame = frames.poseOf(portal.space()).orElse(Pose.IDENTITY);
+        return detectApertureCrossing(portal, previousFrame, currentFrame, previousWorld, currentWorld,
+                entityWidth, entityHeight);
+    }
+
     public static Optional<Crossing> detectApertureCrossing(PortalEndpoint portal, Pose previousFrame, Pose currentFrame,
                                                             Vector3d previousWorld, Vector3d currentWorld) {
+        return detectApertureCrossing(portal, previousFrame, currentFrame, previousWorld, currentWorld, 0.0, 0.0);
+    }
+
+    public static Optional<Crossing> detectApertureCrossing(PortalEndpoint portal, Pose previousFrame, Pose currentFrame,
+                                                            Vector3d previousWorld, Vector3d currentWorld,
+                                                            double entityWidth, double entityHeight) {
         Objects.requireNonNull(portal, "portal");
         Objects.requireNonNull(previousWorld, "previousWorld");
         Objects.requireNonNull(currentWorld, "currentWorld");
         if (portal.space() instanceof FrameSpace.World) {
-            return detectApertureCrossing(portal.resolve(IDENTITY_FRAMES), previousWorld, currentWorld);
+            return detectApertureCrossing(portal.resolve(IDENTITY_FRAMES), previousWorld, currentWorld,
+                    entityWidth, entityHeight);
         }
         Objects.requireNonNull(previousFrame, "previousFrame");
         Objects.requireNonNull(currentFrame, "currentFrame");
@@ -131,7 +175,8 @@ public final class PortalCrossingDetector {
                 portal.width(), portal.height());
         Vector3d previousLocal = intoFrame(previousFrame, previousWorld);
         Vector3d currentLocal = intoFrame(currentFrame, currentWorld);
-        Optional<Crossing> hit = intersectAperture(localPortal, previousLocal, currentLocal);
+        Optional<Crossing> hit = detectApertureCrossing(localPortal, previousLocal, currentLocal,
+                entityWidth, entityHeight);
         if (hit.isEmpty()) {
             return Optional.empty();
         }
@@ -252,8 +297,8 @@ public final class PortalCrossingDetector {
         double hitU = base.get().local().x;
         double rimDistance = Math.min(hitU, portal.width() - hitU);
         if (rimDistance < RIM_GRAZE_HALF_WIDTH
-                && du > MIN_LATERAL_GUARD_TRANSVERSE
-                && dd < MIN_RIM_CROSSING_NORMAL_RATIO * du) {
+                && du > MIN_LATERAL_GUARD_TRANSVERSE) {
+            // 实体中心线即使跨过门面，碰撞箱仍覆盖侧柱时，横向微晃不能伪造过面。
             return Optional.empty();
         }
         if (dd < MAX_GRAZE_NORMAL_DELTA) {

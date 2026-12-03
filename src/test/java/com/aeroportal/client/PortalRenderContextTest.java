@@ -433,4 +433,38 @@ class PortalRenderContextTest {
             PortalRenderHook.resetFrameProbes();
         }
     }
+    @Test
+    void offscreenProjectionStateUsesExactPortalMatrixAndRejectsParentMatrix() {
+        Matrix4f parent = new Matrix4f().perspective((float) Math.toRadians(70.0), 16f / 9f, 0.05f, 256f);
+        Matrix4f portal = new Matrix4f(parent).m31(0.27f).m32(-0.11f);
+
+        assertTrue(PortalRenderHook.projectionMatricesEqual(portal, new Matrix4f(portal)),
+                "实体全局投影必须与 terrain 传入的离屏投影逐元素一致");
+        assertFalse(PortalRenderHook.projectionMatricesEqual(portal, parent),
+                "父层/主画面投影不得冒充当前离屏层投影");
+    }
+
+    @Test
+    void projectionStateSnapshotsRemainIndependentAcrossThreeLayersAndExceptionUnwinds() {
+        Matrix4f p0 = new Matrix4f().perspective((float) Math.toRadians(70), 16f / 9f, 0.05f, 256f);
+        Matrix4f p1 = new Matrix4f(p0).m31(0.2f);
+        Matrix4f p2 = new Matrix4f(p1).m32(-0.3f);
+        Matrix4f p3 = new Matrix4f(p2).m30(0.4f);
+        java.util.ArrayDeque<PortalRenderHook.ProjectionState> stack = new java.util.ArrayDeque<>();
+        stack.push(PortalRenderHook.ProjectionState.capture(p0, com.mojang.blaze3d.vertex.VertexSorting.DISTANCE_TO_ORIGIN));
+        stack.push(PortalRenderHook.ProjectionState.capture(p1, com.mojang.blaze3d.vertex.VertexSorting.ORTHOGRAPHIC_Z));
+        stack.push(PortalRenderHook.ProjectionState.capture(p2, com.mojang.blaze3d.vertex.VertexSorting.DISTANCE_TO_ORIGIN));
+        try {
+            stack.push(PortalRenderHook.ProjectionState.capture(p3, com.mojang.blaze3d.vertex.VertexSorting.ORTHOGRAPHIC_Z));
+            throw new IllegalStateException("synthetic nested render failure");
+        } catch (IllegalStateException expected) {
+            // finally-equivalent unwind must restore the parent snapshot, then outer snapshots in order.
+            assertTrue(PortalRenderHook.projectionMatricesEqual(p3, stack.pop().projection()));
+        }
+        assertTrue(PortalRenderHook.projectionMatricesEqual(p2, stack.pop().projection()));
+        assertTrue(PortalRenderHook.projectionMatricesEqual(p1, stack.pop().projection()));
+        assertTrue(PortalRenderHook.projectionMatricesEqual(p0, stack.pop().projection()));
+        assertTrue(stack.isEmpty());
+    }
+
 }

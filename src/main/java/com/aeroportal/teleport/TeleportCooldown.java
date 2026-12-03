@@ -63,7 +63,7 @@ public final class TeleportCooldown {
             exitGuards.remove(entityId);
             return;
         }
-        if (elapsed >= 1) {
+        if (elapsed >= MIN_ANTI_BOUNCE_TICKS) {
             double exitDist = guard.exitGeometry().signedDistance(currentPos) * guard.exitSign();
             if (exitDist > EXIT_HYSTERESIS_DISTANCE) {
                 exitGuards.remove(entityId);

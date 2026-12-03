@@ -42,4 +42,27 @@ class PortalCrossingDetectorTest {
     void testCrossingOutsideRectIsIgnored() {
         assertTrue(PortalCrossingDetector.detect(unit(), new Vector3d(9, 1, 2), new Vector3d(9, 1, -2)).isEmpty());
     }
+
+    @Test
+    void sizedProviderOverloadPreservesCentralCrossingAndRejectsBothRims() {
+        PortalEndpoint portal = PortalEndpoint.onSubLevel(java.util.UUID.randomUUID(),
+                new Vector3d(), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        PortalFrameProvider frames = space -> Optional.of(Pose.IDENTITY);
+        for (double u : new double[]{0.08, 1.0, 1.92}) {
+            var hit = PortalCrossingDetector.detectApertureCrossing(portal, frames, Pose.IDENTITY,
+                    new Vector3d(u, 0, 0.25), new Vector3d(u, 0, -0.05), 0.6, 1.8);
+            assertEquals(u == 1.0, hit.isPresent());
+        }
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(portal, frames, Pose.IDENTITY,
+                new Vector3d(1.92, 0, 0.25), new Vector3d(1.92, 0, -0.05)).isPresent());
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(portal, frames, Pose.IDENTITY,
+                new Vector3d(1, 0, 0.25), new Vector3d(1, 0, -0.05), 0.6, 4.0).isEmpty());
+    }
+
+    @Test
+    void sideFrameMicroWobbleDoesNotCountAsAnApertureCrossing() {
+        // 轨迹只在左门柱安全带内横向微晃；中心线虽过面，实体碰撞箱仍会擦柱，必须拒绝。
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(
+                unit(), new Vector3d(0.10, 1.0, 0.20), new Vector3d(0.05, 1.0, -0.20)).isEmpty());
+    }
 }

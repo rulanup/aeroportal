@@ -57,4 +57,12 @@ class PortalPredictionGateTest {
         assertFalse(PortalTeleportService.shouldAcceptPrediction(true, 0.5, 0.1, false, false));
         assertTrue(PortalTeleportService.shouldAcceptPrediction(true, 0.5, 0.1, true, false));
     }
+
+    @Test
+    void onlyAdjacentServerSamplesMayUseThePreviousFramePose() {
+        // 动态门姿态按 tick 更新；位置样本若跳过一 tick，不能与上一帧姿态配对。
+        assertTrue(PortalTeleportService.isSampleContinuous(10L, 11L));
+        assertFalse(PortalTeleportService.isSampleContinuous(10L, 12L));
+        assertFalse(PortalTeleportService.isSampleContinuous(12L, 10L));
+    }
 }

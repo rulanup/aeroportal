@@ -103,6 +103,20 @@ class PortalTransformTest {
     }
 
     @Test
+    void testMapExitPositionKeepsPlayerCollisionBoxClearOfExitPlane() {
+        PortalGeometry a = unit();
+        PortalGeometry b = unit();
+        Vector3d source = a.fromLocal(new Vector3d(1.0, 1.0, -0.01));
+
+        Vector3d exit = PortalTransform.mapExitPosition(
+                a, b, source, 1.0, PortalTransform.DEFAULT_EXIT_CLEARANCE, 0.6, 1.8);
+        Vector3d local = b.toLocal(exit);
+
+        // 出口法向净距必须覆盖实体碰撞箱半宽 + skin（0.30 + 0.02），否则碰撞回推可把实体送回门面。
+        assertEquals(0.32, local.z, 1e-9);
+    }
+
+    @Test
     void testMapExitPositionInsetsPlayerCollisionBoxInsidePortalBounds() {
         PortalGeometry a = unit();
         PortalGeometry b = new PortalGeometry(

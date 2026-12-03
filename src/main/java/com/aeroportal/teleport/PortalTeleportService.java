@@ -76,6 +76,11 @@ public final class PortalTeleportService {
     private record Sample(Vector3d position, long tick) {
     }
 
+    /** 动态门姿态与实体位置必须来自相邻服务端 tick，避免 t-2 位置配 t-1 姿态。 */
+    static boolean isSampleContinuous(long previousTick, long currentTick) {
+        return currentTick - previousTick == 1L;
+    }
+
     /**
      * 当前服务端实例。
      *
@@ -218,12 +223,13 @@ public final class PortalTeleportService {
             }
             SampleKey sampleKey = new SampleKey(entity.getUUID(), link.id(), sideA);
             Sample previous = samples.put(sampleKey, new Sample(current, now));
-            if (previous == null || now - previous.tick() > 2) {
-                // 首次采样或实体离开搜索盒超过 2 tick 后重入：只记录新起点，禁止跨过门框外走动形成长弦误判
+            if (previous == null || !isSampleContinuous(previous.tick(), now)) {
+                // 只允许相邻 tick 配对，确保位置样本与上一帧门姿态处于同一时间差。
                 continue;
             }
             Optional<PortalCrossingDetector.Crossing> crossing = PortalCrossingDetector.detectApertureCrossing(
-                    endpoint, links.frameProvider(), previousFrame, previous.position(), current);
+                    endpoint, links.frameProvider(), previousFrame, previous.position(), current,
+                    entity.getBbWidth(), entity.getBbHeight());
             if (crossing.isEmpty()) {
                 continue;
             }
@@ -281,7 +287,8 @@ public final class PortalTeleportService {
         PortalGeometry src = (sideA ? link.a() : link.b()).resolve(links.frameProvider());
         long now = level.getGameTime();
         Vector3d srcLocal = src.toLocal(feetBefore);
-        boolean insideAperture = src.containsLocal(srcLocal.x, srcLocal.y);
+        boolean insideAperture = PortalCrossingDetector.isInsidePlayerAperture(
+                src, srcLocal, player.getBbWidth(), player.getBbHeight());
         boolean blocked = cooldown.isOnCooldown(player.getUUID(), now)
                 || cooldown.isBlockedByExitHysteresis(player.getUUID(), src, feetBefore, now);
         boolean accepted = shouldAcceptPrediction(

@@ -95,10 +95,18 @@ public final class PortalTransform {
         double maxV = Math.max(0.0, dst.height() - marginV);
         double v = Math.max(0.0, Math.min(maxV, local.y));
         double mappedD = -local.z;
-        double clearance = Math.max(0.0, exitClearance);
         double sign = Math.abs(mappedD) > 1.0e-9
                 ? Math.signum(mappedD)
                 : (fallbackExitSign >= 0.0 ? 1.0 : -1.0);
+        double clearance = Math.max(0.0, exitClearance);
+        if (entityWidth > 0.0 && Double.isFinite(entityWidth)) {
+            // AABB 的世界轴支撑半径投影到出口法向；门可倾斜，不能只取 width/2。
+            Vector3d normal = dst.normal();
+            double horizontalSupport = entityWidth * 0.5
+                    * (Math.abs(normal.x) + Math.abs(normal.z));
+            double verticalSupport = Math.max(0.0, -sign * normal.y * Math.max(0.0, entityHeight));
+            clearance = Math.max(clearance, horizontalSupport + verticalSupport + ENTITY_COLLISION_SKIN);
+        }
         double d = sign * Math.max(Math.abs(mappedD), clearance);
         return dst.fromLocal(new Vector3d(u, v, d));
     }
