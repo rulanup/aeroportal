@@ -52,7 +52,20 @@ public final class TeleportCooldown {
         exitGuards.put(entityId, new ExitGuard(exitGeometry, sign, gameTime));
     }
 
-    /** 冷却或滞回期间观察实体位置：一旦脱离出口滞回区（> {@value #EXIT_HYSTERESIS_DISTANCE} 格），立即解除出口锁定。 */
+    /**
+     * 是否已真正离开出口门平面附近的滞回带（两侧都算）。
+     *
+     * <p><b>必须用绝对距离，不能用带符号距离。</b>出口滞回只该拦住"贴着出口门面还没走开"的
+     * 抖动；一旦实体已经退到门的另一侧（例如从出口往回走进门里 1.5 格），那是**新的主动过面**，
+     * 必须放行。用带符号距离时，"内侧"永远算作"还没脱离"，锁定会一直持续到
+     * {@link #HYSTERESIS_MAX_TICKS} 超时；而这段时间里 {@code handleSide} 每 tick 都在清采样，
+     * 恰好落在这段窗口内的合法过面就被整段吞掉（实机表现为：从出口走回去却径直穿过、不传送）。
+     */
+    public static boolean isOutsideExitBand(double signedDistanceToExitPlane) {
+        return Math.abs(signedDistanceToExitPlane) > EXIT_HYSTERESIS_DISTANCE;
+    }
+
+    /** 冷却或滞回期间观察实体位置：一旦脱离出口滞回带（两侧任一方向 > {@value #EXIT_HYSTERESIS_DISTANCE} 格），立即解除出口锁定。 */
     public void observePosition(UUID entityId, Vector3d currentPos, long gameTime) {
         ExitGuard guard = exitGuards.get(entityId);
         if (guard == null || currentPos == null) {
@@ -64,8 +77,7 @@ public final class TeleportCooldown {
             return;
         }
         if (elapsed >= MIN_ANTI_BOUNCE_TICKS) {
-            double exitDist = guard.exitGeometry().signedDistance(currentPos) * guard.exitSign();
-            if (exitDist > EXIT_HYSTERESIS_DISTANCE) {
+            if (isOutsideExitBand(guard.exitGeometry().signedDistance(currentPos))) {
                 exitGuards.remove(entityId);
             }
         }
@@ -90,8 +102,7 @@ public final class TeleportCooldown {
             return true;
         }
         if (currentPos != null) {
-            double exitDist = guard.exitGeometry().signedDistance(currentPos) * guard.exitSign();
-            if (exitDist > EXIT_HYSTERESIS_DISTANCE) {
+            if (isOutsideExitBand(guard.exitGeometry().signedDistance(currentPos))) {
                 exitGuards.remove(entityId);
                 return false;
             }

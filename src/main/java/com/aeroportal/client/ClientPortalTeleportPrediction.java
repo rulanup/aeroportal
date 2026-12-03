@@ -151,8 +151,9 @@ public final class ClientPortalTeleportPrediction {
             return true;
         }
         if (currentPos != null) {
-            double exitDist = exitPortal.signedDistance(currentPos) * (exitSign >= 0.0 ? 1.0 : -1.0);
-            if (exitDist > TeleportCooldown.EXIT_HYSTERESIS_DISTANCE) {
+            // 与服务端同一判据：按到出口门平面的**绝对距离**解除，不能只认出口那一侧，
+            // 否则"从出口往回走进门里"会被当成还没脱离而一直锁定（见 TeleportCooldown#isOutsideExitBand）。
+            if (TeleportCooldown.isOutsideExitBand(exitPortal.signedDistance(currentPos))) {
                 return false;
             }
         }
@@ -169,8 +170,7 @@ public final class ClientPortalTeleportPrediction {
             return;
         }
         if (elapsed >= TeleportCooldown.MIN_ANTI_BOUNCE_TICKS) {
-            double exitDist = lastExitPortal.signedDistance(feet) * lastExitSign;
-            if (exitDist > TeleportCooldown.EXIT_HYSTERESIS_DISTANCE) {
+            if (TeleportCooldown.isOutsideExitBand(lastExitPortal.signedDistance(feet))) {
                 lastExitPortal = null;
             }
         }

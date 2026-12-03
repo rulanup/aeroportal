@@ -89,4 +89,42 @@ class TeleportCooldownTest {
         cooldown.observePosition(entityId, steppedClear, 108L);
         assertFalse(cooldown.isBlockedByExitHysteresis(entityId, exitDoor, steppedClear, 108L));
     }
+
+    @Test
+    void exitBandIsSymmetricAroundThePlane() {
+        // 滞回带按"到门平面的绝对距离"判定：出口那一侧与门内侧同等对待。
+        assertFalse(TeleportCooldown.isOutsideExitBand(0.0));
+        assertFalse(TeleportCooldown.isOutsideExitBand(0.35));
+        assertFalse(TeleportCooldown.isOutsideExitBand(-0.35));
+        assertTrue(TeleportCooldown.isOutsideExitBand(0.351));
+        assertTrue(TeleportCooldown.isOutsideExitBand(-0.351));
+    }
+
+    @Test
+    void returningInsideThePortalReleasesTheExitLockSoTheNextCrossingIsNotSwallowed() {
+        UUID entityId = UUID.randomUUID();
+        PortalGeometry exitDoor = new PortalGeometry(
+                new Vector3d(10, 64, 0.5), new Vector3d(-1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        TeleportCooldown cooldown = new TeleportCooldown(10);
+        cooldown.record(entityId, 100L);
+        // 出口法向为 -Z，exitSign=-1：穿出后被放在局部 d=-0.32（出口侧）。
+        cooldown.recordExit(entityId, exitDoor, -1.0, 100L);
+
+        // 退回门内侧 1.5 格。这是"下一次主动过面"的起点，必须立刻解除锁定——
+        // 否则锁定会持续到 HYSTERESIS_MAX_TICKS 超时，而这段时间里服务端每 tick 都在清采样，
+        // 紧随其后的合法过面会被整段吞掉（实机表现：从出口走回去却径直穿过、不传送）。
+        Vector3d inside = exitDoor.fromLocal(new Vector3d(1.0, 1.0, 1.5));
+        cooldown.observePosition(entityId, inside, 104L);
+        assertFalse(cooldown.isBlockedByExitHysteresis(entityId, exitDoor, inside, 104L),
+                "退回门内侧后必须解除出口锁定");
+
+        // 反例对照：仍贴着出口门面（|d| <= 0.35）时保持锁定，防抖行为不变。
+        TeleportCooldown stillNear = new TeleportCooldown(10);
+        stillNear.record(entityId, 100L);
+        stillNear.recordExit(entityId, exitDoor, -1.0, 100L);
+        Vector3d hugging = exitDoor.fromLocal(new Vector3d(1.0, 1.0, -0.2));
+        stillNear.observePosition(entityId, hugging, 104L);
+        assertTrue(stillNear.isBlockedByExitHysteresis(entityId, exitDoor, hugging, 104L),
+                "贴着出口门面时仍须拦截");
+    }
 }
