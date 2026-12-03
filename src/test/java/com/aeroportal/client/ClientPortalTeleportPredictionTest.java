@@ -5,6 +5,7 @@ import com.aeroportal.portal.PortalGeometry;
 import org.joml.Vector3d;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,6 +28,14 @@ class ClientPortalTeleportPredictionTest {
     void testSkipsDuringPortalViewRender() {
         // 离屏通道里相机是虚拟的、玩家没真的动，此时判定会误判
         assertFalse(ClientPortalTeleportPrediction.shouldDetectNow(true, false, false, true));
+    }
+
+    @Test
+    void predictionEligibilityMatchesServerHandshakeRequirements() {
+        assertTrue(ClientPortalTeleportPrediction.isPredictionEligible(false, false, false));
+        assertFalse(ClientPortalTeleportPrediction.isPredictionEligible(true, false, false));
+        assertFalse(ClientPortalTeleportPrediction.isPredictionEligible(false, true, false));
+        assertFalse(ClientPortalTeleportPrediction.isPredictionEligible(false, false, true));
     }
 
     @Test
@@ -92,6 +101,31 @@ class ClientPortalTeleportPredictionTest {
         // 窗口结束后恢复正常判定，不能把冷却变成永久锁死。
         assertTrue(ClientPortalTeleportPrediction.shouldDetectNow(false, false, cooldownUntil < cooldownUntil, true));
         assertTrue(ClientPortalTeleportPrediction.shouldDetectNow(false, false, false, true));
+    }
+
+    @Test
+    void mappedPreviousYawUsesTheShortestArcAcrossTheHalfTurn() {
+        assertEquals(181.0f,
+                ClientPortalTeleportPrediction.unwrapPreviousYaw(179.0f, -179.0f), 1.0e-5f,
+                "the mapped previous yaw must be unwrapped next to current yaw, not interpolate across 358 degrees");
+        assertEquals(-181.0f,
+                ClientPortalTeleportPrediction.unwrapPreviousYaw(-179.0f, 179.0f), 1.0e-5f);
+    }
+
+    @Test
+    void mappedPreviousOrientationRetainsARealPitchAndYawDelta() {
+        PortalGeometry src = new PortalGeometry(new Vector3d(),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0);
+        PortalGeometry dst = new PortalGeometry(new Vector3d(10, 0, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0);
+
+        ClientPortalTeleportPrediction.Rotation previous =
+                ClientPortalTeleportPrediction.mapPreviousRotation(src, dst, 1.0f, 12.0f, 179.0f);
+
+        assertEquals(181.0f, previous.yaw(), 1.0e-4f,
+                "a 180-degree portal rotation must preserve the short previous-to-current yaw delta");
+        assertEquals(12.0f, previous.pitch(), 1.0e-4f,
+                "a vertical-axis portal rotation must preserve previous pitch");
     }
 
     @Test

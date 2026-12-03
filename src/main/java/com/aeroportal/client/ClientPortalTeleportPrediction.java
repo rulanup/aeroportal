@@ -2,6 +2,7 @@ package com.aeroportal.client;
 
 import com.aeroportal.AeroPortals;
 import com.aeroportal.AeroPortalsNetwork;
+import com.aeroportal.net.PortalPredictTeleportPayload;
 import com.aeroportal.portal.PortalCrossingDetector;
 import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.PortalFrameProvider;
@@ -72,6 +73,7 @@ public final class ClientPortalTeleportPrediction {
     private static long lastFeetTick = Long.MIN_VALUE;
     private static final Map<FrameKey, Pose> lastFrame = new HashMap<>();
     private static long tickCounter;
+    private static long predictionSequence;
     private static long cooldownUntil = Long.MIN_VALUE;
     private static PortalGeometry lastExitPortal;
     private static double lastExitSign = 1.0;
@@ -139,6 +141,10 @@ public final class ClientPortalTeleportPrediction {
         return !renderingPortalView && !passenger && !onCooldown && hasPrevious;
     }
 
+    static boolean isPredictionEligible(boolean passenger, boolean sleeping, boolean deadOrDying) {
+        return !passenger && !sleeping && !deadOrDying;
+    }
+
     @SubscribeEvent
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
         reset();
@@ -155,6 +161,7 @@ public final class ClientPortalTeleportPrediction {
         predictedExitPortal = null;
         predictedUntilTick = Long.MIN_VALUE;
         pendingConfirmation = null;
+        PortalVisibilityGrace.GLOBAL.reset();
     }
 
     /** 检查刚过门后在出口门附近是否仍处于防反弹滞回锁定中（脱离 {@value TeleportCooldown#EXIT_HYSTERESIS_DISTANCE} 格或超时即放行）。 */
@@ -208,9 +215,15 @@ public final class ClientPortalTeleportPrediction {
         if (PortalRenderHook.isRenderingPortalView()) {
             return;
         }
+        if (minecraft.getConnection() == null
+                || !minecraft.getConnection().hasChannel(PortalPredictTeleportPayload.TYPE)) {
+            lastFeet = null;
+            lastFeetTick = Long.MIN_VALUE;
+            return;
+        }
         // 乘客由载具带着走：单独传玩家会把它从船上拽下来。跨维度与同维度的载具路径
         // 都交给服务端 tick 扫描（那边对 isPassenger 有完整处理）。
-        if (player.isPassenger()) {
+        if (!isPredictionEligible(player.isPassenger(), player.isSleeping(), player.isDeadOrDying())) {
             lastFeet = null;
             lastFeetTick = Long.MIN_VALUE;
             return;
@@ -265,11 +278,12 @@ public final class ClientPortalTeleportPrediction {
             return;
         }
         pendingConfirmation = null;
-        AeroPortalsNetwork.sendPrediction(pending.linkId(), true, pending.preCrossFeet());
+        AeroPortalsNetwork.sendPrediction(pending.sequence(), pending.linkId(), true,
+                pending.preCrossFeet(), pending.predictedExit());
     }
 
     /** 排队待发的确认包（渲染阶段只排队，tick 末尾才发）。 */
-    private record Pending(UUID linkId, Vector3d preCrossFeet) {
+    private record Pending(long sequence, UUID linkId, Vector3d preCrossFeet, Vector3d predictedExit) {
     }
 
     private static volatile Pending pendingConfirmation;
@@ -345,16 +359,19 @@ public final class ClientPortalTeleportPrediction {
         Vector3d newLook = PortalTransform.rotateDirection(src, dst,
                 new Vector3d(look.x, look.y, look.z));
 
-        apply(player, newFeet, newPreviousFeet, velocity, newLook);
+        apply(player, newFeet, newPreviousFeet, velocity, newLook, src, dst);
+        PortalVisibilityGrace.GLOBAL.begin(Minecraft.getInstance().level,
+                Minecraft.getInstance().level.getGameTime(), System.nanoTime());
 
         // 本 tick 的 LocalPlayer#tick 已先于 RenderFrameEvent.Pre 发出了旧位置移动包；
         // 当帧直发确认包（连接未就绪时排队到下一次 ClientTickEvent.Pre 先于移动包补发），
         // 确保服务端按「旧移动包 → 确认包 → 新移动包」顺序对齐，零拉回、零 1-tick 滞后。
+        long sequence = ++predictionSequence;
         if (Minecraft.getInstance().getConnection() != null) {
             pendingConfirmation = null;
-            AeroPortalsNetwork.sendPrediction(link.id(), true, feet);
+            AeroPortalsNetwork.sendPrediction(sequence, link.id(), true, feet, newFeet);
         } else {
-            pendingConfirmation = new Pending(link.id(), feet);
+            pendingConfirmation = new Pending(sequence, link.id(), feet, newFeet);
         }
 
         cooldownUntil = tickCounter + COOLDOWN_TICKS;
@@ -377,7 +394,13 @@ public final class ClientPortalTeleportPrediction {
      * 用错会让过门瞬间的插值区间横跨两扇门。
      */
     static void apply(LocalPlayer player, Vector3d newFeet, Vector3d newPreviousFeet,
-                      Vector3d velocity, Vector3d look) {
+                      Vector3d velocity, Vector3d look, PortalGeometry src, PortalGeometry dst) {
+        float yaw = (float) Math.toDegrees(Math.atan2(-look.x, look.z));
+        float pitch = (float) Math.toDegrees(-Math.asin(Math.max(-1.0, Math.min(1.0, look.y))));
+        Rotation previous = mapPreviousRotation(src, dst, player.yRotO, player.xRotO, yaw);
+        Rotation previousHead = mapPreviousRotation(src, dst, player.yHeadRotO, player.xRotO, yaw);
+        Rotation previousBody = mapPreviousRotation(src, dst, player.yBodyRotO, player.xRotO, yaw);
+
         player.setPos(newFeet.x, newFeet.y, newFeet.z);
         player.xo = newPreviousFeet.x;
         player.yo = newPreviousFeet.y;
@@ -388,15 +411,35 @@ public final class ClientPortalTeleportPrediction {
 
         player.setDeltaMovement(velocity.x, velocity.y, velocity.z);
 
-        float yaw = (float) Math.toDegrees(Math.atan2(-look.x, look.z));
-        float pitch = (float) Math.toDegrees(-Math.asin(Math.max(-1.0, Math.min(1.0, look.y))));
         player.setYRot(yaw);
         player.setXRot(pitch);
-        player.yRotO = yaw;
-        player.xRotO = pitch;
+        player.yRotO = previous.yaw();
+        player.xRotO = previous.pitch();
         player.setYHeadRot(yaw);
-        player.yHeadRotO = yaw;
+        player.yHeadRotO = previousHead.yaw();
         player.setYBodyRot(yaw);
-        player.yBodyRotO = yaw;
+        player.yBodyRotO = previousBody.yaw();
+    }
+
+    record Rotation(float yaw, float pitch) { }
+
+    /** Map the old angular endpoint as well as the new one; unwrap yaw across +/-180. */
+    static Rotation mapPreviousRotation(PortalGeometry src, PortalGeometry dst,
+                                         float yaw, float pitch, float currentYaw) {
+        double yawRadians = Math.toRadians(yaw);
+        double pitchRadians = Math.toRadians(pitch);
+        Vector3d oldLook = new Vector3d(-Math.sin(yawRadians) * Math.cos(pitchRadians),
+                -Math.sin(pitchRadians), Math.cos(yawRadians) * Math.cos(pitchRadians));
+        Vector3d mapped = PortalTransform.rotateDirection(src, dst, oldLook);
+        float mappedYaw = (float) Math.toDegrees(Math.atan2(-mapped.x, mapped.z));
+        float mappedPitch = (float) Math.toDegrees(-Math.asin(Math.max(-1.0, Math.min(1.0, mapped.y))));
+        return new Rotation(unwrapPreviousYaw(currentYaw, mappedYaw), mappedPitch);
+    }
+
+    static float unwrapPreviousYaw(float current, float previous) {
+        float delta = (previous - current) % 360.0F;
+        if (delta >= 180.0F) delta -= 360.0F;
+        if (delta < -180.0F) delta += 360.0F;
+        return current + delta;
     }
 }

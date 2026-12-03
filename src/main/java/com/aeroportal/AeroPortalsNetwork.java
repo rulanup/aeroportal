@@ -83,18 +83,21 @@ public final class AeroPortalsNetwork {
         registrar.playToServer(PortalConnectorActionPayload.TYPE, PortalConnectorActionPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() -> handleConnectorAction(payload, context.player())));
 
-        // 客户端预测穿门的确认。服务端只接受"源点"，落点自己算——见
-        // PortalTeleportService#handleClientPrediction 的信任边界说明。
-        registrar.playToServer(PortalPredictTeleportPayload.TYPE, PortalPredictTeleportPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> {
+        // Version 2 is isolated to prediction: older peers do not negotiate this codec and retain
+        // the server-authoritative crossing path. PayloadRegistrar defaults handlers to MAIN;
+        // its MainThreadPayloadHandler runs enqueueWork inline when already on the server thread.
+        PayloadRegistrar predictionRegistrar = event.registrar("2").optional();
+        predictionRegistrar.playToServer(PortalPredictTeleportPayload.TYPE, PortalPredictTeleportPayload.STREAM_CODEC,
+                (payload, context) -> {
                     if (context.player() instanceof ServerPlayer serverPlayer) {
                         PortalTeleportService service = PortalTeleportService.instance();
                         if (service != null) {
-                            service.handleClientPrediction(serverPlayer, payload.linkId(), payload.sideA(),
-                                    new Vector3d(payload.x(), payload.y(), payload.z()));
+                            service.handleClientPrediction(serverPlayer, payload.sequence(), payload.linkId(),
+                                    payload.sideA(), new Vector3d(payload.x(), payload.y(), payload.z()),
+                                    new Vector3d(payload.exitX(), payload.exitY(), payload.exitZ()));
                         }
                     }
-                }));
+                });
     }
 
     /**
@@ -142,9 +145,12 @@ public final class AeroPortalsNetwork {
      *                   服务端 {@code PortalTeleportService} 的映射是脚位→脚位，
      *                   两侧用不同语义会差一个眼高，表现为过门后回拉一下。
      */
-    public static void sendPrediction(UUID linkId, boolean sideA, Vector3d feetBefore) {
+    public static void sendPrediction(long sequence, UUID linkId, boolean sideA,
+                                       Vector3d feetBefore, Vector3d claimedExit) {
         PacketDistributor.sendToServer(new PortalPredictTeleportPayload(
-                linkId, sideA, feetBefore.x, feetBefore.y, feetBefore.z));
+                sequence, linkId, sideA,
+                feetBefore.x, feetBefore.y, feetBefore.z,
+                claimedExit.x, claimedExit.y, claimedExit.z));
     }
 
     /** 发送连接器双模式建门与空中撤销包（仅客户端调用）。 */

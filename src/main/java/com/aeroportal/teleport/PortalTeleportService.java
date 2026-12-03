@@ -2,6 +2,8 @@ package com.aeroportal.teleport;
 
 import com.aeroportal.AeroPortals;
 import com.aeroportal.AeroPortalsNetwork;
+import com.aeroportal.net.PortalPredictTeleportPayload;
+import com.aeroportal.mixin.ServerGamePacketListenerAccessor;
 import com.aeroportal.client.LoadingScreenSuppression;
 import com.aeroportal.config.AeroPortalsConfig;
 import com.aeroportal.portal.FrameSpace;
@@ -85,6 +87,7 @@ public final class PortalTeleportService {
     private final PortalLinkManager links;
     private final TeleportCooldown cooldown;
     private final Map<SampleKey, Sample> samples = new HashMap<>();
+    private final PortalPredictionHandshake predictionHandshake = new PortalPredictionHandshake();
 
     private record SampleKey(UUID entityId, UUID linkId, boolean sideA) {
     }
@@ -175,6 +178,9 @@ public final class PortalTeleportService {
             }
         }
         applyPendingTeleports(pending, server);
+        for (UUID expiredPrediction : predictionHandshake.expire(server.overworld().getGameTime())) {
+            clearSamplesFor(expiredPrediction);
+        }
         prune(server);
     }
 
@@ -186,6 +192,7 @@ public final class PortalTeleportService {
         Entity entity = event.getEntity();
         UUID id = entity.getUUID();
         clearSamplesFor(id);
+        predictionHandshake.forget(id);
         // 跨维度传送时源维度会触发 CHANGED_DIMENSION 离开事件，此时不能清掉目标侧防乒乓冷却
         if (entity.getRemovalReason() != Entity.RemovalReason.CHANGED_DIMENSION) {
             cooldown.forget(id);
@@ -202,6 +209,7 @@ public final class PortalTeleportService {
             samples.clear();
             lastFrame.clear();
             cooldown.clear();
+            predictionHandshake.clear();
             return;
         }
         Set<UUID> linksOnDim = new HashSet<>();
@@ -360,6 +368,24 @@ public final class PortalTeleportService {
             if (entity.isRemoved()) {
                 continue;
             }
+            if (entity instanceof ServerPlayer player
+                    && candidate.destinationDim().equals(candidate.level().dimension())) {
+                boolean predictionSupported = isPredictionEligible(
+                        player.connection != null && player.connection.hasChannel(PortalPredictTeleportPayload.TYPE),
+                        player.isPassenger(), player.isSleeping(), player.isDeadOrDying());
+                PortalPredictionHandshake.TickDecision decision = predictionHandshake.onServerCrossing(
+                        player.getUUID(), candidate.link().id(), candidate.sideA(), predictionSupported, now);
+                if (decision == PortalPredictionHandshake.TickDecision.ALREADY_CONFIRMED) {
+                    continue;
+                }
+                if (decision == PortalPredictionHandshake.TickDecision.WAIT_FOR_CONFIRMATION) {
+                    // The tick is a witness, not permission to reset a negotiated client's position.
+                    // Store the live point so the same crossing is not rediscovered on the next tick.
+                    refreshSampleAfterTeleport(player.getUUID(), candidate.link(), candidate.sideA(),
+                            new Vector3d(player.getX(), player.getY(), player.getZ()), now);
+                    continue;
+                }
+            }
             Vector3d exit = teleport(candidate.level(), entity, candidate.geometry(),
                     candidate.destination(), candidate.destinationDim(), now);
             if (exit != null) {
@@ -380,8 +406,11 @@ public final class PortalTeleportService {
         samples.put(new SampleKey(entityId, link.id(), sideA), new Sample(new Vector3d(exitPos), now));
     }
 
-    /** 预测落点与玩家当前位置的最大允许差距（格）。超过说明上报的源点不可信。 */
+    /** 预测落点与玩家当前位置的最大允许差距（格）。超过说明上报的源点/确认过期或已失步。 */
     public static final double PREDICTION_MAX_PLAYER_DISTANCE = 16.0;
+
+    /** 客户端落点只是校验声明，必须与服务端重算值匹配；不得用它指定权威位置。 */
+    public static final double PREDICTION_MAX_CLAIMED_EXIT_ERROR = 0.5;
 
     /** 上报源点到门平面的最大允许距离（格）。穿门那一刻脚位必然贴着平面，放宽到 2 格覆盖延迟。 */
     public static final double PREDICTION_MAX_PORTAL_DISTANCE = 2.0;
@@ -400,8 +429,15 @@ public final class PortalTeleportService {
      * <p><b>只处理同维度。</b>跨维度时客户端没有目标维度的 {@code ClientLevel}，无从预测；
      * 那条路径继续走 {@link #handleSide} 的服务端权威传送 + 加载屏抑制。
      */
-    public void handleClientPrediction(ServerPlayer player, UUID linkId, boolean sideA, Vector3d feetBefore) {
-        if (player.isRemoved() || feetBefore == null) {
+    public void handleClientPrediction(ServerPlayer player, long sequence, UUID linkId, boolean sideA,
+                                       Vector3d feetBefore, Vector3d claimedExit) {
+        if (player.isRemoved() || player.isDeadOrDying() || player.isSleeping() || player.isPassenger()
+                || !isPredictionEligible(player.connection != null
+                        && player.connection.hasChannel(PortalPredictTeleportPayload.TYPE),
+                        player.isPassenger(), player.isSleeping(), player.isDeadOrDying())
+                || ((ServerGamePacketListenerAccessor) player.connection).aeroportal$getAwaitingPositionFromClient() != null
+                || sequence <= 0L || feetBefore == null || claimedExit == null
+                || !isFinite(feetBefore) || !isFinite(claimedExit)) {
             return;
         }
         PortalLink link = links.get(linkId).orElse(null);
@@ -424,19 +460,33 @@ public final class PortalTeleportService {
                 src, srcLocal, player.getBbWidth(), player.getBbHeight());
         boolean blocked = cooldown.isOnCooldown(player.getUUID(), now)
                 || cooldown.isBlockedByExitHysteresis(player.getUUID(), src, feetBefore, now);
-        PortalGeometry predictedExit = (sideA ? link.b() : link.a()).resolve(links.frameProvider());
-        Vector3d expectedExit = PortalTransform.mapPosition(src, predictedExit, feetBefore);
-        boolean accepted = shouldAcceptPrediction(
-                fromDim.equals(toDim),
-                player.position().distanceTo(new Vec3(feetBefore.x, feetBefore.y, feetBefore.z)),
-                Math.abs(src.signedDistance(feetBefore)),
-                insideAperture,
-                blocked,
-                player.position().distanceTo(new Vec3(expectedExit.x, expectedExit.y, expectedExit.z)));
-        if (!accepted) {
+        if (!fromDim.equals(toDim)) {
             return;
         }
         PortalGeometry dst = (sideA ? link.b() : link.a()).resolve(links.frameProvider());
+        Vec3 current = player.position();
+        Vector3d mappedVelocity = PortalTransform.mapRelativeVelocity(src, dst,
+                new Vector3d(player.getDeltaMovement().x, player.getDeltaMovement().y,
+                        player.getDeltaMovement().z));
+        double exitSign = PortalTransform.exitSign(src, dst, feetBefore, mappedVelocity);
+        Vector3d expectedExit = PortalTransform.mapExitPosition(src, dst, feetBefore, exitSign,
+                PortalTransform.DEFAULT_EXIT_CLEARANCE, player.getBbWidth(), player.getBbHeight());
+        double playerDistance = current.distanceTo(new Vec3(feetBefore.x, feetBefore.y, feetBefore.z));
+        double distanceToPredictedExit = current.distanceTo(new Vec3(expectedExit.x, expectedExit.y, expectedExit.z));
+        boolean accepted = shouldAcceptPrediction(true, playerDistance,
+                Math.abs(src.signedDistance(feetBefore)), insideAperture, blocked, distanceToPredictedExit)
+                && claimedExit.distance(new Vector3d(expectedExit)) <= PREDICTION_MAX_CLAIMED_EXIT_ERROR;
+        if (!accepted) {
+            return;
+        }
+        // Sequence/door idempotence is updated only after all geometric and cooldown checks pass.
+        for (UUID expiredPrediction : predictionHandshake.expire(now)) {
+            clearSamplesFor(expiredPrediction);
+        }
+        if (predictionHandshake.onClientConfirmation(player.getUUID(), sequence, linkId, sideA, now)
+                != PortalPredictionHandshake.Confirmation.ACCEPTED) {
+            return;
+        }
         Vector3d exit = teleport(level, player, src, dst, toDim, now, feetBefore, true);
         if (exit != null) {
             // 客户端已经先把自己挪到了门后；服务端这里必须立刻把采样对齐到出口落点，
@@ -444,6 +494,15 @@ public final class PortalTeleportService {
             // 再触发一次 B -> A 把玩家甩回入口门后方。
             refreshSampleAfterTeleport(player.getUUID(), link, sideA, exit, now);
         }
+    }
+
+    public static boolean isPredictionEligible(boolean channelSupported, boolean passenger,
+                                                boolean sleeping, boolean deadOrDying) {
+        return channelSupported && !passenger && !sleeping && !deadOrDying;
+    }
+
+    private static boolean isFinite(Vector3d value) {
+        return Double.isFinite(value.x) && Double.isFinite(value.y) && Double.isFinite(value.z);
     }
 
     public static boolean shouldAcceptPrediction(boolean sameDimension, double playerDistance,
@@ -590,6 +649,8 @@ public final class PortalTeleportService {
         player.zOld = mappedPrevious.z;
         player.yRotO = yaw;
         player.xRotO = pitch;
+        // Vanilla resets only movement validation bases here; this does not clear awaitingPositionFromClient.
+        player.connection.resetPosition();
         // 刻意不调用 connection.teleport(...)：它才是"卡一下"的来源。
     }
 
@@ -657,8 +718,7 @@ public final class PortalTeleportService {
             // 客户端已经预测到同一落点时走静默落位：不重置插值、不丢移动包。
             // 只有当服务端算出的落点与客户端当前位置足够接近时才这么做——否则仍用
             // teleportTo 下发权威位置，让客户端被纠正，避免两边长期错位。
-            boolean soft = shouldUseSoftTeleport(clientPredicted, true, entity instanceof ServerPlayer)
-                    && entity.position().distanceToSqr(newPos.x, newPos.y, newPos.z) <= 4.0;
+            boolean soft = shouldUseSoftTeleport(clientPredicted, true, entity instanceof ServerPlayer);
             if (soft) {
                 softTeleport((ServerPlayer) entity, newPos, newVel, yaw, pitch,
                         PortalTransform.mapPosition(src, dst, sourcePos));

@@ -40,7 +40,7 @@ class PortalPredictPayloadTest {
     @Test
     void roundTripPreservesEveryField() {
         PortalPredictTeleportPayload original =
-                new PortalPredictTeleportPayload(LINK, true, 12.5, 64.0625, -3.25);
+                new PortalPredictTeleportPayload(17L, LINK, true, 12.5, 64.0625, -3.25, 44.75, 65.0, -3.25);
         PortalPredictTeleportPayload decoded =
                 roundTrip(PortalPredictTeleportPayload.STREAM_CODEC, original);
         assertEquals(original.linkId(), decoded.linkId(), "门 id");
@@ -48,13 +48,17 @@ class PortalPredictPayloadTest {
         assertEquals(original.x(), decoded.x(), 0.0, "x");
         assertEquals(original.y(), decoded.y(), 0.0, "y");
         assertEquals(original.z(), decoded.z(), 0.0, "z");
+        assertEquals(original.sequence(), decoded.sequence(), "sequence");
+        assertEquals(original.exitX(), decoded.exitX(), 0.0, "claimed exit x");
+        assertEquals(original.exitY(), decoded.exitY(), 0.0, "claimed exit y");
+        assertEquals(original.exitZ(), decoded.exitZ(), 0.0, "claimed exit z");
     }
 
     @Test
     void negativeSideSurvivesRoundTrip() {
         // sideA=false 是反向门：曾经有过"只测 true 分支"的编码 bug，这里显式覆盖
         PortalPredictTeleportPayload decoded = roundTrip(PortalPredictTeleportPayload.STREAM_CODEC,
-                new PortalPredictTeleportPayload(LINK, false, -0.5, -64.0, 1.0e3));
+                new PortalPredictTeleportPayload(18L, LINK, false, -0.5, -64.0, 1.0e3, 80.0, -64.0, -2.0));
         assertFalse(decoded.sideA());
         assertEquals(1.0e3, decoded.z(), 0.0);
     }
@@ -65,8 +69,8 @@ class PortalPredictPayloadTest {
         ByteBuf buf = Unpooled.buffer();
         try {
             PortalPredictTeleportPayload.STREAM_CODEC.encode(buf,
-                    new PortalPredictTeleportPayload(LINK, true, 0.0, 0.0, 0.0));
-            assertEquals(41, buf.writerIndex(),
+                    new PortalPredictTeleportPayload(1L, LINK, true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+            assertEquals(73, buf.writerIndex(),
                     "预测包的线上字节数变了：每 tick 都可能发一次，变宽等于直接抬高带宽");
         } finally {
             buf.release();

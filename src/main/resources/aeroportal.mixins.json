@@ -2,6 +2,9 @@
   "required": true,
   "package": "com.aeroportal.mixin",
   "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "ServerGamePacketListenerAccessor"
+  ],
   "client": [
     "client.CameraMixin",
     "client.EntityRenderDispatcherMixin",

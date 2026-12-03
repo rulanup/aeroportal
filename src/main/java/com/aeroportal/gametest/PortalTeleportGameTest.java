@@ -1,6 +1,26 @@
 package com.aeroportal.gametest;
 
 import com.aeroportal.AeroPortals;
+import com.aeroportal.portal.PortalLink;
+import com.aeroportal.portal.PortalTransform;
+import com.aeroportal.teleport.PortalTeleportService;
+import com.aeroportal.net.PortalPredictTeleportPayload;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.util.Map;
+import net.neoforged.neoforge.network.registration.NetworkRegistry;
+import com.mojang.authlib.GameProfile;
+import java.util.ArrayList;
+import java.util.List;
+import net.minecraft.network.Connection;
+import net.minecraft.network.PacketSendListener;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.server.level.ClientInformation;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.CommonListenerCookie;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import com.aeroportal.config.AeroPortalsConfig;
 import com.aeroportal.portal.FrameSpace;
 import com.aeroportal.portal.PortalEndpoint;
@@ -713,5 +733,192 @@ public class PortalTeleportGameTest {
         check(helper, Math.abs(afterMove.height() - HEIGHT) < 1e-9, "高度不受姿态影响");
 
         helper.succeed();
+    }
+
+    /** Uses a real vanilla movement listener; only the outgoing network transport is recorded. */
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testPredictedCrossingNeverResetsPositionOrRejectsNextMove(GameTestHelper helper) {
+        PredictionFixture fixture = predictionFixture(helper, -0.2);
+        try {
+            assertPredictedMovementContinues(helper, fixture);
+            helper.succeed();
+        } finally {
+            fixture.close();
+        }
+    }
+
+    /** Reproduces the server scan running before the render-frame confirmation arrives. */
+    @GameTest(template = "portal_platform", timeoutTicks = 100)
+    public static void testServerTickBeforePredictionStillAvoidsPositionReset(GameTestHelper helper) {
+        PredictionFixture fixture = predictionFixture(helper, 0.3);
+        helper.runAfterDelay(1, () -> fixture.player().setPos(
+                fixture.sourceFeet().x, fixture.sourceFeet().y, fixture.sourceFeet().z));
+        helper.runAfterDelay(2, () -> {
+            try {
+                helper.assertTrue(fixture.connection().positionResets() == 0,
+                        "server scan sent a position reset before prediction acknowledgement");
+                Object witness = pendingPredictionWitness(fixture.player().getUUID());
+                helper.assertTrue(witness != null, "server scan did not register this player's crossing");
+                Object crossing = predictionRecordValue(witness, "crossing");
+                helper.assertTrue(fixture.link().id().equals(predictionRecordValue(crossing, "portalId"))
+                                && Boolean.TRUE.equals(predictionRecordValue(crossing, "sideA")),
+                        "server scan registered a different portal or direction");
+                assertPredictedMovementContinues(helper, fixture);
+                helper.succeed();
+            } finally {
+                fixture.close();
+            }
+        });
+    }
+
+    private static PredictionFixture predictionFixture(GameTestHelper helper, double initialDistance) {
+        ServerLevel level = helper.getLevel();
+        MinecraftServer server = level.getServer();
+        PortalLinkManager links = AeroPortals.links();
+        BlockPos base = helper.absolutePos(new BlockPos(1, 1, 1));
+        Vector3d a = new Vector3d(base.getX(), base.getY(), base.getZ());
+        Vector3d b = new Vector3d(a).add(32.0, 0.0, 0.0);
+        PortalLink link = links.create(PortalEndpoint.world(a, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                PortalEndpoint.world(b, AXIS_W, AXIS_H, WIDTH, HEIGHT), level.dimension(), level.dimension());
+        GameProfile profile = new GameProfile(UUID.randomUUID(), "APRegression");
+        ServerPlayer player = null;
+        EmbeddedChannel channel = null;
+        try {
+            player = new ServerPlayer(server, level, profile, ClientInformation.createDefault());
+            RecordingPredictionConnection connection = new RecordingPredictionConnection();
+            channel = new EmbeddedChannel(connection);
+            // Model a fully negotiated modded client, including optional Sable/Veil channels.
+            // A prediction-only setup makes Sable's real tracking packets fail checkPacket().
+            NetworkRegistry.configureMockConnection(connection);
+            ServerGamePacketListenerImpl listener = new ServerGamePacketListenerImpl(
+                    server, connection, player, CommonListenerCookie.createInitial(profile, false));
+            player.setPos(a.x + 1.0, a.y, a.z + initialDistance);
+            player.setYRot(180.0F);
+            player.setXRot(0.0F);
+            player.setNoGravity(true);
+            player.setDeltaMovement(0.0, 0.0, -0.2);
+            level.addNewPlayer(player);
+            // Exclude vanilla's implicit first-packet reset from the regression.
+            listener.tick();
+            helper.assertTrue(!player.gameMode.isCreative() && !player.isSpectator() && !player.noPhysics,
+                    "packet regression requires vanilla survival movement validation");
+            connection.packets.clear();
+            return new PredictionFixture(links, link, player, connection, listener, channel,
+                    new Vector3d(a.x + 1.0, a.y, a.z - 0.2));
+        } catch (RuntimeException | Error failure) {
+            try {
+                if (player != null) {
+                    player.discard();
+                    player.getTextFilter().leave();
+                }
+            } finally {
+                try {
+                    if (channel != null) {
+                        channel.finishAndReleaseAll();
+                    }
+                } finally {
+                    links.remove(link.id());
+                }
+            }
+            throw failure;
+        }
+    }
+
+    private static void assertPredictedMovementContinues(GameTestHelper helper, PredictionFixture fixture) {
+        PortalGeometry source = fixture.link().a().resolve(fixture.links().frameProvider());
+        PortalGeometry destination = fixture.link().b().resolve(fixture.links().frameProvider());
+        // Supply the controlled pre-crossing motion at confirmation time as well;
+        // intervening vanilla server-player ticks can otherwise zero this field.
+        fixture.player().setDeltaMovement(0.0, 0.0, -0.2);
+        Vec3 velocity = fixture.player().getDeltaMovement();
+        Vector3d mappedVelocity = PortalTransform.mapRelativeVelocity(source, destination,
+                new Vector3d(velocity.x, velocity.y, velocity.z));
+        // Build a legitimate client claim; endpoint assertions below use the
+        // independent, literal 32-block fixture layout rather than this function.
+        Vector3d claimedExit = PortalTransform.mapExitPosition(source, destination, fixture.sourceFeet(),
+                PortalTransform.exitSign(source, destination, fixture.sourceFeet(), mappedVelocity),
+                PortalTransform.DEFAULT_EXIT_CLEARANCE, fixture.player().getBbWidth(), fixture.player().getBbHeight());
+        PortalTeleportService.instance().handleClientPrediction(
+                fixture.player(), 1L, fixture.link().id(), true, fixture.sourceFeet(), claimedExit);
+        helper.assertTrue(fixture.player().getX() > fixture.sourceFeet().x + 24.0,
+                "prediction was not applied at the distant exit");
+        helper.assertTrue(fixture.connection().positionResets() == 0,
+                "legal prediction emitted ClientboundPlayerPositionPacket");
+        helper.assertTrue(pendingPredictionWitness(fixture.player().getUUID()) == null,
+                "accepted prediction did not consume its server-side crossing witness");
+        helper.assertTrue(fixture.player().getDeltaMovement().z > 0.0,
+                "prediction did not rotate the player's velocity toward the exit");
+        Vec3 landed = fixture.player().position();
+        Vec3 next = landed.add(0.05, 0.0, 0.05);
+        fixture.listener().handleMovePlayer(new ServerboundMovePlayerPacket.PosRot(
+                next.x, next.y, next.z, fixture.player().getYRot(), fixture.player().getXRot(), false));
+        helper.assertTrue(fixture.player().position().distanceToSqr(next) < 1.0e-10,
+                "vanilla rejected the next legal movement (stale firstGood/lastGood or awaiting teleport)");
+        fixture.listener().tick();
+        helper.assertTrue(fixture.player().position().distanceToSqr(next) < 1.0e-10,
+                "listener tick pulled the player away from the accepted exit movement");
+        helper.assertTrue(fixture.connection().positionResets() == 0,
+                "vanilla movement validation sent a correction after legal prediction");
+    }
+
+    /** Reads existing production state without adding test-only public service APIs. */
+    private static Object pendingPredictionWitness(UUID player) {
+        try {
+            PortalTeleportService service = PortalTeleportService.instance();
+            java.lang.reflect.Field handshake = java.util.Arrays.stream(PortalTeleportService.class.getDeclaredFields())
+                    .filter(field -> field.getType().getName().equals("com.aeroportal.teleport.PortalPredictionHandshake"))
+                    .findFirst().orElseThrow(() -> new IllegalStateException("prediction handshake is not wired into the service"));
+            handshake.setAccessible(true);
+            Object state = handshake.get(service);
+            java.lang.reflect.Field pending = state.getClass().getDeclaredField("pending");
+            pending.setAccessible(true);
+            return ((Map<?, ?>) pending.get(state)).get(player);
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("cannot inspect the actual prediction witness", failure);
+        }
+    }
+
+    private static Object predictionRecordValue(Object record, String component) {
+        try {
+            java.lang.reflect.Method accessor = record.getClass().getDeclaredMethod(component);
+            accessor.setAccessible(true);
+            return accessor.invoke(record);
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("cannot inspect prediction witness component " + component, failure);
+        }
+    }
+
+    private record PredictionFixture(PortalLinkManager links, PortalLink link, ServerPlayer player,
+                                     RecordingPredictionConnection connection, ServerGamePacketListenerImpl listener,
+                                     EmbeddedChannel channel, Vector3d sourceFeet) {
+        private void close() {
+            try {
+                player.discard();
+                player.getTextFilter().leave();
+            } finally {
+                try {
+                    channel.finishAndReleaseAll();
+                } finally {
+                    links.remove(link.id());
+                }
+            }
+        }
+    }
+
+    private static final class RecordingPredictionConnection extends Connection {
+        private final List<Packet<?>> packets = new ArrayList<>();
+
+        private RecordingPredictionConnection() {
+            super(PacketFlow.SERVERBOUND);
+        }
+
+        @Override
+        public void send(Packet<?> packet, PacketSendListener listener, boolean flush) {
+            packets.add(packet);
+        }
+
+        private long positionResets() {
+            return packets.stream().filter(ClientboundPlayerPositionPacket.class::isInstance).count();
+        }
     }
 }

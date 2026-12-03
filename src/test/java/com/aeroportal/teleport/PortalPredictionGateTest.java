@@ -87,6 +87,16 @@ class PortalPredictionGateTest {
     }
 
     @Test
+    void onlyEligiblePlayersUseThePredictionHandshake() {
+        assertTrue(PortalTeleportService.isPredictionEligible(true, false, false, false));
+        assertFalse(PortalTeleportService.isPredictionEligible(true, true, false, false),
+                "passengers never send local prediction and must retain authoritative teleport");
+        assertFalse(PortalTeleportService.isPredictionEligible(true, false, true, false));
+        assertFalse(PortalTeleportService.isPredictionEligible(true, false, false, true));
+        assertFalse(PortalTeleportService.isPredictionEligible(false, false, false, false));
+    }
+
+    @Test
     void softTeleportOnlyForPredictedSameDimensionPlayers() {
         // 客户端已预测到同一落点 → 只对齐服务端状态，不下发位置重置包（避免过门卡顿）
         assertTrue(PortalTeleportService.shouldUseSoftTeleport(true, true, true));

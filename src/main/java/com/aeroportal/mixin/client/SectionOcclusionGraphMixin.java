@@ -4,9 +4,12 @@ import com.aeroportal.client.PortalRenderContext;
 import com.aeroportal.client.PortalRenderHook;
 import com.aeroportal.client.PortalSectionProbe;
 import com.aeroportal.client.SectionListLock;
+import com.aeroportal.client.PortalVisibilityGrace;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 import net.minecraft.client.Camera;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.SectionOcclusionGraph;
 import net.minecraft.client.renderer.ViewArea;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
@@ -14,7 +17,9 @@ import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -40,9 +45,27 @@ public abstract class SectionOcclusionGraphMixin {
     @Nullable
     private ViewArea viewArea;
 
+    @Shadow
+    private boolean needsFullUpdate;
+
+    @Shadow
+    @Final
+    private AtomicBoolean needsFrustumUpdate;
+
+    @Unique
+    private final PortalVisibilityGrace.GraphState aeroportal$graceGraph = new PortalVisibilityGrace.GraphState();
+
+    @Unique
+    private boolean aeroportal$inTeleportGrace() {
+        var level = Minecraft.getInstance().level;
+        return level != null && PortalVisibilityGrace.GLOBAL.isActive(
+                level, level.getGameTime(), System.nanoTime());
+    }
+
     @Inject(method = "invalidate", at = @At("HEAD"), cancellable = true)
     private void aeroportal$skipInvalidateDuringPortalRender(CallbackInfo ci) {
-        if (PortalRenderHook.isRenderingPortalView()) {
+        boolean portalPass = PortalRenderHook.isRenderingPortalView();
+        if (aeroportal$graceGraph.onInvalidation(portalPass, !portalPass && aeroportal$inTeleportGrace())) {
             ci.cancel();
         }
     }
@@ -58,9 +81,21 @@ public abstract class SectionOcclusionGraphMixin {
     private void aeroportal$collectSectionsForPortalUpdate(
             boolean smartCull, Camera camera, Frustum frustum,
             List<SectionRenderDispatcher.RenderSection> visibleSections, CallbackInfo ci) {
-        if (!PortalRenderHook.isRenderingPortalView()) {
+        boolean portalPass = PortalRenderHook.isRenderingPortalView();
+        boolean grace = !portalPass && aeroportal$inTeleportGrace();
+        PortalVisibilityGrace.Update decision = aeroportal$graceGraph.onUpdate(portalPass, grace);
+        if (decision == PortalVisibilityGrace.Update.RESTORE) {
+            this.needsFullUpdate = true;
+            // Partial updates can append to our conservative list before the full
+            // task finishes. Force vanilla to clear/reapply its frustum this frame.
+            this.needsFrustumUpdate.set(true);
             return;
         }
+        if (decision == PortalVisibilityGrace.Update.VANILLA) {
+            return;
+        }
+        // Bypass update itself as well: needsFullUpdate may already have been set
+        // before prediction. This avoids both full and partial graph walks here.
         if (PortalRenderHook.currentRenderDepth() == 1) {
             PortalRenderHook.probeSectionUpdateCalled = true;
         }
@@ -71,7 +106,7 @@ public abstract class SectionOcclusionGraphMixin {
     @Inject(method = "addSectionsInFrustum", at = @At("HEAD"), cancellable = true)
     private void aeroportal$collectSectionsInFrustumDuringPortalRender(
             Frustum frustum, List<SectionRenderDispatcher.RenderSection> visibleSections, CallbackInfo ci) {
-        if (!PortalRenderHook.isRenderingPortalView()) {
+        if (!PortalRenderHook.isRenderingPortalView() && !aeroportal$inTeleportGrace()) {
             return;
         }
         if (PortalRenderHook.currentRenderDepth() == 1) {
@@ -84,9 +119,12 @@ public abstract class SectionOcclusionGraphMixin {
     private void aeroportal$collectFromViewArea(Frustum frustum, @Nullable Vec3 camPos,
                                                 List<SectionRenderDispatcher.RenderSection> visibleSections) {
         visibleSections.clear();
-        Frustum standardFrustum = PortalRenderContext.standardFrustum();
+        boolean portalPass = PortalRenderHook.isRenderingPortalView();
+        Frustum standardFrustum = portalPass ? PortalRenderContext.standardFrustum() : null;
         Frustum effectiveFrustum = standardFrustum != null ? standardFrustum : frustum;
-        Vec3 effectiveCamPos = camPos != null ? camPos : PortalRenderContext.virtualCameraPos();
+        Vec3 effectiveCamPos = camPos != null ? camPos : portalPass
+                ? PortalRenderContext.virtualCameraPos()
+                : Minecraft.getInstance().gameRenderer.getMainCamera().getPosition();
         boolean outerDepth = PortalRenderHook.currentRenderDepth() == 1;
         if (this.viewArea == null || this.viewArea.sections == null || effectiveFrustum == null) {
             if (outerDepth) {
@@ -107,6 +145,9 @@ public abstract class SectionOcclusionGraphMixin {
             total++;
             if (effectiveFrustum.isVisible(section.getBoundingBox())) {
                 visibleSections.add(section);
+                if (!portalPass) {
+                    continue;
+                }
                 // compiled = 非脏；drawable = 真有实体层网格。
                 //
                 // 这两个数必须分开记：LevelRenderer#compileSections 在把区段排进异步队列之后
@@ -144,8 +185,10 @@ public abstract class SectionOcclusionGraphMixin {
         }
         // 按递归深度隔离写入：最外层（depth=1）与嵌套子通道各占一个槽位，
         // 不会再出现"最外层的 inFrustum 配最内层的 visibleAtDraw"这种假读数。
-        PortalSectionProbe.recordCollection(PortalRenderHook.currentRenderDepth(),
-                visibleSections.size(), compiled, drawableSolid, drawableAny);
+        if (PortalRenderHook.isRenderingPortalView()) {
+            PortalSectionProbe.recordCollection(PortalRenderHook.currentRenderDepth(),
+                    visibleSections.size(), compiled, drawableSolid, drawableAny);
+        }
         if (effectiveCamPos != null && visibleSections.size() > 1) {
             final double cx = effectiveCamPos.x;
             final double cy = effectiveCamPos.y;

@@ -10,6 +10,7 @@ import org.joml.Quaterniond;
 import org.joml.Quaternionf;
 import org.joml.Vector3d;
 import org.joml.Vector3f;
+import org.joml.Vector4f;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -434,30 +435,29 @@ class PortalRenderContextTest {
         }
     }
     @Test
-    void unclippedLocalPlayerProjectionSwapsToStandardAndRestoresOblique() {
-        // 玩家跨在门平面上（d ∈ [-0.3, +0.3]）时，离屏渲染它必须用未斜切的标准投影，
-        // 否则探过去的那半截会落在斜近平面后方被裁掉。
-        assertTrue(PortalRenderHook.shouldUseUnclippedLocalPlayerProjection(true, true, new Matrix4f()));
-        assertFalse(PortalRenderHook.shouldUseUnclippedLocalPlayerProjection(false, true, new Matrix4f()),
-                "主画面通道不得介入");
-        assertFalse(PortalRenderHook.shouldUseUnclippedLocalPlayerProjection(true, false, new Matrix4f()),
-                "其它实体仍走斜投影（门面遮挡靠它）");
-        assertFalse(PortalRenderHook.shouldUseUnclippedLocalPlayerProjection(true, true, null),
-                "没有标准投影时不得切换");
+    void localPlayerEntryCrossingRetreatsExitPlaneWithoutLeavingUnifiedObliqueProjection() {
+        PortalGeometry exit = new PortalGeometry(
+                new Vector3d(0.0, 0.0, 10.0),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0), 2.0, 3.0);
+        Vector3d eye = new Vector3d(1.0, 1.5, 7.0);
+        Quaternionf viewRotation = new Quaternionf().rotationY((float) Math.PI);
+        Matrix4f projection = new Matrix4f().perspective((float) Math.toRadians(70), 16f / 9f, 0.05f, 256f);
 
-        Matrix4f oblique = new Matrix4f().perspective((float) Math.toRadians(70), 16f / 9f, 0.05f, 256f);
-        oblique.m31(0.27f);
-        Matrix4f standard = new Matrix4f().perspective((float) Math.toRadians(70), 16f / 9f, 0.05f, 256f);
+        PortalGeometry entry = new PortalGeometry(new Vector3d(),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        AABB crossingBox = new AABB(0.7, 0.0, -0.2, 1.3, 1.8, 0.4);
+        // 入口侧 LocalPlayer 跨平面时，统一斜投影应保留出口后方 0.4 格的身体部分。
+        projection = PortalRenderHook.obliqueProjection(projection, entry, exit, eye, viewRotation,
+                crossingBox, new Vector3d(1.0, 0.0, 0.1), false);
 
-        // 渲染 LocalPlayer 期间必须换成标准投影，而不是继续用斜投影。
-        Matrix4f chosen = PortalRenderHook.unclippedProjectionFor(standard, oblique);
-        assertTrue(PortalRenderHook.projectionMatricesEqual(standard, chosen),
-                "LocalPlayer 渲染必须使用未斜切的标准投影");
-        assertFalse(PortalRenderHook.projectionMatricesEqual(oblique, chosen),
-                "不得继续使用斜投影，否则半身会被近平面削掉");
-
-        // 没有标准投影时保持当前矩阵（退化路径不能把画面打黑）。
-        assertSame(oblique, PortalRenderHook.unclippedProjectionFor(null, oblique));
+        Vector3d behindExit = exit.fromLocal(new Vector3d(1.0, 1.5, -0.4));
+        Vector3d behindView = new Quaternionf(viewRotation).transform(new Vector3d(behindExit).sub(eye));
+        Vector4f clip = projection.transform(new org.joml.Vector4f(
+                (float) behindView.x, (float) behindView.y, (float) behindView.z, 1.0f));
+        float zNdc = clip.z / clip.w;
+        assertTrue(zNdc >= -1.0f,
+                "LocalPlayer 门后 0.4 格部分必须留在当前层斜投影可见半空间，实测 zNdc=" + zNdc);
     }
 
     @Test
@@ -494,6 +494,7 @@ class PortalRenderContextTest {
             assertEquals(com.mojang.blaze3d.vertex.VertexSorting.ORTHOGRAPHIC_Z, current[0].sorting());
             throw new IllegalStateException("synthetic nested render failure");
         } catch (IllegalStateException expected) {
+            assertEquals("synthetic nested render failure", expected.getMessage());
             assertTrue(PortalRenderHook.projectionMatricesEqual(p0, current[0].projection()));
             assertEquals(com.mojang.blaze3d.vertex.VertexSorting.DISTANCE_TO_ORIGIN, current[0].sorting());
         }
