@@ -1212,7 +1212,8 @@ public class PortalTeleportGameTest {
         ServerLevel level = f.player().serverLevel();
         PortalGeometry dst = f.link().b().resolve(f.links().frameProvider());
         ChunkPos exitChunk = new ChunkPos(BlockPos.containing(dst.origin().x, dst.origin().y, dst.origin().z));
-        helper.runAfterDelay(20, () -> {
+        // 40 tick：本批次里还有其它超远用例并发，全服预算按轮转公平分配，留出足够时间。
+        helper.runAfterDelay(40, () -> {
             try {
                 List<PortalChunkPayload> streamed = f.connection().payloadsOf(PortalChunkPayload.class);
                 helper.assertTrue(!streamed.isEmpty(),

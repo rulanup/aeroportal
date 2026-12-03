@@ -52,8 +52,10 @@ public final class PortalViewStreamer {
     public static final double ACTIVATION_RANGE = PortalChunkWarmer.ACTIVATION_RANGE;
     /** 推送半径（区块）：以出口门所在区块为中心。 */
     public static final int STREAM_RADIUS_CHUNKS = 2;
-    /** 每 tick 最多序列化多少个区块，避免一次性卡住主线程。 */
+    /** 每个玩家每 tick 最多序列化多少个区块，避免一次性卡住主线程。 */
     static final int CHUNKS_PER_TICK = 4;
+    /** 全服每 tick 的序列化上限：多人同时站在门口时按轮转公平分配，不互相饿死。 */
+    static final int GLOBAL_CHUNKS_PER_TICK = CHUNKS_PER_TICK * 4;
 
     private record Key(UUID player, UUID link) {
     }
@@ -200,8 +202,12 @@ public final class PortalViewStreamer {
     }
 
     private static void drain(MinecraftServer server) {
-        int budget = CHUNKS_PER_TICK;
-        while (budget > 0 && !QUEUE.isEmpty()) {
+        // 轮转出队：每 tick 从队头取一个、发一块、再放回队尾。
+        // 如果按"先进先出一次发完一个人"，多人同时站在门口时后面的人会被前面的人饿死
+        // （实测：4 个并发用例里最后入队的那个到 20 tick 还没收到自己的出口区块）。
+        int budget = GLOBAL_CHUNKS_PER_TICK;
+        int rounds = QUEUE.size();
+        while (budget > 0 && !QUEUE.isEmpty() && rounds-- > 0) {
             Pending pending = QUEUE.poll();
             ServerPlayer player = pending.player();
             if (player == null || player.isRemoved() || player.connection == null
@@ -224,7 +230,7 @@ public final class PortalViewStreamer {
                 }
                 budget--;
                 if (!pending.remaining().isEmpty()) {
-                    QUEUE.addFirst(pending);
+                    QUEUE.addLast(pending);
                 } else {
                     sendTerrain(player, level, pending);
                 }
