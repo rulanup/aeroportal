@@ -121,11 +121,13 @@ final class RemoteTerrainRenderer {
                     if (!frustum.isVisible(bounds)) {
                         continue;
                     }
-                    RemoteChunkMesh mesh = RemoteMeshCache.meshFor(dimension, chunk, blocks, minY, maxY, dispatcher);
+                    RemoteChunkMesh mesh = RemoteMeshCache.meshFor(dimension, chunk, blocks, minY, maxY, dispatcher,
+                            center.x, center.y, center.z);
                     if (mesh == null || mesh.isEmpty()) {
                         continue;
                     }
-                    mesh.draw(buffers);
+                    // 顶点是"相对锚点"的，这里按虚拟相机位置再减一次，得到原版区块那套"相对相机"坐标。
+                    mesh.draw(buffers, eye.x, eye.y, eye.z);
                     drawnChunks++;
                     drawnQuads += mesh.quads();
                 }

@@ -34,10 +34,28 @@ final class RemoteChunkMesh {
 
     private final Map<RenderType, float[]> groups;
     private final int quads;
+    /** 烘焙时减掉的锚点（世界坐标）。顶点存的是「相对锚点」的坐标，避免大世界坐标在 float 里抖。 */
+    private final double anchorX;
+    private final double anchorY;
+    private final double anchorZ;
 
-    private RemoteChunkMesh(Map<RenderType, float[]> groups, int quads) {
+    private RemoteChunkMesh(Map<RenderType, float[]> groups, int quads,
+                            double anchorX, double anchorY, double anchorZ) {
         this.groups = groups;
         this.quads = quads;
+        this.anchorX = anchorX;
+        this.anchorY = anchorY;
+        this.anchorZ = anchorZ;
+    }
+
+    /**
+     * 顶点坐标契约：烘焙时存 {@code 世界坐标 - 锚点}，绘制时再减去 {@code 相机 - 锚点}。
+     *
+     * <p>两步都是 double 运算，最终才落到 float，所以即使门在几百万格外，
+     * 送进 GPU 的坐标也只有几十格大小、没有大坐标精度抖动。
+     */
+    static float cameraRelative(double bakedRelativeToAnchor, double cameraCoordinate, double anchorCoordinate) {
+        return (float) (bakedRelativeToAnchor - (cameraCoordinate - anchorCoordinate));
     }
 
     int quads() {
@@ -64,9 +82,11 @@ final class RemoteChunkMesh {
      * 一个地表区块通常只有 2~5 个非空区段，这一步把逐方块扫描量降了一个数量级。
      */
     static RemoteChunkMesh bake(RemoteChunkData chunk, RemoteBlockView view, int minY, int maxY,
-                                BlockRenderDispatcher dispatcher) {
+                                BlockRenderDispatcher dispatcher, double anchorX, double anchorY, double anchorZ) {
         Map<RenderType, Capture> captures = new LinkedHashMap<>();
         PoseStack poseStack = new PoseStack();
+        // 顶点存成「相对锚点」：renderBatched 走 poseStack.last().pose()，平移一次即可。
+        poseStack.translate(-anchorX, -anchorY, -anchorZ);
         RandomSource random = RandomSource.create();
         int baseX = chunk.chunkX() << 4;
         int baseZ = chunk.chunkZ() << 4;
@@ -98,7 +118,7 @@ final class RemoteChunkMesh {
             }
         }
         if (captures.isEmpty()) {
-            return new RemoteChunkMesh(Map.of(), 0);
+            return new RemoteChunkMesh(Map.of(), 0, anchorX, anchorY, anchorZ);
         }
         Map<RenderType, float[]> groups = new LinkedHashMap<>();
         int quads = 0;
@@ -110,7 +130,7 @@ final class RemoteChunkMesh {
             groups.put(entry.getKey(), data);
             quads += data.length / FLOATS_PER_VERTEX / VERTICES_PER_QUAD;
         }
-        return new RemoteChunkMesh(groups, quads);
+        return new RemoteChunkMesh(groups, quads, anchorX, anchorY, anchorZ);
     }
 
     private static boolean occludedOnAllSides(RemoteBlockView view, BlockPos pos) {
@@ -122,13 +142,23 @@ final class RemoteChunkMesh {
         return true;
     }
 
-    /** 回放到本帧的 {@link MultiBufferSource}：纯顶点写入，不再查方块、不再求模型。 */
-    void draw(MultiBufferSource.BufferSource buffers) {
+    /**
+     * 回放到本帧的 {@link MultiBufferSource}：纯顶点写入，不再查方块、不再求模型。
+     *
+     * <p><b>必须传相机位置：</b>原版区块顶点是"相对相机"的（{@code renderLevel} 先把 poseStack
+     * 平移 {@code -cameraPos}），而 {@code PortalCameraOrientation.viewMatrix} 只含旋转。
+     * 若把世界绝对坐标直接交给只含旋转的 model-view，地形会被整体推开 {@code cameraPos} 那么远——
+     * 远端门对就是"隔着大片超平坦"或干脆被视锥裁成空气。
+     */
+    void draw(MultiBufferSource.BufferSource buffers, double cameraX, double cameraY, double cameraZ) {
         for (Map.Entry<RenderType, float[]> entry : groups.entrySet()) {
             float[] data = entry.getValue();
             VertexConsumer consumer = buffers.getBuffer(entry.getKey());
             for (int i = 0; i + FLOATS_PER_VERTEX <= data.length; i += FLOATS_PER_VERTEX) {
-                consumer.addVertex(data[i], data[i + 1], data[i + 2])
+                consumer.addVertex(
+                                cameraRelative(data[i], cameraX, anchorX),
+                                cameraRelative(data[i + 1], cameraY, anchorY),
+                                cameraRelative(data[i + 2], cameraZ, anchorZ))
                         .setUv(data[i + 3], data[i + 4])
                         .setUv2((int) data[i + 5], (int) data[i + 6])
                         .setColor((int) data[i + 7], (int) data[i + 8], (int) data[i + 9], (int) data[i + 10])

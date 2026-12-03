@@ -23,8 +23,13 @@ final class RemoteMeshCache {
 
     private static final Map<String, Map<Long, Entry>> CACHE = new ConcurrentHashMap<>();
 
-    /** 每帧最多烘焙几个区块。1 个足够：烘焙成本是毫秒级，而视野填充只需几十帧。 */
-    static final int MAX_BAKES_PER_FRAME = 1;
+    /**
+     * 每帧最多烘焙几个区块。
+     *
+     * <p>2 个是"首帧不至于只有一块地形"和"单帧不至于卡顿"之间的折中：
+     * 每块烘焙是毫秒级，两个约 2~6 ms；转向后约十来帧（0.2 秒）就能把可见区补满。
+     */
+    static final int MAX_BAKES_PER_FRAME = 2;
 
     private static int bakedThisFrame;
 
@@ -49,7 +54,8 @@ final class RemoteMeshCache {
      * @return 网格；若本帧烘焙预算已用完且该区块尚未烘焙，返回 {@code null}（本帧跳过、下帧继续）
      */
     static RemoteChunkMesh meshFor(String dimension, RemoteChunkData chunk, RemoteBlockView view,
-                                   int minY, int maxY, BlockRenderDispatcher dispatcher) {
+                                   int minY, int maxY, BlockRenderDispatcher dispatcher,
+                                   double anchorX, double anchorY, double anchorZ) {
         Map<Long, Entry> entries = CACHE.computeIfAbsent(dimension, ignored -> new ConcurrentHashMap<>());
         long key = key(chunk.chunkX(), chunk.chunkZ());
         Entry existing = entries.get(key);
@@ -59,7 +65,8 @@ final class RemoteMeshCache {
         if (bakedThisFrame >= MAX_BAKES_PER_FRAME) {
             return null;
         }
-        RemoteChunkMesh mesh = RemoteChunkMesh.bake(chunk, view, minY, maxY, dispatcher);
+        RemoteChunkMesh mesh = RemoteChunkMesh.bake(chunk, view, minY, maxY, dispatcher,
+                anchorX, anchorY, anchorZ);
         entries.put(key, new Entry(chunk, mesh));
         bakedThisFrame++;
         return mesh;
