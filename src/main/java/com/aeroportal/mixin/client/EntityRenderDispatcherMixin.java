@@ -1,6 +1,7 @@
 package com.aeroportal.mixin.client;
 
 import com.aeroportal.client.PortalRenderContext;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
 import net.minecraft.world.entity.Entity;
@@ -12,8 +13,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 /**
  * 轻量级实体可见性守卫：仅在离屏传送门 FBO 渲染期间生效，主画面通道零介入。
  *
- * <p>配合 {@link PortalRenderContext} 控制本地玩家第三人称入镜距离阈值（&gt; 1.0 格）
- * 与目的地背侧实体剔除，防止贴脸穿帮和斜裁剪边界实体闪烁。
+ * <p>配合 {@link PortalRenderContext}：
+ * <ul>
+ *   <li>使用未斜切的 {@link PortalRenderContext#standardFrustum()}（外扩 {@code 0.25} 格）做视锥裁剪，
+ *       禁止斜近平面把门前 {@code LocalPlayer} 包围盒切掉导致间歇闪烁；</li>
+ *   <li>放宽贴脸距离阈值（仅 &le; 0.15 格隐藏）并确保远距离门对仍能在虚拟视锥内渲染门前玩家镜像。</li>
+ * </ul>
  */
 @Mixin(EntityRenderDispatcher.class)
 public abstract class EntityRenderDispatcherMixin {
@@ -25,8 +30,23 @@ public abstract class EntityRenderDispatcherMixin {
                                                  double camY,
                                                  double camZ,
                                                  CallbackInfoReturnable<Boolean> cir) {
-        if (PortalRenderContext.isRendering() && !PortalRenderContext.shouldRenderClientEntity(entity)) {
+        if (!PortalRenderContext.isRendering()) {
+            return;
+        }
+        if (!PortalRenderContext.shouldRenderClientEntity(entity)) {
             cir.setReturnValue(false);
+            return;
+        }
+        Frustum standard = PortalRenderContext.standardFrustum();
+        if (standard != null) {
+            if (!PortalRenderContext.shouldPassOffscreenFrustum(
+                    standard, entity.getBoundingBoxForCulling(), entity.noCulling)) {
+                cir.setReturnValue(false);
+                return;
+            }
+            if (entity == Minecraft.getInstance().player || entity.shouldRender(camX, camY, camZ)) {
+                cir.setReturnValue(true);
+            }
         }
     }
 }

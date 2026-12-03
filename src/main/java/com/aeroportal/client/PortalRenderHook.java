@@ -131,6 +131,13 @@ public final class PortalRenderHook {
     private static int probeNestedSkipped;
     /** 嵌套回退填充模式（none / void）。 */
     private static String probeNestedFallback = "none";
+    private static int probeConfiguredMaxDepth = com.aeroportal.config.AeroPortalsConfig.DEFAULT_NESTED_RENDER_DEPTH;
+    private static int probeMaxReachedDepth;
+    private static int probeSkipDepthLimit;
+    private static int probeSkipFrustum;
+    private static int probeSkipScissorEmpty;
+    private static int probeSkipHiddenByExit;
+    private static int probeSkipMaxPortals;
     private static PortalGeometry probeSource;
     private static PortalGeometry probeDestination;
     private static String probeVirtualCamera = "none";
@@ -248,8 +255,9 @@ public final class PortalRenderHook {
         if (renderDepth == 0) {
             // 每帧（主画面通道）清空一次分层探针与单帧字段：上一帧的读数不许冒充本帧。
             resetFrameProbes();
+            probeConfiguredMaxDepth = nestedRenderDepth();
             frameMaxRenderDepth = ADAPTIVE_RECURSION.sample(
-                    nestedRenderDepth(), minecraft.getFps(), adaptiveMinFps());
+                    probeConfiguredMaxDepth, minecraft.getFps(), adaptiveMinFps());
         }
         // 重入守卫：待进入门的层级为 targetDepth = renderDepth + 1（1 = 最外层主门，>= 2 = 门内嵌套子门）。
         // 硬性不变量：最外层主门（targetDepth == 1）永远正常渲染目标世界，绝不因低 FPS 降级变纯黑；
@@ -304,6 +312,9 @@ public final class PortalRenderHook {
             // 离屏通道内（renderDepth >= 1）忽略当前出口门本身（例如双向门的反向连接 B->A）及完全落在出口背面的门，
             // 防止在出口门洞上递归自身或覆盖一层 #000000 纯黑遮罩把最外层主门涂黑。
             if (currentExit != null && isPortalHiddenByCurrentExit(rawGeometry, currentExit)) {
+                if (renderDepth >= 1) {
+                    probeSkipHiddenByExit++;
+                }
                 continue;
             }
             double signedDistance = rawGeometry.signedDistance(camVec);
@@ -317,15 +328,22 @@ public final class PortalRenderHook {
             double distSq = center.distanceSquared(cameraPos.x, cameraPos.y, cameraPos.z);
             // 距离过远的门不渲染：虚拟相机坐标会爆掉，软光栅会挂死
             if (distSq > MAX_RENDER_DISTANCE * MAX_RENDER_DISTANCE) {
+                if (renderDepth >= 1) {
+                    probeSkipFrustum++;
+                }
                 continue;
             }
             boolean backSide = signedDistance < 0.0;
             PortalGeometry geometry = backSide ? rawGeometry.flipped() : rawGeometry;
             boolean sameDim = link.dimB().equals(minecraft.level.dimension());
             boolean useFbPortal = sameDim && fbPipelineReady && canRecurse;
-            // 离屏同维度门（含到达递归上限将绘虚空兜底的子门）均先做主视锥/近平面保护检查，
-            // 避免视野外的门白占 maxVisiblePortals 名额或在视锥外计入 skipped
-            if (sameDim && shouldCullByMainFrustum(geometry, camVec, event.getFrustum())) {
+            // 主画面通道用主相机视锥；离屏递归通道（renderDepth >= 1）严禁使用主相机视锥，
+            // 必须改用当前层虚拟相机的 standardFrustum，否则偏转/位移双门的第二层子门会被主视锥全数剔除！
+            if (sameDim && shouldCullCandidatePortal(renderDepth, geometry, camVec,
+                    event.getFrustum(), PortalRenderContext.standardFrustum())) {
+                if (renderDepth >= 1) {
+                    probeSkipFrustum++;
+                }
                 continue;
             }
             PortalGeometry rawMirror = link.b().resolve(frames);
@@ -346,6 +364,7 @@ public final class PortalRenderHook {
 
             if (drawn >= maxPortals) {
                 if (renderDepth >= 1 && sameDim) {
+                    probeSkipMaxPortals++;
                     voidFallbackPortals.add(geometry);
                 }
                 continue;
@@ -359,6 +378,9 @@ public final class PortalRenderHook {
                 viewPortals.add(geometry);
                 viewMirrors.add(mirror);
             } else if (renderDepth >= 1) {
+                if (!canRecurse) {
+                    probeSkipDepthLimit++;
+                }
                 voidFallbackPortals.add(geometry);
             }
 
@@ -377,6 +399,7 @@ public final class PortalRenderHook {
 
         if (drawNestedVoid) {
             // 仅嵌套子门（targetDepth >= 2）超过允许深度时停止重入并绘制纯黑（#000000）不透明虚空遮罩
+            probeSkipDepthLimit += viewPortals.size();
             voidFallbackPortals.addAll(viewPortals);
             if (!voidFallbackPortals.isEmpty()) {
                 probeNestedSkipped += voidFallbackPortals.size();
@@ -538,6 +561,11 @@ public final class PortalRenderHook {
         Vec3 localPlayerPos = minecraft.player != null ? minecraft.player.position() : null;
         String playerDiag = formatPlayerDiagnostics(
                 probeSource, probeDestination, localPlayerPos, virtualPos, lastMvStackDecoupled);
+        String recursionDiag = formatRecursionDiagnostics(
+                probeConfiguredMaxDepth, frameMaxRenderDepth, probeMaxReachedDepth,
+                probeSkipDepthLimit, probeSkipFrustum, probeSkipScissorEmpty,
+                probeSkipHiddenByExit, probeSkipMaxPortals,
+                com.aeroportal.config.AeroPortalsConfig.legacyOverrideSummary());
         PortalRenderDebug snapshot = new PortalRenderDebug(
                 frameCounter,
                 renderDepth,
@@ -577,9 +605,31 @@ public final class PortalRenderHook {
                         + " drawableSolid=" + outer.drawableSolid()
                         + " drawableAny=" + outer.drawableAny()
                         + " inner=" + PortalSectionProbe.describeInner(1)
+                        + " " + recursionDiag
                         + " " + playerDiag
                         + (lastFailure == null ? "" : " lastFailure=" + lastFailure));
         PortalRenderDebugLogger.publish(snapshot);
+    }
+
+    /** 格式化本帧递归配置上限、实际到达层级及 nestedSkipped 分项计数，供 /aeroportal debug dump 定位多层套娃状态。 */
+    static String formatRecursionDiagnostics(int maxConfiguredDepth,
+                                             int allowedDepth,
+                                             int reachedDepth,
+                                             int depthLimitSkips,
+                                             int frustumSkips,
+                                             int scissorEmptySkips,
+                                             int hiddenByExitSkips,
+                                             int maxPortalsSkips,
+                                             String legacyOverride) {
+        String base = String.format(java.util.Locale.ROOT,
+                "maxConfiguredDepth=%d allowedDepth=%d reachedDepth=%d "
+                        + "nestedSkip(depthLimit=%d,frustum=%d,scissorEmpty=%d,hiddenByExit=%d,maxPortals=%d)",
+                maxConfiguredDepth, allowedDepth, reachedDepth,
+                depthLimitSkips, frustumSkips, scissorEmptySkips, hiddenByExitSkips, maxPortalsSkips);
+        if (legacyOverride != null && !legacyOverride.isEmpty()) {
+            return base + " " + legacyOverride;
+        }
+        return base;
     }
 
     /** 格式化离屏通道下的玩家世界坐标、虚拟相机坐标与门局部 (u, v, d) 投影，供 /aeroportal debug dump 排障。 */
@@ -626,12 +676,7 @@ public final class PortalRenderHook {
      * 用 try/catch 而不是静态缓存，是因为配置可以在运行时被 /reload 改掉。
      */
     private static int nestedRenderDepth() {
-        try {
-            return com.aeroportal.config.AeroPortalsConfig.NESTED_RENDER_DEPTH.get();
-        } catch (IllegalStateException notLoadedYet) {
-            // 与配置默认值共用同一个常量：门里能看见门，且两处不会分叉
-            return com.aeroportal.config.AeroPortalsConfig.DEFAULT_NESTED_RENDER_DEPTH;
-        }
+        return com.aeroportal.config.AeroPortalsConfig.effectiveNestedRenderDepth();
     }
 
     private static int maxVisiblePortals() {
@@ -643,11 +688,7 @@ public final class PortalRenderHook {
     }
 
     private static int adaptiveMinFps() {
-        try {
-            return com.aeroportal.config.AeroPortalsConfig.ADAPTIVE_RECURSION_MIN_FPS.get();
-        } catch (IllegalStateException notLoadedYet) {
-            return com.aeroportal.config.AeroPortalsConfig.DEFAULT_ADAPTIVE_RECURSION_MIN_FPS;
-        }
+        return com.aeroportal.config.AeroPortalsConfig.effectiveAdaptiveMinFps();
     }
 
     /**
@@ -749,6 +790,13 @@ public final class PortalRenderHook {
         probeRenderedPortals = 0;
         probeNestedSkipped = 0;
         probeNestedFallback = "none";
+        probeConfiguredMaxDepth = com.aeroportal.config.AeroPortalsConfig.DEFAULT_NESTED_RENDER_DEPTH;
+        probeMaxReachedDepth = 0;
+        probeSkipDepthLimit = 0;
+        probeSkipFrustum = 0;
+        probeSkipScissorEmpty = 0;
+        probeSkipHiddenByExit = 0;
+        probeSkipMaxPortals = 0;
         probeSource = null;
         probeDestination = null;
         probeVirtualCamera = "none";
@@ -781,6 +829,7 @@ public final class PortalRenderHook {
                                             ShaderInstance fbShader) {
         renderDepth++;
         boolean isOuterDepth = renderDepth == 1;
+        probeMaxReachedDepth = Math.max(probeMaxReachedDepth, renderDepth);
         try {
             PortalMinecraftAccess minecraftAccess = (PortalMinecraftAccess) minecraft;
             RenderTarget oldMainTarget = minecraftAccess.aeroportal$getMainRenderTarget();
@@ -791,22 +840,31 @@ public final class PortalRenderHook {
                     event.getCamera().getPosition().y,
                     event.getCamera().getPosition().z);
 
-            // 近平面边界与贴脸保护：距门较近或相机保护盒与门框相交时禁止主视锥提前剔除，防止 rendered=0
-            if (shouldCullByMainFrustum(portal, cameraPos, event.getFrustum())) {
+            // 最外层（depth=1）使用主相机视锥；嵌套递归层（depth>=2）严禁使用主相机视锥，改用当前层虚拟相机的 standardFrustum
+            Frustum entryCullFrustum = isOuterDepth ? event.getFrustum() : PortalRenderContext.standardFrustum();
+            if (shouldCullByFrustum(portal, cameraPos, entryCullFrustum)) {
+                if (!isOuterDepth) {
+                    probeSkipFrustum++;
+                }
                 return false;
             }
 
             // 渲染门面与虚拟相机/斜裁剪/穿门平面严格保持 0.0 共面；
             // parentScissor 仅在嵌套子门（renderDepth > 1）非空，最外层主门（targetDepth == 1）绝不被 scissor 误裁。
             PortalScreenBounds.Bounds parentScissor = PortalRenderContext.currentScissorBounds();
+            Matrix4f boundsProj = isOuterDepth ? event.getProjectionMatrix()
+                    : (PortalRenderContext.standardProjection() != null
+                            ? PortalRenderContext.standardProjection()
+                            : event.getProjectionMatrix());
             PortalScreenBounds.Bounds thisBounds = PortalScreenBounds.compute(
-                    event.getProjectionMatrix(), cameraPos, event.getCamera().rotation(),
+                    boundsProj, cameraPos, event.getCamera().rotation(),
                     portal, screenW, screenH).orElse(null);
             // 内层裁剪窗口内缩 1 像素：包围盒取整是多覆盖的（floor/ceil），直接拿它裁内层内容
             // 会让内层像素画到外层门洞之外，表现为门框边缘一条细亮边。
             PortalScreenBounds.Bounds childScissor =
                     PortalScreenBounds.inset(PortalScreenBounds.intersect(parentScissor, thisBounds), 1);
             if (!isOuterDepth && childScissor != null && (childScissor.width() <= 0 || childScissor.height() <= 0)) {
+                probeSkipScissorEmpty++;
                 return false;
             }
 
@@ -1123,12 +1181,32 @@ public final class PortalRenderHook {
     }
 
     /**
-     * 主视锥门框剔除判据（供单测与渲染主路径共用）。
+     * 候选门视锥过滤分派：
+     * 主画面（{@code currentDepth == 0}）使用主相机视锥；离屏递归层（{@code currentDepth >= 1}）
+     * 严禁调用主相机视锥，只认当前层虚拟相机未斜切的 {@code virtualStandardFrustum}。
+     */
+    static boolean shouldCullCandidatePortal(int currentDepth,
+                                             PortalGeometry portal,
+                                             Vector3d cameraPos,
+                                             Frustum mainFrustum,
+                                             Frustum virtualStandardFrustum) {
+        if (currentDepth <= 0) {
+            return shouldCullByMainFrustum(portal, cameraPos, mainFrustum);
+        }
+        return shouldCullByFrustum(portal, cameraPos, virtualStandardFrustum);
+    }
+
+    /**
+     * 主视锥门框剔除判据（供单测与主画面渲染路径共用）。
      *
      * <p>贴近门平面（&lt; 1.5 格）或相机 1 格保护盒与膨胀门框相交时禁止剔除，
      * 避免近平面相交或大斜视角下把整扇门错判为不可见（{@code rendered=0}）。
      */
     static boolean shouldCullByMainFrustum(PortalGeometry portal, Vector3d cameraPos, Frustum frustum) {
+        return shouldCullByFrustum(portal, cameraPos, frustum);
+    }
+
+    static boolean shouldCullByFrustum(PortalGeometry portal, Vector3d cameraPos, Frustum frustum) {
         if (portal == null || cameraPos == null || frustum == null) {
             return false;
         }

@@ -37,6 +37,14 @@ class PortalFeedbackDefaultsTest {
                 "Probe 槽位上限必须覆盖 0..5 配置范围并留余量");
         assertEquals(8, AeroPortalsConfig.DEFAULT_ADAPTIVE_RECURSION_MIN_FPS,
                 "默认自适应降级 FPS 阈值必须是 8（避免 Intel UHD 等 24~30 FPS 环境误触发降级）");
+        assertEquals(4, AeroPortalsConfig.migrateLegacyNestedRenderDepth(1),
+                "旧版配置 nestedRenderDepth=1 必须自动迁移为 4");
+        assertEquals(4, AeroPortalsConfig.migrateLegacyNestedRenderDepth(0),
+                "旧版配置 nestedRenderDepth<=1 必须自动迁移为 4");
+        assertEquals(3, AeroPortalsConfig.migrateLegacyNestedRenderDepth(3));
+        assertEquals(8, AeroPortalsConfig.migrateLegacyAdaptiveMinFps(45),
+                "旧版配置 adaptiveRecursionMinFps=45 必须自动迁移为 8");
+        assertEquals(15, AeroPortalsConfig.migrateLegacyAdaptiveMinFps(15));
     }
 
     @Test

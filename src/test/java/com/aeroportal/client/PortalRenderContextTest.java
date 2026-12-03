@@ -2,6 +2,7 @@ package com.aeroportal.client;
 
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.Pose;
+import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
@@ -24,20 +25,58 @@ class PortalRenderContextTest {
     }
 
     @Test
-    void shouldRenderPlayerNormallyEnforcesDistanceAndHitboxInFirstPerson() {
+    void shouldRenderPlayerNormallyOnlyHidesWithinPointOneFiveBlocksOfLens() {
         AABB box = new AABB(-0.3, 0.0, -0.3, 0.3, 1.8, 0.3);
         Vec3 eye = new Vec3(0.0, 1.62, 0.0);
 
-        // 距离 <= 1.0 格或虚拟相机落入自身碰撞盒内时抑制，避免贴脸穿帮
-        assertFalse(PortalRenderContext.shouldRenderPlayerNormally(true, eye, box, new Vec3(0.0, 1.62, 0.9)));
-        assertFalse(PortalRenderContext.shouldRenderPlayerNormally(true, eye, box, new Vec3(0.0, 0.5, 0.0)));
-        assertFalse(PortalRenderContext.shouldRenderPlayerNormally(true, eye, box, new Vec3(0.0, 1.62, 1.0)));
+        // 仅极端贴脸 <= 0.15 格遮挡镜头时才隐藏，0.3m ~ 3.0m 区间全部稳定放行（不再因 1.0 格阈值或碰撞盒截断闪烁）
+        assertFalse(PortalRenderContext.shouldRenderPlayerNormally(true, eye, box, new Vec3(0.0, 1.62, 0.10)));
+        assertFalse(PortalRenderContext.shouldRenderPlayerNormally(true, eye, box, new Vec3(0.0, 1.62, 0.15)));
 
-        // 距离 > 1.0 格且不在碰撞盒内时放行第三人称模型渲染
-        assertTrue(PortalRenderContext.shouldRenderPlayerNormally(true, eye, box, new Vec3(0.0, 1.62, 2.5)));
+        assertTrue(PortalRenderContext.shouldRenderPlayerNormally(true, eye, box, new Vec3(0.0, 1.62, 0.25)));
+        assertTrue(PortalRenderContext.shouldRenderPlayerNormally(true, eye, box, new Vec3(0.0, 1.62, 0.90)));
+        assertTrue(PortalRenderContext.shouldRenderPlayerNormally(true, eye, box, new Vec3(0.0, 1.62, 1.00)));
+        assertTrue(PortalRenderContext.shouldRenderPlayerNormally(true, eye, box, new Vec3(0.0, 1.62, 2.50)));
 
         // 第三人称始终放行
-        assertTrue(PortalRenderContext.shouldRenderPlayerNormally(false, eye, box, new Vec3(0.0, 1.62, 0.2)));
+        assertTrue(PortalRenderContext.shouldRenderPlayerNormally(false, eye, box, new Vec3(0.0, 1.62, 0.05)));
+    }
+
+    @Test
+    void localPlayerRemainsVisibleAcrossZeroPointThreeToThreeMetersAndStandardFrustumWithInflate() {
+        PortalGeometry dst = new PortalGeometry(
+                new Vector3d(0.0, 64.0, 10.5),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+        Matrix4f standardProj = new Matrix4f().perspective((float) Math.toRadians(70.0), 16f / 9f, 0.05f, 256f);
+        Quaternionf lookTowardPlayer = new Quaternionf().rotationY((float) Math.PI); // 看向 +Z（门前）
+        Matrix4f virtView = PortalCameraOrientation.viewMatrix(lookTowardPlayer);
+        Vector3d virtEye = new Vector3d(1.0, 65.62, 9.5);
+        Frustum standardFrustum = new Frustum(virtView, standardProj);
+        standardFrustum.prepare(virtEye.x, virtEye.y, virtEye.z);
+
+        // 连续从 d=0.30 到 d=3.00 走动并擦过门边缘，standardFrustum + inflate(0.25) 与距离阈值均不得间歇闪烁消失
+        for (double dist = 0.30; dist <= 3.001; dist += 0.15) {
+            double pz = 10.5 + dist;
+            AABB box = new AABB(0.7, 64.0, pz - 0.3, 1.3, 65.8, pz + 0.3);
+            Vec3 playerEye = new Vec3(1.0, 65.62, pz);
+            Vec3 virtCamPos = new Vec3(virtEye.x, virtEye.y, virtEye.z);
+
+            assertTrue(PortalRenderContext.shouldRenderPlayerNormally(true, playerEye, box, virtCamPos),
+                    "dist=" + dist + " 不应触发贴脸距离隐藏");
+            assertTrue(PortalRenderContext.shouldRenderLocalPlayerInPortal(dst, box, new Vec3(1.0, 64.0, pz)),
+                    "dist=" + dist + " 门前玩家不应被背侧裁剪误剔除");
+            assertTrue(PortalRenderContext.shouldPassOffscreenFrustum(standardFrustum, box, false),
+                    "dist=" + dist + " 未斜切 standardFrustum + inflate(0.25) 必须稳定放行");
+        }
+
+        // 相距较远（60 格外）的另一扇门面向玩家时，未斜切 standardFrustum 同样稳定看见门前玩家
+        Vector3d farVirtEye = new Vector3d(1.0, 65.62, -50.0);
+        Frustum farStandard = new Frustum(virtView, standardProj);
+        farStandard.prepare(farVirtEye.x, farVirtEye.y, farVirtEye.z);
+        AABB distantPlayerBox = new AABB(0.7, 64.0, 12.2, 1.3, 65.8, 12.8);
+        assertTrue(PortalRenderContext.shouldPassOffscreenFrustum(farStandard, distantPlayerBox, false));
     }
 
     @Test

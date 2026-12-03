@@ -26,11 +26,17 @@ import org.joml.Vector3d;
  */
 public final class PortalRenderContext {
 
-    /** 虚拟相机到玩家真实眼位的最小放行距离（格），与 IP {@code shouldRenderPlayerNormally} 一致。 */
-    public static final double MIN_LOCAL_PLAYER_DISTANCE = 1.0;
+    /** 虚拟相机到玩家真实眼位的最小放行距离（格）：仅极端贴脸（<= 0.15 格）遮挡镜头时才隐藏，消除 1.0 格附近抖动闪烁。 */
+    public static final double MIN_LOCAL_PLAYER_DISTANCE = 0.15;
 
     /** 目的地门面背侧实体裁剪容差（格），仅完全落在平面后方超过该值时才剔除，防止贴面实体闪烁。 */
     public static final double BACKSIDE_ENTITY_CULL_EPSILON = 0.05;
+
+    /** 离屏通道本地玩家模型的背侧容差（格），防止贴门/跨越门面时包围盒微越界闪烁消失。 */
+    public static final double LOCAL_PLAYER_BACKSIDE_CULL_EPSILON = 0.50;
+
+    /** 离屏标准视锥裁剪时的实体包围盒外扩容差（格），防止边界擦碰视锥边缘产生间歇消失。 */
+    public static final double ENTITY_FRUSTUM_INFLATE = 0.25;
 
     public record Layer(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos,
                         Frustum standardFrustum, Matrix4f standardProjection,
@@ -118,7 +124,9 @@ public final class PortalRenderContext {
     }
 
     /**
-     * 判断本地玩家模型是否不会贴脸遮挡虚拟相机（参考 {@code shouldRenderPlayerNormally}）。
+     * 判断本地玩家模型是否不会贴脸遮挡虚拟相机：
+     * 仅在第一人称且虚拟相机距玩家眼位极端贴脸（&le; {@value #MIN_LOCAL_PLAYER_DISTANCE} 格）时隐藏，
+     * 移除旧的 1.0 格与宽松碰撞盒截断，保证 0.3m ~ 3.0m 连续走动稳定渲染不闪烁。
      */
     public static boolean shouldRenderPlayerNormally(boolean isFirstPerson,
                                                    Vec3 playerEyePos,
@@ -130,9 +138,6 @@ public final class PortalRenderContext {
         if (virtualCameraPos == null || playerEyePos == null) {
             return false;
         }
-        if (playerBox != null && playerBox.contains(virtualCameraPos)) {
-            return false;
-        }
         return playerEyePos.distanceTo(virtualCameraPos) > MIN_LOCAL_PLAYER_DISTANCE;
     }
 
@@ -141,6 +146,18 @@ public final class PortalRenderContext {
      * 仅将完全落在出口背面的实体剔除，防止斜裁剪边缘出现实体闪烁。
      */
     public static boolean shouldRenderEntityInPortal(PortalGeometry destination, AABB entityBox, Vec3 entityPos) {
+        return shouldRenderEntityWithEpsilon(destination, entityBox, entityPos, BACKSIDE_ENTITY_CULL_EPSILON);
+    }
+
+    /** 使用放宽后的背侧容差 {@value #LOCAL_PLAYER_BACKSIDE_CULL_EPSILON} 判定本地玩家是否在门前可见。 */
+    public static boolean shouldRenderLocalPlayerInPortal(PortalGeometry destination, AABB entityBox, Vec3 entityPos) {
+        return shouldRenderEntityWithEpsilon(destination, entityBox, entityPos, LOCAL_PLAYER_BACKSIDE_CULL_EPSILON);
+    }
+
+    private static boolean shouldRenderEntityWithEpsilon(PortalGeometry destination,
+                                                         AABB entityBox,
+                                                         Vec3 entityPos,
+                                                         double epsilon) {
         if (destination == null) {
             return true;
         }
@@ -159,15 +176,25 @@ public final class PortalRenderContext {
                     }
                 }
             }
-            if (maxSigned >= -BACKSIDE_ENTITY_CULL_EPSILON) {
+            if (maxSigned >= -epsilon) {
                 return true;
             }
         }
         if (entityPos != null) {
-            return destination.signedDistance(new Vector3d(entityPos.x, entityPos.y, entityPos.z))
-                    >= -BACKSIDE_ENTITY_CULL_EPSILON;
+            return destination.signedDistance(new Vector3d(entityPos.x, entityPos.y, entityPos.z)) >= -epsilon;
         }
         return false;
+    }
+
+    /**
+     * 离屏通道实体视锥剔除：严禁拿斜投影修改过近平面的 {@code cullingFrustum} 裁剪，
+     * 统一使用当前层未斜切的 {@link #standardFrustum()} 并将包围盒外扩 {@value #ENTITY_FRUSTUM_INFLATE} 格。
+     */
+    public static boolean shouldPassOffscreenFrustum(Frustum activeFrustum, AABB cullingBox, boolean noCulling) {
+        if (noCulling || activeFrustum == null || cullingBox == null) {
+            return true;
+        }
+        return activeFrustum.isVisible(cullingBox.inflate(ENTITY_FRUSTUM_INFLATE));
     }
 
     /**
@@ -192,6 +219,8 @@ public final class PortalRenderContext {
                     layer.virtualCameraPos())) {
                 return false;
             }
+            return shouldRenderLocalPlayerInPortal(
+                    layer.destination(), entity.getBoundingBoxForCulling(), entity.position());
         }
         return shouldRenderEntityInPortal(layer.destination(), entity.getBoundingBoxForCulling(), entity.position());
     }

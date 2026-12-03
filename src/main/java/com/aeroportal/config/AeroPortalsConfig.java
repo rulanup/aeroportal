@@ -1,5 +1,6 @@
 package com.aeroportal.config;
 
+import com.aeroportal.AeroPortals;
 import net.neoforged.neoforge.common.ModConfigSpec;
 
 /**
@@ -90,6 +91,85 @@ public final class AeroPortalsConfig {
         SPEC = builder.build();
     }
 
+    private static volatile boolean legacyDepthWarned;
+    private static volatile boolean legacyFpsWarned;
+
     private AeroPortalsConfig() {
+    }
+
+    /**
+     * 运行期旧配置迁移修正：若旧版 {@code aeroportal-common.toml} 缓存了 {@code nestedRenderDepth <= 1}，
+     * 提示并将生效上限恢复至 {@link #DEFAULT_NESTED_RENDER_DEPTH}（4），避免套娃递归永久卡在 1 层。
+     */
+    public static int migrateLegacyNestedRenderDepth(int configured) {
+        if (configured <= 1) {
+            return DEFAULT_NESTED_RENDER_DEPTH;
+        }
+        return Math.min(5, configured);
+    }
+
+    /**
+     * 运行期旧配置迁移修正：若旧版 {@code aeroportal-common.toml} 缓存了 {@code adaptiveRecursionMinFps == 45}，
+     * 提示并将生效阈值修正为 {@link #DEFAULT_ADAPTIVE_RECURSION_MIN_FPS}（8），防止正常核显帧率被长期降级。
+     */
+    public static int migrateLegacyAdaptiveMinFps(int configured) {
+        if (configured == 45) {
+            return DEFAULT_ADAPTIVE_RECURSION_MIN_FPS;
+        }
+        return Math.max(0, configured);
+    }
+
+    /** 读取并修正客户端实际生效的最大递归层数。 */
+    public static int effectiveNestedRenderDepth() {
+        try {
+            int configured = NESTED_RENDER_DEPTH.get();
+            int migrated = migrateLegacyNestedRenderDepth(configured);
+            if (migrated != configured) {
+                if (!legacyDepthWarned) {
+                    legacyDepthWarned = true;
+                    AeroPortals.LOGGER.warn(
+                            "Legacy aeroportal-common.toml nestedRenderDepth={} detected; overriding runtime depth to {}",
+                            configured, migrated);
+                }
+                try {
+                    NESTED_RENDER_DEPTH.set(migrated);
+                } catch (RuntimeException ignored) {
+                }
+            }
+            return migrated;
+        } catch (IllegalStateException notLoadedYet) {
+            return DEFAULT_NESTED_RENDER_DEPTH;
+        }
+    }
+
+    /** 读取并修正客户端实际生效的自适应降级 FPS 阈值。 */
+    public static int effectiveAdaptiveMinFps() {
+        try {
+            int configured = ADAPTIVE_RECURSION_MIN_FPS.get();
+            int migrated = migrateLegacyAdaptiveMinFps(configured);
+            if (migrated != configured) {
+                if (!legacyFpsWarned) {
+                    legacyFpsWarned = true;
+                    AeroPortals.LOGGER.warn(
+                            "Legacy aeroportal-common.toml adaptiveRecursionMinFps={} detected; overriding runtime minFps to {}",
+                            configured, migrated);
+                }
+                try {
+                    ADAPTIVE_RECURSION_MIN_FPS.set(migrated);
+                } catch (RuntimeException ignored) {
+                }
+            }
+            return migrated;
+        } catch (IllegalStateException notLoadedYet) {
+            return DEFAULT_ADAPTIVE_RECURSION_MIN_FPS;
+        }
+    }
+
+    /** 诊断提示：若运行期触发过旧配置迁移，返回说明文本；否则返回空串。 */
+    public static String legacyOverrideSummary() {
+        if (!legacyDepthWarned && !legacyFpsWarned) {
+            return "";
+        }
+        return "legacyConfigMigrated(depth=" + legacyDepthWarned + ",minFps=" + legacyFpsWarned + ")";
     }
 }

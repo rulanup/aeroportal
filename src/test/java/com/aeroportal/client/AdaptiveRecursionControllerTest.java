@@ -1,6 +1,9 @@
 package com.aeroportal.client;
 
 import com.aeroportal.portal.PortalGeometry;
+import net.minecraft.client.renderer.culling.Frustum;
+import org.joml.Matrix4f;
+import org.joml.Quaternionf;
 import org.joml.Vector3d;
 import org.junit.jupiter.api.Test;
 
@@ -120,5 +123,35 @@ class AdaptiveRecursionControllerTest {
                 new Vector3d(0.0, 1.0, 0.0),
                 2.0, 3.0);
         assertFalse(PortalRenderHook.isPortalHiddenByCurrentExit(childInFront, exitB));
+    }
+
+    @Test
+    void nestedChildOutsideMainFrustumButInsideVirtualFrustumIsNotCulledAtOffscreenDepth() {
+        Matrix4f proj = new Matrix4f().perspective((float) Math.toRadians(70.0), 16f / 9f, 0.05f, 256f);
+        // 主相机站在原点朝 -Z 看；虚拟相机经偏转门折向 +X（完全在主相机视锥之外）
+        Vector3d mainEye = new Vector3d(0.0, 65.5, 0.0);
+        Frustum mainFrustum = new Frustum(new Matrix4f().identity(), proj);
+        mainFrustum.prepare(mainEye.x, mainEye.y, mainEye.z);
+
+        Vector3d virtEye = new Vector3d(40.0, 65.5, 50.0);
+        Quaternionf virtRot = new Quaternionf().rotationY((float) (-Math.PI / 2.0)); // 朝 +X
+        Frustum virtualStandard = new Frustum(PortalCameraOrientation.viewMatrix(virtRot), proj);
+        virtualStandard.prepare(virtEye.x, virtEye.y, virtEye.z);
+
+        // 第 2 层子门位于 (52.5, 64, 49..51) 面向 -X：完全在主视锥外，但在虚拟视锥正前方
+        PortalGeometry childC = new PortalGeometry(
+                new Vector3d(52.5, 64.0, 51.0),
+                new Vector3d(0.0, 0.0, -1.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+
+        assertTrue(PortalRenderHook.shouldCullCandidatePortal(0, childC, mainEye, mainFrustum, virtualStandard),
+                "前提：子门 C 确实落在主相机视锥之外");
+        assertFalse(PortalRenderHook.shouldCullCandidatePortal(1, childC, virtEye, mainFrustum, virtualStandard),
+                "离屏层（depth=1）严禁拿主视锥剔除子门 C，必须放行进入 depth=2..4 多层递归");
+
+        String diag = PortalRenderHook.formatRecursionDiagnostics(4, 4, 3, 1, 2, 0, 1, 0, "");
+        assertTrue(diag.contains("maxConfiguredDepth=4 allowedDepth=4 reachedDepth=3"));
+        assertTrue(diag.contains("nestedSkip(depthLimit=1,frustum=2,scissorEmpty=0,hiddenByExit=1,maxPortals=0)"));
     }
 }
