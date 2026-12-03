@@ -72,8 +72,13 @@ jobs:
           AEROPORTAL_SMOKE: '1'
         run: |
           set -o pipefail
+          # 只有显式 true 才启用跨维度演示。dispatch 时 inputs.crossDim 是布尔 false，
+          # 展开成环境变量就是非空的字符串 "false"；用 ${VAR:+...} 判断"非空"会把它当成开，
+          # 于是手动触发的冒烟会多建一扇跨维度门、把断言场景整体改掉（实机表现为像素全空）。
+          EXTRA=""
+          if [ "${CROSS_DIM}" = "true" ]; then EXTRA="-PcrossDim"; fi
           timeout 420 xvfb-run -a -s "-screen 0 1280x720x24" \
-            ./gradlew runClient -PquickPlay=smoke ${CROSS_DIM:+ -PcrossDim} --console=plain 2>&1 | tee client-console.log || true
+            ./gradlew runClient -PquickPlay=smoke ${EXTRA} --console=plain 2>&1 | tee client-console.log || true
 
           echo "--- markers ---"
           ls -la run/aeroportal-smoke-*.txt 2>/dev/null || true
