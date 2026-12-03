@@ -2,6 +2,7 @@ package com.aeroportal.portal;
 
 import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.data.PortalSavedData;
+import com.aeroportal.teleport.PortalChunkWarmer;
 import java.util.Collection;
 import java.util.Optional;
 import java.util.UUID;
@@ -74,6 +75,8 @@ public final class PortalLinkManager {
     public int removePair(UUID linkOrPairId) {
         int removed = data().removePairByLinkOrPairId(linkOrPairId);
         if (removed > 0) {
+            // 解链即释放对侧区块预热票据；仍在门口的其他门会在下一 tick 重新挂上。
+            PortalChunkWarmer.releaseAll(server);
             syncClients();
         }
         return removed;

@@ -180,6 +180,8 @@ public final class PortalTeleportService {
             ServerLevel source=server.getLevel(link.dimA());
             if(source!=null)poseHistory.remember(link,source.getGameTime(),links.frameProvider());
         }
+        // 超远门对：玩家站到任一侧门口时预热对侧区块，穿门那一刻才不用同步生成地形。
+        PortalChunkWarmer.tick(server, allLinks, links.frameProvider());
         // 先收集本 tick 所有合法候选，再按射线参数 t 取"最先碰到的那一扇门"。
         // 掉帧后 prev->curr 可能是一条从入口门 A 前拉到出口门 B 附近的长弦，会同时与 A、B 相交；
         // 若按遍历顺序先碰到 B，就会执行 B -> A 的逆向变换，把实体甩到 A 后方一个门间距处。
@@ -195,6 +197,11 @@ public final class PortalTeleportService {
         applyPendingTeleports(pending, server);
         expireWitnesses(server);
         prune(server);
+    }
+
+    @SubscribeEvent
+    public void onServerStopping(net.neoforged.neoforge.event.server.ServerStoppingEvent event) {
+        PortalChunkWarmer.releaseAll(event.getServer());
     }
 
     @SubscribeEvent
@@ -684,7 +691,16 @@ public final class PortalTeleportService {
         double exitSign=PortalTransform.exitSign(src,dst,payload.mappingFeet(),velocity);
         var placed=PortalExitPlacement.resolveMapped(dst,mapped.current(),exitSign,player.getBbWidth(),player.getBbHeight(),
                 point->canPlacePlayer(player,point));
-        if(placed.isEmpty())return rejectSweep(player,payload,session,Reason.UNREACHABLE,now,true);
+        if(placed.isEmpty()) {
+            if(PortalTraversalDiagnostics.enabled()) {
+                BlockPos cell=BlockPos.containing(mapped.current().x,mapped.current().y,mapped.current().z);
+                PortalTraversalDiagnostics.event("server.placement_failed",0L,player.getUUID(),payload.linkId(),
+                        "mapped="+mapped.current(),"loaded="+player.serverLevel().hasChunkAt(cell),
+                        "source="+new Vec3(player.getX(),player.getY(),player.getZ()),
+                        describePlacementCollision(player,mapped.current()));
+            }
+            return rejectSweep(player,payload,session,Reason.UNREACHABLE,now,true);
+        }
         Vector3d exit=placed.get();
         if(!isFinite(exit) || exit.distance(payload.claimedExit())>PREDICTION_MAX_CLAIMED_EXIT_ERROR)
             return rejectSweep(player,payload,session,Reason.CLAIM,now,true);
@@ -739,9 +755,33 @@ public final class PortalTeleportService {
     }
     private static Vector3d vector(Vec3 value) { return new Vector3d(value.x,value.y,value.z); }
     private static boolean canPlacePlayer(ServerPlayer player,Vector3d point) {
-        if(!isFinite(point) || !player.serverLevel().hasChunkAt(BlockPos.containing(point.x,point.y,point.z)))return false;
+        if(!isFinite(point))return false;
+        ServerLevel level=player.serverLevel();
+        BlockPos cell=BlockPos.containing(point.x,point.y,point.z);
+        // 超远门对的目标区块平时不在内存里：按需加载一次再判净空，而不是"没加载就直接拒绝"。
+        if(!level.hasChunkAt(cell) && !ensureChunkForPlacement(level,cell))return false;
         AABB box=player.getBoundingBox().move(point.x-player.getX(),point.y-player.getY(),point.z-player.getZ());
-        return player.serverLevel().noCollision(player,box.deflate(1.0e-7));
+        return level.noCollision(player,box.deflate(1.0e-7));
+    }
+
+    /**
+     * 有界加载一个落点区块：PORTAL 票据（300 tick 自动过期）+ 同步 FULL 加载。
+     *
+     * <p>票据等级 {@code 33 - 2 = 31}，即 entity-ticking，落点实体因此能正常参与 tick 与查询；
+     * 300 tick 的过期时间保证即使这次穿门失败，也不会把远端区块永久钉在内存里。
+     *
+     * @return 加载后该位置是否真的可用；失败（超界/生成异常）返回 {@code false}，调用方按不可放置处理
+     */
+    public static boolean ensureChunkForPlacement(ServerLevel level,BlockPos cell) {
+        ChunkPos chunk=new ChunkPos(cell);
+        level.getChunkSource().addRegionTicket(TicketType.PORTAL,chunk,2,cell);
+        try {
+            level.getChunk(chunk.x,chunk.z,net.minecraft.world.level.chunk.status.ChunkStatus.FULL,true);
+        } catch(RuntimeException failure) {
+            AeroPortals.LOGGER.warn("could not load destination chunk {} for a portal teleport",chunk,failure);
+            return false;
+        }
+        return level.hasChunkAt(cell);
     }
     private static String describePlacementCollision(ServerPlayer player,Vector3d point) {
         AABB box=player.getBoundingBox().move(point.x-player.getX(),point.y-player.getY(),point.z-player.getZ()).deflate(1.0e-7);
@@ -1075,8 +1115,9 @@ public final class PortalTeleportService {
 
         BlockPos anchor = BlockPos.containing(newPos.x, newPos.y, newPos.z);
         if (destinationDim.equals(level.dimension())) {
-            // 同维度远距离传送同样给落点区块挂 PORTAL 票据，确保跨区块落地的实体保持 ENTITY_TICKING
-            level.getChunkSource().addRegionTicket(TicketType.PORTAL, new ChunkPos(anchor), 3, anchor);
+            // 同维度远距离传送同样给落点区块挂 PORTAL 票据，确保跨区块落地的实体保持 ENTITY_TICKING。
+            // 超远门对的目标区块可能整片未加载：先按需加载，否则 teleportTo 会先落进未生成的地形里。
+            ensureChunkForPlacement(level, anchor);
             // 客户端已经预测到同一落点时走静默落位：不重置插值、不丢移动包。
             // 只有当服务端算出的落点与客户端当前位置足够接近时才这么做——否则仍用
             // teleportTo 下发权威位置，让客户端被纠正，避免两边长期错位。

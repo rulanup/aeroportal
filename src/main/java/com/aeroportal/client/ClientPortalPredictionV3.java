@@ -164,11 +164,15 @@ final class ClientPortalPredictionV3 {
         Vector3d current=position(p),xo=new Vector3d(p.xo,p.yo,p.zo),xOld=new Vector3d(p.xOld,p.yOld,p.zOld);
         var mapped=PortalEndpointMapping.map(geometry(track.source(),old.source()),geometry(track.destination(),old.destination()),
                 src,dst,current,xo,xOld,alpha,p.getEyeHeight());
-        if(!mc.level.hasChunkAt(BlockPos.containing(mapped.current().x,mapped.current().y,mapped.current().z))) { queued=null;return; }
         Vector3d velocity=PortalTransform.mapRelativeVelocity(src,dst,new Vector3d(p.getDeltaMovement().x,p.getDeltaMovement().y,p.getDeltaMovement().z));
         double sign=PortalTransform.exitSign(src,dst,current,velocity);
-        var exit=PortalExitPlacement.resolveMapped(dst,mapped.current(),sign,p.getBbWidth(),p.getBbHeight(),
-                point->mc.level.noCollision(p,p.getBoundingBox().move(point.x-current.x,point.y-current.y,point.z-current.z)));
+        // 超远门对的目标区块在客户端从未加载：净空无从判定，但门对几何由链接包完整携带，
+        // 刚体映射本身就是服务端在净空成立时采用的落点。按它预测，把"能不能站"留给服务端裁决。
+        boolean exitChunkLoaded=mc.level.hasChunkAt(BlockPos.containing(mapped.current().x,mapped.current().y,mapped.current().z));
+        var exit=exitChunkLoaded
+                ? PortalExitPlacement.resolveMapped(dst,mapped.current(),sign,p.getBbWidth(),p.getBbHeight(),
+                    point->mc.level.noCollision(p,p.getBoundingBox().move(point.x-current.x,point.y-current.y,point.z-current.z)))
+                : Optional.of(new Vector3d(mapped.current()));
         if(exit.isEmpty()) { queued=null;return; }
         Vector3d collisionShift=new Vector3d(exit.get()).sub(mapped.current());
         long next=++sequence;

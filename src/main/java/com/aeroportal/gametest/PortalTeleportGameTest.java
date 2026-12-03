@@ -8,6 +8,7 @@ import com.aeroportal.net.PortalPredictTeleportPayload;
 import com.aeroportal.net.PortalPredictSweepPayload;
 import com.aeroportal.net.PortalPredictionResultPayload;
 import com.aeroportal.mixin.ServerGamePacketListenerAccessor;
+import com.aeroportal.teleport.PortalChunkWarmer;
 import com.aeroportal.teleport.PortalPredictionHandshake;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.util.Map;
@@ -1095,6 +1096,103 @@ public class PortalTeleportGameTest {
         }
     }
 
+    /**
+     * 超远门对：目标区块与玩家所在区块相距远超服务端模拟距离与客户端视距。
+     *
+     * <p>偏移取 20000+ 是刻意的：GameTest 的多套结构都摆在原点附近，几十格到几千格都可能
+     * 落在别的用例地块里；只有足够远才能保证「目标区块此刻确实不在内存中」这个前提成立。
+     */
+    private static final int FAR_PLACEMENT_DISTANCE = 20000;
+    private static final int FAR_WARM_DISTANCE = 21000;
+    private static final int FAR_PAIR_DISTANCE = 22000;
+
+    /**
+     * 落点校验必须按需加载目标区块，而不是「没加载就直接判失败」。
+     *
+     * <p>这条只证明加载动作本身：先证明区块确实不在内存里，再要求一次加载把它变成可查询的。
+     * 修复前 {@code canPlacePlayer} 直接 {@code return false}，超远门对的落点判定永远失败。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "far")
+    public static void testFarPairPlacementLoadsUnloadedDestinationChunk(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        BlockPos base = helper.absolutePos(new BlockPos(1, 1, 1));
+        BlockPos far = new BlockPos(base.getX() + FAR_PLACEMENT_DISTANCE, base.getY() + 32, base.getZ());
+        helper.assertTrue(!level.hasChunkAt(far), "far destination chunk must start unloaded: " + far);
+        helper.assertTrue(PortalTeleportService.ensureChunkForPlacement(level, far),
+                "on-demand destination load failed at " + far);
+        helper.assertTrue(level.hasChunkAt(far), "destination chunk still unloaded after on-demand load: " + far);
+        helper.succeed();
+    }
+
+    /**
+     * 玩家站在门口（≤ 24 格）时预热对侧区块；解链后票据必须归还。
+     *
+     * <p>预热的意义是把「穿门那一刻同步生成地形」提前到玩家还在走路的时候；
+     * 票据是两参 {@code TicketType.create}（timeout=0，永不过期），所以必须显式释放，
+     * 否则远端的 5×5 区块会被永久钉在内存里。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 240, batch = "far")
+    public static void testFarPairWarmsOppositeChunkWhileWaitingAtDoorAndReleasesOnUnlink(GameTestHelper helper) {
+        PredictionFixture f = predictionFixture(helper, 0.3, 0.0, FAR_WARM_DISTANCE, 0.0);
+        ServerLevel level = f.player().serverLevel();
+        PortalGeometry dst = f.link().b().resolve(f.links().frameProvider());
+        BlockPos far = BlockPos.containing(dst.origin().x + 1.0, dst.origin().y, dst.origin().z);
+        ChunkPos farChunk = new ChunkPos(far);
+        helper.assertTrue(!level.hasChunkAt(far), "far destination chunk must start unloaded: " + far);
+        helper.runAfterDelay(6, () -> {
+            try {
+                helper.assertTrue(PortalChunkWarmer.heldChunks(level.dimension()).contains(farChunk),
+                        "opposite chunk was not warmed while the player waited at the door: " + farChunk);
+                helper.assertTrue(level.hasChunkAt(far), "warmed chunk never actually loaded: " + far);
+            } catch (RuntimeException | Error failure) {
+                f.close();
+                throw failure;
+            }
+            f.links().removePair(f.link().id());
+            helper.runAfterDelay(4, () -> {
+                try {
+                    helper.assertTrue(!PortalChunkWarmer.heldChunks(level.dimension()).contains(farChunk),
+                            "unlink did not release the warm ticket for " + farChunk);
+                    helper.succeed();
+                } finally {
+                    f.close();
+                }
+            });
+        });
+    }
+
+    /**
+     * 真实 ServerPlayer 穿过相距 22000 格的门对，目标区块初始完全未加载。
+     *
+     * <p>修复前的现场：客户端预测因目标区块未加载而跳过 → 服务端只留 witness →
+     * witness 到期后落点校验 {@code hasChunkAt=false} 直接失败 → 玩家被源侧恢复，
+     * 表现就是「站进门里什么也没发生」。这条断言的是玩家真的到了对侧。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 240, batch = "far")
+    public static void testFarPairPlayerTeleportsAcrossUnloadedTarget(GameTestHelper helper) {
+        PredictionFixture f = predictionFixture(helper, 0.3, 0.0, FAR_PAIR_DISTANCE, 32.0);
+        ServerLevel level = f.player().serverLevel();
+        PortalGeometry src = f.link().a().resolve(f.links().frameProvider());
+        PortalGeometry dst = f.link().b().resolve(f.links().frameProvider());
+        Vector3d current = src.fromLocal(new Vector3d(1, 0, -0.2));
+        BlockPos far = BlockPos.containing(dst.origin().x + 1.0, dst.origin().y, dst.origin().z);
+        helper.assertTrue(!level.hasChunkAt(far), "far destination chunk must start unloaded: " + far);
+        helper.runAfterDelay(1, () -> f.player().setPos(current.x, current.y, current.z));
+        helper.runAfterDelay(20, () -> {
+            try {
+                helper.assertTrue(f.player().getX() > src.origin().x + FAR_PAIR_DISTANCE * 0.5,
+                        "far crossing never teleported the player: " + f.player().position());
+                helper.assertTrue(level.hasChunkAt(far),
+                        "destination chunk was not loaded for the far landing: " + far);
+                helper.assertTrue(f.connection().positionResets() >= 1,
+                        "far landing produced no authoritative position packet");
+                helper.succeed();
+            } finally {
+                f.close();
+            }
+        });
+    }
+
     private static PortalPredictSweepPayload prepareSweep(PredictionFixture f,long sequence,Vector3d previous,
             Vector3d current,Vector3d claimOffset,boolean recovery) {
         PortalGeometry src=f.link().a().resolve(f.links().frameProvider());
@@ -1307,6 +1405,20 @@ public class PortalTeleportGameTest {
         }
     }
 
+    /** 把目标门后方的落点区域清成空气：覆盖刚体映射后的出口与最远 3 格过冲。 */
+    private static void clearDestinationLandingArea(ServerLevel level, Vector3d destination) {
+        for (int dx = -3; dx <= 5; dx++) {
+            for (int dy = -1; dy <= 5; dy++) {
+                for (int dz = -6; dz <= 6; dz++) {
+                    BlockPos pos = BlockPos.containing(destination.x + dx, destination.y + dy, destination.z + dz);
+                    if (!level.getBlockState(pos).isAir()) {
+                        level.setBlockAndUpdate(pos, Blocks.AIR.defaultBlockState());
+                    }
+                }
+            }
+        }
+    }
+
     private static void warmAndAssertClearExit(GameTestHelper helper,PredictionFixture f,Vector3d feet,String label) {
         ServerLevel level=f.player().serverLevel();
         double halfWidth=f.player().getBbWidth()*.5;
@@ -1366,12 +1478,18 @@ public class PortalTeleportGameTest {
     }
 
     private static PredictionFixture predictionFixture(GameTestHelper helper, double initialDistance, double yOffset) {
+        return predictionFixture(helper, initialDistance, yOffset, 32.0, 0.0);
+    }
+
+    /** 可指定门对间距与对侧高度的夹具：超远门对（1000+ 格）需要目标区块完全未加载。 */
+    private static PredictionFixture predictionFixture(GameTestHelper helper, double initialDistance, double yOffset,
+                                                       double pairDistance, double pairYOffset) {
         ServerLevel level = helper.getLevel();
         MinecraftServer server = level.getServer();
         PortalLinkManager links = AeroPortals.links();
         BlockPos base = helper.absolutePos(new BlockPos(1, 1, 1));
         Vector3d a = new Vector3d(base.getX(), base.getY()+yOffset, base.getZ());
-        Vector3d b = new Vector3d(a).add(32.0, 0.0, 0.0);
+        Vector3d b = new Vector3d(a).add(pairDistance, pairYOffset, 0.0);
         PortalLink link = links.create(PortalEndpoint.world(a, AXIS_W, AXIS_H, WIDTH, HEIGHT),
                 PortalEndpoint.world(b, AXIS_W, AXIS_H, WIDTH, HEIGHT), level.dimension(), level.dimension());
         GameProfile profile = new GameProfile(UUID.randomUUID(), "APRegression");
@@ -1386,7 +1504,11 @@ public class PortalTeleportGameTest {
             NetworkRegistry.configureMockConnection(connection);
             ServerGamePacketListenerImpl listener = new ServerGamePacketListenerImpl(
                     server, connection, player, CommonListenerCookie.createInitial(profile, false));
-            player.setPos(a.x + 1.0, a.y, a.z + initialDistance);
+            // 近距门对的落点必须与地块布局无关：GameTest 会给每块地块围一圈 barrier，
+        // 32 格外的目标门在部分布局下正好压在屏障上，落点校验就会判成"被阻挡"。
+        // 清出一小块空气（只影响测试世界）比放宽落点校验更诚实。
+        if (pairDistance <= 64.0) clearDestinationLandingArea(level, b);
+        player.setPos(a.x + 1.0, a.y, a.z + initialDistance);
             player.setYRot(180.0F);
             player.setXRot(0.0F);
             player.setNoGravity(true);
