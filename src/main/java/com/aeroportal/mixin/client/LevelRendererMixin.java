@@ -5,17 +5,21 @@ import com.aeroportal.client.PortalRenderContext;
 import com.aeroportal.client.PortalRenderHook;
 import com.aeroportal.client.PortalSectionProbe;
 import com.aeroportal.client.SectionListLock;
+import com.mojang.blaze3d.vertex.PoseStack;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.util.ArrayList;
 import java.util.Locale;
 import javax.annotation.Nullable;
 import net.minecraft.client.Camera;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ViewArea;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector3d;
@@ -307,6 +311,16 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
         // 按递归深度隔离写入：每个离屏通道（含嵌套）各占一个槽位。
         // 这是"857 → 13"那对假读数的根治点——两个数从此不可能再来自不同通道。
         PortalSectionProbe.recordDraw(depth, this.visibleSections.size(), drawable, center);
+    }
+
+    @Inject(method = "renderEntity", at = @At("RETURN"))
+    private void aeroportal$trackOffscreenLocalPlayerRender(Entity entity,
+                                                           double camX, double camY, double camZ,
+                                                           float partialTick, PoseStack poseStack,
+                                                           MultiBufferSource bufferSource, CallbackInfo ci) {
+        if (PortalRenderContext.isRendering() && entity == Minecraft.getInstance().player) {
+            PortalRenderContext.markCurrentLayerLocalPlayerRendered();
+        }
     }
 
     @Override

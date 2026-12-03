@@ -3,6 +3,7 @@ package com.aeroportal.client;
 import com.aeroportal.portal.PortalGeometry;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.culling.Frustum;
@@ -40,7 +41,14 @@ public final class PortalRenderContext {
 
     public record Layer(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos,
                         Frustum standardFrustum, Matrix4f standardProjection,
-                        PortalScreenBounds.Bounds scissorBounds) {
+                        PortalScreenBounds.Bounds scissorBounds,
+                        AtomicBoolean localPlayerRendered) {
+        public Layer(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos,
+                     Frustum standardFrustum, Matrix4f standardProjection,
+                     PortalScreenBounds.Bounds scissorBounds) {
+            this(source, destination, virtualCameraPos, standardFrustum, standardProjection,
+                    scissorBounds, new AtomicBoolean(false));
+        }
     }
 
     /** 离屏通道中针对本地玩家（LocalPlayer）各裁剪分支的逐项判定结果，供渲染与诊断快照复用。 */
@@ -229,9 +237,32 @@ public final class PortalRenderContext {
         outerLocalPlayerProbe = new LocalPlayerProbe(true, decision, sectionCompiled);
     }
 
-    /** 读取最近一次采样到的本地玩家过滤诊断探针。 */
+    /** 记录最近一次采样到的本地玩家过滤诊断探针。 */
     public static LocalPlayerProbe outerLocalPlayerProbe() {
         return outerLocalPlayerProbe;
+    }
+
+    /** 标记当前离屏通道（栈顶 {@link Layer}）已在 {@code LevelRenderer#renderLevel} 实体循环中完成 {@code LocalPlayer} 渲染，避免补画产生重影。 */
+    public static void markCurrentLayerLocalPlayerRendered() {
+        Layer layer = current();
+        if (layer != null) {
+            layer.localPlayerRendered().set(true);
+        }
+    }
+
+    /** 查询当前离屏通道是否已渲染过 {@code LocalPlayer}。 */
+    public static boolean wasCurrentLayerLocalPlayerRendered() {
+        Layer layer = current();
+        return layer != null && layer.localPlayerRendered().get();
+    }
+
+    /**
+     * 离屏显式补画守卫（纯逻辑）：仅当主循环未能画出 {@code LocalPlayer}、
+     * 且当前层判定允许渲染时返回 {@code true}，确保零消失且零重影。
+     */
+    public static boolean shouldSupplementOffscreenLocalPlayer(boolean alreadyRenderedInPass,
+                                                                LocalPlayerDecision decision) {
+        return !alreadyRenderedInPass && decision != null && decision.shouldRender();
     }
 
     /**

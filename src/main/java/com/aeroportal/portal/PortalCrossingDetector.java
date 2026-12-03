@@ -55,6 +55,13 @@ public final class PortalCrossingDetector {
      */
     private static final PortalFrameProvider IDENTITY_FRAMES = space -> Optional.of(Pose.IDENTITY);
 
+    /** 横向贴框滑动防误判阈值：存在面内位移且法向位移过小/倾角过浅时视为贴框滑动，不触发穿门。 */
+    public static final double MIN_LATERAL_GUARD_TRANSVERSE = 1.0e-3;
+    public static final double MAX_GRAZE_NORMAL_DELTA = 0.05;
+    public static final double MIN_CROSSING_NORMAL_RATIO = 0.10;
+    public static final double APERTURE_SIDE_MARGIN = 1.0e-4;
+    public static final double GRAZE_START_OUTSIDE_TOLERANCE = 0.02;
+
     private PortalCrossingDetector() {
     }
 
@@ -75,6 +82,56 @@ public final class PortalCrossingDetector {
      */
     public static Optional<Crossing> detect(PortalGeometry portal, Vector3d previous, Vector3d current) {
         return intersect(portal, previous, current);
+    }
+
+    /**
+     * 实体穿门专用的连续位移线段检测（相比 {@link #detect} 增加贴框横向滑动与外框擦边保护）：
+     * <ul>
+     *   <li>保留连续位移线段 {@code prev -> curr} 与门洞矩形 {@code [0, width] × [0, height]} 的精确求交；</li>
+     *   <li>若法向位移为 0 或相对面内滑动过于掠射（横向 > 1mm 且法向 < 5cm 与 < 横向的 10%），
+     *       判定为沿门框/柱体横向移动抖动，绝不触发传送；</li>
+     *   <li>若法向步长 < 5cm 且从框体外侧横向擦入左右门框边缘（{@code u == 0} 或 {@code width}），拒绝触发，消除“里 ↔ 外”边缘误传。</li>
+     * </ul>
+     */
+    public static Optional<Crossing> detectApertureCrossing(PortalGeometry portal, Vector3d previous, Vector3d current) {
+        Objects.requireNonNull(portal, "portal");
+        Objects.requireNonNull(previous, "previous");
+        Objects.requireNonNull(current, "current");
+        return intersectAperture(portal, previous, current);
+    }
+
+    public static Optional<Crossing> detectApertureCrossing(PortalEndpoint portal, PortalFrameProvider frames,
+                                                            Pose previousFrame, Vector3d previousWorld,
+                                                            Vector3d currentWorld) {
+        Objects.requireNonNull(portal, "portal");
+        if (portal.space() instanceof FrameSpace.World) {
+            return detectApertureCrossing(portal.resolve(IDENTITY_FRAMES), previousWorld, currentWorld);
+        }
+        Objects.requireNonNull(frames, "frames");
+        Pose currentFrame = frames.poseOf(portal.space()).orElse(Pose.IDENTITY);
+        return detectApertureCrossing(portal, previousFrame, currentFrame, previousWorld, currentWorld);
+    }
+
+    public static Optional<Crossing> detectApertureCrossing(PortalEndpoint portal, Pose previousFrame, Pose currentFrame,
+                                                            Vector3d previousWorld, Vector3d currentWorld) {
+        Objects.requireNonNull(portal, "portal");
+        Objects.requireNonNull(previousWorld, "previousWorld");
+        Objects.requireNonNull(currentWorld, "currentWorld");
+        if (portal.space() instanceof FrameSpace.World) {
+            return detectApertureCrossing(portal.resolve(IDENTITY_FRAMES), previousWorld, currentWorld);
+        }
+        Objects.requireNonNull(previousFrame, "previousFrame");
+        Objects.requireNonNull(currentFrame, "currentFrame");
+        PortalGeometry localPortal = new PortalGeometry(portal.localOrigin(), portal.axisW(), portal.axisH(),
+                portal.width(), portal.height());
+        Vector3d previousLocal = intoFrame(previousFrame, previousWorld);
+        Vector3d currentLocal = intoFrame(currentFrame, currentWorld);
+        Optional<Crossing> hit = intersectAperture(localPortal, previousLocal, currentLocal);
+        if (hit.isEmpty()) {
+            return Optional.empty();
+        }
+        Crossing localCrossing = hit.get();
+        return Optional.of(new Crossing(currentFrame.transform(localCrossing.point()), localCrossing.local()));
     }
 
     /**
@@ -163,6 +220,35 @@ public final class PortalCrossingDetector {
             return Optional.empty();
         }
         return Optional.of(new Crossing(hit, local));
+    }
+
+    private static Optional<Crossing> intersectAperture(PortalGeometry portal, Vector3d previous, Vector3d current) {
+        Optional<Crossing> base = intersect(portal, previous, current);
+        if (base.isEmpty()) {
+            return Optional.empty();
+        }
+        Vector3d local0 = portal.toLocal(previous);
+        Vector3d local1 = portal.toLocal(current);
+        double dd = Math.abs(local1.z - local0.z);
+        double transverse = Math.hypot(local1.x - local0.x, local1.y - local0.y);
+        if (!(dd > 0.0)) {
+            return Optional.empty();
+        }
+        if (transverse > MIN_LATERAL_GUARD_TRANSVERSE
+                && dd < MAX_GRAZE_NORMAL_DELTA
+                && dd < MIN_CROSSING_NORMAL_RATIO * transverse) {
+            return Optional.empty();
+        }
+        if (dd < MAX_GRAZE_NORMAL_DELTA) {
+            double hitU = base.get().local().x;
+            if (hitU <= APERTURE_SIDE_MARGIN || hitU >= portal.width() - APERTURE_SIDE_MARGIN) {
+                return Optional.empty();
+            }
+            if (local0.x < -GRAZE_START_OUTSIDE_TOLERANCE || local0.x > portal.width() + GRAZE_START_OUTSIDE_TOLERANCE) {
+                return Optional.empty();
+            }
+        }
+        return base;
     }
 
     /**

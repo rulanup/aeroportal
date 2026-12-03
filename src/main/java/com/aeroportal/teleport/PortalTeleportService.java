@@ -218,11 +218,11 @@ public final class PortalTeleportService {
             }
             SampleKey sampleKey = new SampleKey(entity.getUUID(), link.id(), sideA);
             Sample previous = samples.put(sampleKey, new Sample(current, now));
-            if (previous == null) {
-                // 首次采样：只记录，不判定（否则新生成实体会被 (0,0,0) 拉去传送）
+            if (previous == null || now - previous.tick() > 2) {
+                // 首次采样或实体离开搜索盒超过 2 tick 后重入：只记录新起点，禁止跨过门框外走动形成长弦误判
                 continue;
             }
-            Optional<PortalCrossingDetector.Crossing> crossing = PortalCrossingDetector.detect(
+            Optional<PortalCrossingDetector.Crossing> crossing = PortalCrossingDetector.detectApertureCrossing(
                     endpoint, links.frameProvider(), previousFrame, previous.position(), current);
             if (crossing.isEmpty()) {
                 continue;

@@ -198,6 +198,11 @@ public final class ClientPortalTeleportPrediction {
             lastFeet = feet;
             return;
         }
+        if (lastFeet.distanceSquared(feet) > 16.0 * 16.0) {
+            // 发生非连续瞬移或长距拉回时重置采样点，避免形成长弦误穿门
+            lastFeet = feet;
+            return;
+        }
         PortalFrameProvider frames = PortalRenderHook.frameProvider();
         for (PortalLink link : ClientPortalCache.links()) {
             if (!link.dimA().equals(link.dimB()) || !link.dimA().equals(minecraft.level.dimension())) {
@@ -241,7 +246,7 @@ public final class ClientPortalTeleportPrediction {
         lastFrame.put(key, currentFrame);
 
         Optional<PortalCrossingDetector.Crossing> crossing =
-                PortalCrossingDetector.detect(endpoint, frames, previousFrame, lastFeet, feet);
+                PortalCrossingDetector.detectApertureCrossing(endpoint, frames, previousFrame, lastFeet, feet);
         if (crossing.isEmpty()) {
             return false;
         }

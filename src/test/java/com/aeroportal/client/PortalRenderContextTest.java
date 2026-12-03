@@ -279,13 +279,78 @@ class PortalRenderContextTest {
 
         // 诊断字符串覆盖 /aeroportal debug dump 的 LocalPlayer shouldRender 与分支状态
         String lpDiag = PortalRenderHook.formatLocalPlayerFilterDiagnostics(
-                new PortalRenderContext.LocalPlayerProbe(true, sourceOnlyDecision, true));
+                new PortalRenderContext.LocalPlayerProbe(true, sourceOnlyDecision, true), false, true);
         assertTrue(lpDiag.contains("lpShouldRender=true"));
+        assertTrue(lpDiag.contains("lpPassRendered=false"));
+        assertTrue(lpDiag.contains("lpSupplemented=true"));
         assertTrue(lpDiag.contains("inSrc=true"));
         assertTrue(lpDiag.contains("inDst=false"));
         assertTrue(lpDiag.contains("frustum=true"));
         assertTrue(lpDiag.contains("secCompiled=true"));
-        assertEquals("lpShouldRender=unseen",
-                PortalRenderHook.formatLocalPlayerFilterDiagnostics(PortalRenderContext.LocalPlayerProbe.NONE));
+        assertTrue(PortalRenderHook.formatLocalPlayerFilterDiagnostics(
+                PortalRenderContext.LocalPlayerProbe.NONE, false, false).startsWith("lpShouldRender=unseen"));
+    }
+
+    @Test
+    void straightOnOffscreenLocalPlayerSupplementHandlesZeroPointTwoToEightMetersWithLayerDedup() {
+        PortalGeometry srcA = new PortalGeometry(
+                new Vector3d(0.0, 64.0, 10.5),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+        PortalGeometry dstB = new PortalGeometry(
+                new Vector3d(0.0, 64.0, 0.5),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+        Matrix4f standardProj = new Matrix4f().perspective((float) Math.toRadians(70.0), 16f / 9f, 0.05f, 256f);
+
+        PortalRenderContext.clear();
+        try {
+            double[] straightDistances = {0.20, 0.50, 1.00, 2.50, 5.00, 8.00};
+            for (double dist : straightDistances) {
+                double pz = 10.5 + dist;
+                Vec3 entityPos = new Vec3(1.0, 64.0, pz);
+                Vec3 eyePos = new Vec3(1.0, 65.62, pz);
+                AABB box = new AABB(0.7, 64.0, pz - 0.3, 1.3, 65.8, pz + 0.3);
+                Quaternionf straightLook = new Quaternionf(); // yaw=180 朝 -Z 正对门面
+                Pose virt = PortalCameraMath.virtualCamera(srcA, dstB,
+                        new Pose(new Vector3d(eyePos.x, eyePos.y, eyePos.z), new Quaterniond(straightLook)));
+                assertNotNull(virt);
+                Frustum virtFrustum = new Frustum(
+                        PortalCameraOrientation.viewMatrix(new Quaternionf(virt.rotation())), standardProj);
+                virtFrustum.prepare(virt.position().x, virt.position().y, virt.position().z);
+                Vec3 virtCamPos = new Vec3(virt.position().x, virt.position().y, virt.position().z);
+
+                PortalRenderContext.push(srcA, dstB, virtCamPos, virtFrustum, standardProj, null);
+                assertFalse(PortalRenderContext.wasCurrentLayerLocalPlayerRendered());
+
+                PortalRenderContext.LocalPlayerDecision decision = PortalRenderContext.evaluateLocalPlayerOffscreen(
+                        srcA, dstB, virtFrustum, virtCamPos,
+                        true, false, true, eyePos, box, box, entityPos, false);
+                assertTrue(PortalRenderContext.shouldSupplementOffscreenLocalPlayer(
+                        PortalRenderContext.wasCurrentLayerLocalPlayerRendered(), decision),
+                        "dist=" + dist + " 原版循环跳过时必须触发离屏补画");
+
+                // 模拟原版实体循环或补画完成后置位去重：同一层绝不二次重绘产生重影
+                PortalRenderContext.markCurrentLayerLocalPlayerRendered();
+                assertTrue(PortalRenderContext.wasCurrentLayerLocalPlayerRendered());
+                assertFalse(PortalRenderContext.shouldSupplementOffscreenLocalPlayer(
+                        PortalRenderContext.wasCurrentLayerLocalPlayerRendered(), decision),
+                        "dist=" + dist + " 已渲染过时必须去重跳过，防止重影");
+
+                // 嵌套内层压栈不污染外层去重标志
+                PortalRenderContext.push(srcA, dstB, virtCamPos, virtFrustum, standardProj, null);
+                assertFalse(PortalRenderContext.wasCurrentLayerLocalPlayerRendered(),
+                        "嵌套新层必须拥有独立的未渲染标记");
+                PortalRenderContext.pop();
+                assertTrue(PortalRenderContext.wasCurrentLayerLocalPlayerRendered(),
+                        "退出嵌套层后外层已渲染标记应保持不变");
+
+                PortalRenderContext.pop();
+            }
+        } finally {
+            PortalRenderContext.clear();
+        }
     }
 }

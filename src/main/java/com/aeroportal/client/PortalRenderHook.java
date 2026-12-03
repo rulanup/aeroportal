@@ -10,21 +10,27 @@ import com.aeroportal.portal.PortalTransform;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.blaze3d.platform.GlStateManager;
+import com.mojang.blaze3d.platform.Lighting;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.blaze3d.vertex.VertexSorting;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL30;
-import com.mojang.blaze3d.vertex.VertexConsumer;
 import java.util.List;
 import java.util.Optional;
 import net.minecraft.client.Camera;
 import net.minecraft.client.CameraType;
+import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ShaderInstance;
 import net.minecraft.client.renderer.culling.Frustum;
+import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
@@ -79,6 +85,8 @@ public final class PortalRenderHook {
     public static volatile boolean lastPoseExact;
     /** 最近一次离屏通道是否已将 RenderSystem ModelViewStack 隔离为单位矩阵（解除实体对主相机联动）。 */
     public static volatile boolean lastMvStackDecoupled;
+    private static volatile boolean probeLocalPlayerRenderedInPass;
+    private static volatile boolean probeLocalPlayerSupplemented;
     /**
      * 模板测试的读/写端。
      *
@@ -667,14 +675,26 @@ public final class PortalRenderHook {
 
     /** 格式化最外层离屏通道（depth=1）的 LocalPlayer 裁剪分支诊断信息，供 /aeroportal debug dump 输出。 */
     static String formatLocalPlayerFilterDiagnostics(PortalRenderContext.LocalPlayerProbe probe) {
+        return formatLocalPlayerFilterDiagnostics(
+                probe, probeLocalPlayerRenderedInPass, probeLocalPlayerSupplemented);
+    }
+
+    static String formatLocalPlayerFilterDiagnostics(PortalRenderContext.LocalPlayerProbe probe,
+                                                     boolean renderedInPass,
+                                                     boolean supplemented) {
         if (probe == null || !probe.sampled() || probe.decision() == null) {
-            return "lpShouldRender=unseen";
+            return String.format(java.util.Locale.ROOT,
+                    "lpShouldRender=unseen lpPassRendered=%s lpSupplemented=%s",
+                    renderedInPass, supplemented);
         }
         PortalRenderContext.LocalPlayerDecision d = probe.decision();
         return String.format(java.util.Locale.ROOT,
-                "lpShouldRender=%s lpBranch(default=%s,normal=%s,inSrc=%s,inDst=%s,frustum=%s,secCompiled=%s,"
+                "lpShouldRender=%s lpPassRendered=%s lpSupplemented=%s "
+                        + "lpBranch(default=%s,normal=%s,inSrc=%s,inDst=%s,frustum=%s,secCompiled=%s,"
                         + "virtDist=%.3f,srcD=%.3f,dstD=%.3f)",
                 d.shouldRender(),
+                renderedInPass,
+                supplemented,
                 d.defaultOk(),
                 d.normallyOk(),
                 d.inSource(),
@@ -845,6 +865,8 @@ public final class PortalRenderHook {
         lastPoseExact = false;
         lastObliqueApplied = false;
         lastMvStackDecoupled = false;
+        probeLocalPlayerRenderedInPass = false;
+        probeLocalPlayerSupplemented = false;
     }
 
     /** 探针 B：摆虚拟相机 + 离屏 FBO 重入 renderLevel + 3D 门面深度采样合成。 */
@@ -1079,6 +1101,8 @@ public final class PortalRenderHook {
                             minecraft.gameRenderer.lightTexture(),
                             view,
                             projection);
+                    supplementOffscreenLocalPlayer(
+                            minecraft, portalFb, event.getPartialTick(), camera, view, projection, isOuterDepth);
                     reentrantRenders++;
                     cameraMovedRenders++;
                     viewRendered = true;
@@ -1125,6 +1149,79 @@ public final class PortalRenderHook {
             return false;
         } finally {
             renderDepth--;
+        }
+    }
+
+    /**
+     * 离屏渲染 {@code LevelRenderer#renderLevel} 结束、提交离屏 FBO 前，对门内可视范围的
+     * {@code LocalPlayer} 执行去重补画（参考 Immersive Portals {@code CrossPortalEntityRenderer}）：
+     * 若原版实体循环已在当前层画出 {@code LocalPlayer}，直接跳过避免重影；
+     * 若被原版自剔除、区块编译判定或渲染兼容模组跳过，则使用当前层虚拟相机坐标、
+     * 解耦 {@code ModelViewStack} 与当前层斜裁剪投影显式调用 {@link EntityRenderDispatcher#render} 补画。
+     */
+    private static void supplementOffscreenLocalPlayer(Minecraft minecraft,
+                                                       TextureTarget portalFb,
+                                                       DeltaTracker deltaTracker,
+                                                       Camera camera,
+                                                       Matrix4f view,
+                                                       Matrix4f projection,
+                                                       boolean isOuterDepth) {
+        LocalPlayer player = minecraft.player;
+        if (player == null || player.isRemoved() || minecraft.level == null) {
+            return;
+        }
+        boolean alreadyRendered = PortalRenderContext.wasCurrentLayerLocalPlayerRendered();
+        if (isOuterDepth) {
+            probeLocalPlayerRenderedInPass = alreadyRendered;
+        }
+        PortalRenderContext.LocalPlayerDecision decision = PortalRenderContext.evaluateCurrentLocalPlayer(player);
+        if (isOuterDepth && !PortalRenderContext.outerLocalPlayerProbe().sampled() && decision != null) {
+            boolean sectionCompiled = minecraft.level.isOutsideBuildHeight(player.blockPosition().getY())
+                    || minecraft.levelRenderer.isSectionCompiled(player.blockPosition());
+            PortalRenderContext.recordOuterLocalPlayerProbe(decision, sectionCompiled);
+        }
+        if (!PortalRenderContext.shouldSupplementOffscreenLocalPlayer(alreadyRendered, decision)) {
+            return;
+        }
+
+        float partialTick = deltaTracker.getGameTimeDeltaPartialTick(
+                !minecraft.level.tickRateManager().isEntityFrozen(player));
+        Vec3 camPos = camera.getPosition();
+        double px = Mth.lerp(partialTick, player.xOld, player.getX()) - camPos.x;
+        double py = Mth.lerp(partialTick, player.yOld, player.getY()) - camPos.y;
+        double pz = Mth.lerp(partialTick, player.zOld, player.getZ()) - camPos.z;
+        float rotY = Mth.lerp(partialTick, player.yRotO, player.getYRot());
+
+        portalFb.bindWrite(false);
+        EntityRenderDispatcher dispatcher = minecraft.getEntityRenderDispatcher();
+        dispatcher.prepare(minecraft.level, camera, minecraft.crosshairPickEntity);
+        if (minecraft.level.effects().constantAmbientLight()) {
+            Lighting.setupNetherLevel();
+        } else {
+            Lighting.setupLevel();
+        }
+
+        Matrix4fStack mvStack = RenderSystem.getModelViewStack();
+        mvStack.pushMatrix();
+        mvStack.mul(view);
+        RenderSystem.applyModelViewMatrix();
+        RenderSystem.backupProjectionMatrix();
+        RenderSystem.setProjectionMatrix(projection, VertexSorting.DISTANCE_TO_ORIGIN);
+        try {
+            MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
+            PoseStack entityPose = new PoseStack();
+            int light = dispatcher.getPackedLightCoords(player, partialTick);
+            dispatcher.render(player, px, py, pz, rotY, partialTick, entityPose, buffers, light);
+            buffers.endLastBatch();
+            buffers.endBatch();
+            PortalRenderContext.markCurrentLayerLocalPlayerRendered();
+            if (isOuterDepth) {
+                probeLocalPlayerSupplemented = true;
+            }
+        } finally {
+            RenderSystem.restoreProjectionMatrix();
+            mvStack.popMatrix();
+            RenderSystem.applyModelViewMatrix();
         }
     }
 

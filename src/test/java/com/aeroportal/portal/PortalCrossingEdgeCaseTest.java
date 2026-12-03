@@ -180,4 +180,39 @@ class PortalCrossingEdgeCaseTest {
                 new Vector3d(outside).fma(2.0, g.normal()),
                 new Vector3d(outside).fma(-2.0, g.normal())).isEmpty());
     }
+
+    // ---------------------------------------------------- 门框左右横向贴边防误传
+
+    @Test
+    void lateralMovementAlongDoorFrameNeverTriggersApertureCrossing() {
+        PortalGeometry g = unit();
+
+        // 1) 纯横向平移（法向位移为 0）：绝不触发
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(g,
+                new Vector3d(0.3, 0.0, 0.002), new Vector3d(1.7, 0.0, 0.002)).isEmpty());
+
+        // 2) 贴着门面左右横移时伴随碰撞箱微幅法向抖动（du=0.25 格、dd=0.004 格）：绝不触发
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(g,
+                new Vector3d(0.30, 0.0, 0.002), new Vector3d(0.55, 0.0, -0.002)).isEmpty());
+
+        // 3) 站在左侧实体门柱外（u=-0.35）横向挤过门柱边缘（u=+0.15）伴随微抖：绝不触发“外↔里”误传
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(g,
+                new Vector3d(-0.35, 0.0, 0.008), new Vector3d(0.15, 0.0, -0.008)).isEmpty());
+
+        // 4) 线段交点落在门洞内孔之外（u=-0.1 或 v=3.1）：绝不触发
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(g,
+                new Vector3d(-0.1, 1.0, 0.5), new Vector3d(-0.1, 1.0, -0.5)).isEmpty());
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(g,
+                new Vector3d(1.0, 3.1, 0.5), new Vector3d(1.0, 3.1, -0.5)).isEmpty());
+
+        // 5) 真正正面或合理斜向穿过门洞内孔时稳定触发，且 mapExitPosition 输出“里 → 里”安全落点
+        PortalGeometry dst = new PortalGeometry(
+                new Vector3d(10, 0, 0), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        Optional<PortalCrossingDetector.Crossing> hit = PortalCrossingDetector.detectApertureCrossing(
+                g, new Vector3d(1.0, 0.0, 0.25), new Vector3d(1.0, 0.0, -0.05));
+        assertTrue(hit.isPresent(), "正面穿过门洞内孔必须触发");
+        Vector3d exitLocal = dst.toLocal(PortalTransform.mapExitPosition(g, dst, new Vector3d(1.0, 0.0, -0.05)));
+        assertTrue(dst.containsLocal(exitLocal.x, exitLocal.y), "出口落点必须严格位于门洞内孔");
+        assertTrue(exitLocal.z >= PortalTransform.DEFAULT_EXIT_CLEARANCE - 1e-9);
+    }
 }
