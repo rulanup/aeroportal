@@ -36,6 +36,8 @@ public final class RemoteChunkData {
     private final byte[][] skyLight = new byte[SECTION_COUNT][];
     private final byte[][] blockLight = new byte[SECTION_COUNT][];
     private final boolean[] present = new boolean[SECTION_COUNT];
+    /** 该区段是否含非空气方块：烘焙时用它跳过整段空气，避免逐方块扫空气。 */
+    private final boolean[] nonEmpty = new boolean[SECTION_COUNT];
 
     private RemoteChunkData(int chunkX, int chunkZ) {
         this.chunkX = chunkX;
@@ -61,6 +63,7 @@ public final class RemoteChunkData {
             }
             data.present[index] = true;
             data.sections[index] = decodeStates(section.getCompound("block_states"));
+            data.nonEmpty[index] = hasNonAir(data.sections[index]);
             data.skyLight[index] = section.contains("SkyLight", Tag.TAG_BYTE_ARRAY)
                     ? section.getByteArray("SkyLight") : null;
             data.blockLight[index] = section.contains("BlockLight", Tag.TAG_BYTE_ARRAY)
@@ -177,6 +180,28 @@ public final class RemoteChunkData {
     public boolean hasSection(int y) {
         int index = (y >> 4) - MIN_SECTION_Y;
         return index >= 0 && index < SECTION_COUNT && present[index];
+    }
+
+    /** 区段序号 → 该区段的起始世界 Y（-4 → -64、-1 → -16、0 → 0、19 → 304）。 */
+    public static int sectionBaseY(int sectionIndex) {
+        return (sectionIndex + MIN_SECTION_Y) << 4;
+    }
+
+    /** 该区段是否含非空气方块（整段空气的区段不需要烘焙）。 */
+    public boolean sectionHasBlocks(int sectionIndex) {
+        return sectionIndex >= 0 && sectionIndex < SECTION_COUNT && nonEmpty[sectionIndex];
+    }
+
+    private static boolean hasNonAir(BlockState[] states) {
+        if (states == null) {
+            return false;
+        }
+        for (BlockState state : states) {
+            if (state != null && !state.isAir()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public int skyLightAt(int localX, int y, int localZ) {

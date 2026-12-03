@@ -1,0 +1,226 @@
+package com.aeroportal.client;
+
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import net.minecraft.client.renderer.ItemBlockRenderTypes;
+import net.minecraft.client.renderer.MultiBufferSource;
+import net.minecraft.client.renderer.RenderType;
+import net.minecraft.client.renderer.block.BlockRenderDispatcher;
+import net.minecraft.core.BlockPos;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.state.BlockState;
+
+/**
+ * 一个远端区块的<b>预烘焙网格</b>：暴露面顶点一次算好，之后每帧只做顶点回放。
+ *
+ * <p><b>为什么必须烘焙：</b>原来的实现每帧逐方块扫描（查方块、查六个邻居、跑方块模型），
+ * 再用一个 4000 块的硬上限提前退出——上限一到，剩下的视野就是虚空，这正是实机看到的
+ * "只有门口一小块地形"。烘焙把"扫描 + 模型求值"从每帧一次降到每区块一次，
+ * 渲染阶段只剩下把顶点写进 RenderType 的 consumer。
+ *
+ * <p>顶点按 RenderType 分组（solid / cutout / translucent …），与 {@code ItemBlockRenderTypes}
+ * 的判定一致，回放时整组提交，避免逐块切换状态。
+ */
+final class RemoteChunkMesh {
+
+    /** x,y,z,u,v,lightU,lightV,r,g,b,a,nx,ny,nz。 */
+    static final int FLOATS_PER_VERTEX = 14;
+    static final int VERTICES_PER_QUAD = 4;
+
+    private final Map<RenderType, float[]> groups;
+    private final int quads;
+
+    private RemoteChunkMesh(Map<RenderType, float[]> groups, int quads) {
+        this.groups = groups;
+        this.quads = quads;
+    }
+
+    int quads() {
+        return quads;
+    }
+
+    boolean isEmpty() {
+        return quads == 0;
+    }
+
+    /** 该区块烘焙后占用的顶点数（诊断用）。 */
+    int vertices() {
+        int total = 0;
+        for (float[] data : groups.values()) {
+            total += data.length / FLOATS_PER_VERTEX;
+        }
+        return total;
+    }
+
+    /**
+     * 烘焙一个区块在 {@code [minY, maxY)} 内的暴露面。
+     *
+     * <p>只处理"服务端真的下发过、且不是整段空气"的区段（{@link RemoteChunkData#sectionHasBlocks}）：
+     * 一个地表区块通常只有 2~5 个非空区段，这一步把逐方块扫描量降了一个数量级。
+     */
+    static RemoteChunkMesh bake(RemoteChunkData chunk, RemoteBlockView view, int minY, int maxY,
+                                BlockRenderDispatcher dispatcher) {
+        Map<RenderType, Capture> captures = new LinkedHashMap<>();
+        PoseStack poseStack = new PoseStack();
+        RandomSource random = RandomSource.create();
+        int baseX = chunk.chunkX() << 4;
+        int baseZ = chunk.chunkZ() << 4;
+        for (int section = 0; section < RemoteChunkData.SECTION_COUNT; section++) {
+            if (!chunk.sectionHasBlocks(section)) {
+                continue;
+            }
+            int sectionBaseY = RemoteChunkData.sectionBaseY(section);
+            for (int dy = 0; dy < 16; dy++) {
+                int y = sectionBaseY + dy;
+                if (y < minY || y >= maxY) {
+                    continue;
+                }
+                for (int dz = 0; dz < 16; dz++) {
+                    for (int dx = 0; dx < 16; dx++) {
+                        BlockPos pos = new BlockPos(baseX + dx, y, baseZ + dz);
+                        BlockState state = view.getBlockState(pos);
+                        if (state.isAir() || state.getRenderShape() == RenderShape.INVISIBLE) {
+                            continue;
+                        }
+                        if (state.canOcclude() && occludedOnAllSides(view, pos)) {
+                            continue;
+                        }
+                        RenderType type = ItemBlockRenderTypes.getChunkRenderType(state);
+                        Capture capture = captures.computeIfAbsent(type, ignored -> new Capture());
+                        dispatcher.renderBatched(state, pos, view, poseStack, capture, false, random);
+                    }
+                }
+            }
+        }
+        if (captures.isEmpty()) {
+            return new RemoteChunkMesh(Map.of(), 0);
+        }
+        Map<RenderType, float[]> groups = new LinkedHashMap<>();
+        int quads = 0;
+        for (Map.Entry<RenderType, Capture> entry : captures.entrySet()) {
+            float[] data = entry.getValue().toArray();
+            if (data.length == 0) {
+                continue;
+            }
+            groups.put(entry.getKey(), data);
+            quads += data.length / FLOATS_PER_VERTEX / VERTICES_PER_QUAD;
+        }
+        return new RemoteChunkMesh(groups, quads);
+    }
+
+    private static boolean occludedOnAllSides(RemoteBlockView view, BlockPos pos) {
+        for (net.minecraft.core.Direction direction : net.minecraft.core.Direction.values()) {
+            if (!view.getBlockState(pos.relative(direction)).canOcclude()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 回放到本帧的 {@link MultiBufferSource}：纯顶点写入，不再查方块、不再求模型。 */
+    void draw(MultiBufferSource.BufferSource buffers) {
+        for (Map.Entry<RenderType, float[]> entry : groups.entrySet()) {
+            float[] data = entry.getValue();
+            VertexConsumer consumer = buffers.getBuffer(entry.getKey());
+            for (int i = 0; i + FLOATS_PER_VERTEX <= data.length; i += FLOATS_PER_VERTEX) {
+                consumer.addVertex(data[i], data[i + 1], data[i + 2])
+                        .setUv(data[i + 3], data[i + 4])
+                        .setUv2((int) data[i + 5], (int) data[i + 6])
+                        .setColor((int) data[i + 7], (int) data[i + 8], (int) data[i + 9], (int) data[i + 10])
+                        .setNormal(data[i + 11], data[i + 12], data[i + 13]);
+            }
+        }
+    }
+
+    /**
+     * 捕获型 {@link VertexConsumer}：把方块模型输出的顶点按 {@link #FLOATS_PER_VERTEX} 原样存下来。
+     *
+     * <p>只实现 6 个抽象方法即可——方块模型最终都走 {@code addVertex + setUv/setUv2/setColor/setNormal}，
+     * 连 {@code putBulkData} 的默认实现也是经由它们写出的，所以这里捕获到的就是最终顶点。
+     */
+    private static final class Capture implements VertexConsumer {
+        private final List<float[]> vertices = new ArrayList<>();
+        private float[] current;
+
+        private float[] begin() {
+            current = new float[FLOATS_PER_VERTEX];
+            vertices.add(current);
+            return current;
+        }
+
+        private float[] slot() {
+            if (current == null) {
+                return begin();
+            }
+            return current;
+        }
+
+        @Override
+        public VertexConsumer addVertex(float x, float y, float z) {
+            float[] vertex = begin();
+            vertex[0] = x;
+            vertex[1] = y;
+            vertex[2] = z;
+            vertex[5] = 0.0F;
+            vertex[6] = 0.0F;
+            vertex[7] = 255.0F;
+            vertex[8] = 255.0F;
+            vertex[9] = 255.0F;
+            vertex[10] = 255.0F;
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setColor(int red, int green, int blue, int alpha) {
+            float[] vertex = slot();
+            vertex[7] = red;
+            vertex[8] = green;
+            vertex[9] = blue;
+            vertex[10] = alpha;
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setUv(float u, float v) {
+            float[] vertex = slot();
+            vertex[3] = u;
+            vertex[4] = v;
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setUv1(int u, int v) {
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setUv2(int u, int v) {
+            float[] vertex = slot();
+            vertex[5] = u;
+            vertex[6] = v;
+            return this;
+        }
+
+        @Override
+        public VertexConsumer setNormal(float normalX, float normalY, float normalZ) {
+            float[] vertex = slot();
+            vertex[11] = normalX;
+            vertex[12] = normalY;
+            vertex[13] = normalZ;
+            return this;
+        }
+
+        private float[] toArray() {
+            float[] data = new float[vertices.size() * FLOATS_PER_VERTEX];
+            for (int i = 0; i < vertices.size(); i++) {
+                System.arraycopy(vertices.get(i), 0, data, i * FLOATS_PER_VERTEX, FLOATS_PER_VERTEX);
+            }
+            return data;
+        }
+    }
+}

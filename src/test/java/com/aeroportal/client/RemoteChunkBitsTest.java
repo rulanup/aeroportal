@@ -23,6 +23,23 @@ class RemoteChunkBitsTest {
         assertEquals(8, RemoteChunkData.bitsFor(256));
     }
 
+    /**
+     * 负高度区段映射：1.21 主世界 Y=-64..319 共 24 个区段，索引 0 对应 Y=-64。
+     *
+     * <p>这里最容易错的是"以为索引 0 就是 Y=0"：那样 y<0 的地形会整体错位一格区段，
+     * 表现为洞穴/峡谷区域凭空消失或多出一层。
+     */
+    @Test
+    void sectionIndexMapsToTheRealWorldHeight() {
+        assertEquals(24, RemoteChunkData.SECTION_COUNT);
+        assertEquals(-4, RemoteChunkData.MIN_SECTION_Y);
+        assertEquals(-64, RemoteChunkData.sectionBaseY(0));
+        assertEquals(-48, RemoteChunkData.sectionBaseY(1));
+        assertEquals(-16, RemoteChunkData.sectionBaseY(3));
+        assertEquals(0, RemoteChunkData.sectionBaseY(4));
+        assertEquals(304, RemoteChunkData.sectionBaseY(23));
+    }
+
     @Test
     void unpacksEveryIndexInOrder() {
         // bits=4 → 每个 long 装 16 个索引，按小端顺序

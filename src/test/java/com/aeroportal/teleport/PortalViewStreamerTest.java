@@ -38,6 +38,44 @@ class PortalViewStreamerTest {
         assertTrue(PortalViewStreamer.needsRemoteStreaming(0.0, 0.0, 0, 2, 0));
     }
 
+    /** 推送半径必须覆盖 64~80 格视锥纵深：半径 2 只够看到门口一小片，实机会是虚空。 */
+    @Test
+    void streamingRadiusCoversThePortalViewDepth() {
+        assertTrue(PortalViewStreamer.STREAM_RADIUS_CHUNKS >= 4,
+                "radius " + PortalViewStreamer.STREAM_RADIUS_CHUNKS + " is too small for a 64-80 block view depth");
+        // 半径 4 → 9×9 = 81 个区块 = 144×144 格
+        assertEquals(81, PortalViewStreamer.orderedChunks(0, 0, PortalViewStreamer.STREAM_RADIUS_CHUNKS).size());
+    }
+
+    /** 由近及远：第一个必须是出口区块本身，且距离单调不减。 */
+    @Test
+    void orderedChunksStartsAtTheExitChunkAndGrowsOutwards() {
+        var ordered = PortalViewStreamer.orderedChunks(10, -20, 3);
+        assertEquals(49, ordered.size(), "radius 3 must cover 7x7 chunks");
+        assertEquals(10, ordered.get(0).x, "the exit chunk itself must be streamed first");
+        assertEquals(-20, ordered.get(0).z, "the exit chunk itself must be streamed first");
+        int previous = -1;
+        for (var pos : ordered) {
+            int dx = pos.x - 10;
+            int dz = pos.z + 20;
+            int distance = dx * dx + dz * dz;
+            assertTrue(distance >= previous, "chunk order is not nearest-first at " + pos);
+            previous = distance;
+        }
+        // 最后一个必须是半径 3 的某个角（|dx| + |dz| = 6）
+        var last = ordered.get(ordered.size() - 1);
+        assertEquals(6, Math.abs(last.x - 10) + Math.abs(last.z + 20),
+                "the farthest chunk must be a corner of the radius");
+    }
+
+    /** 同一圈内的顺序必须稳定（可回归），否则每次推送顺序漂移会让断言时红时绿。 */
+    @Test
+    void equalDistanceChunksKeepADeterministicOrder() {
+        var first = PortalViewStreamer.orderedChunks(0, 0, 2);
+        var second = PortalViewStreamer.orderedChunks(0, 0, 2);
+        assertEquals(first, second);
+    }
+
     /** 非有限坐标不能触发推送（否则会朝 NaN 区块发包）。 */
     @Test
     void nonFinitePlayerPositionNeverStreams() {

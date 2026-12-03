@@ -12,6 +12,7 @@ import com.aeroportal.portal.PortalLink;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -50,12 +51,18 @@ public final class PortalViewStreamer {
 
     /** 与 {@link PortalChunkWarmer#ACTIVATION_RANGE} 一致：玩家到这个距离内才开始推送。 */
     public static final double ACTIVATION_RANGE = PortalChunkWarmer.ACTIVATION_RANGE;
-    /** 推送半径（区块）：以出口门所在区块为中心。 */
-    public static final int STREAM_RADIUS_CHUNKS = 2;
+    /**
+     * 推送半径（区块）：以出口门所在区块为中心。
+     *
+     * <p><b>为什么是 4：</b>透过 2×3 的门洞往斜前方看，视锥纵深大约覆盖 60~80 格；
+     * 半径 2（5×5 区块 = 80×80 格）只够看到门口一小片，稍微斜视就是虚空。
+     * 半径 4 = 9×9 = 144×144 格，配合离屏层的视锥裁剪正好盖住这个纵深。
+     */
+    public static final int STREAM_RADIUS_CHUNKS = 4;
     /** 每个玩家每 tick 最多序列化多少个区块，避免一次性卡住主线程。 */
-    static final int CHUNKS_PER_TICK = 4;
+    static final int CHUNKS_PER_TICK = 8;
     /** 全服每 tick 的序列化上限：多人同时站在门口时按轮转公平分配，不互相饿死。 */
-    static final int GLOBAL_CHUNKS_PER_TICK = CHUNKS_PER_TICK * 4;
+    static final int GLOBAL_CHUNKS_PER_TICK = CHUNKS_PER_TICK * 3;
 
     private record Key(UUID player, UUID link) {
     }
@@ -146,7 +153,9 @@ public final class PortalViewStreamer {
             SENT.put(key, target);
             QUEUE.add(new Pending(target.player(), key, target.dimension(),
                     target.centerChunkX(), target.centerChunkZ(),
-                    target.streamChunks() ? chunkList(target.centerChunkX(), target.centerChunkZ()) : List.of()));
+                    target.streamChunks()
+                            ? orderedChunks(target.centerChunkX(), target.centerChunkZ(), STREAM_RADIUS_CHUNKS)
+                            : List.of()));
         }
         drain(server);
     }
@@ -191,29 +200,49 @@ public final class PortalViewStreamer {
         }
     }
 
-    private static List<ChunkPos> chunkList(int centerX, int centerZ) {
+    /**
+     * 按「距出口门心由近及远」排出要推送的区块（纯函数，可单测）。
+     *
+     * <p>门口核心视野必须先到：如果按行优先推送，半径 4 的 81 个区块要十几 tick 才发完，
+     * 这段时间里玩家看到的就是"只有门口一小块 + 大片虚空"。按距离排序后，前几 tick
+     * 到达的正好是视野中心那一圈。
+     *
+     * <p>距离相同（同一圈）时保持行优先的插入顺序，结果确定、可回归。
+     */
+    static List<ChunkPos> orderedChunks(int centerX, int centerZ, int radius) {
         List<ChunkPos> chunks = new ArrayList<>();
-        for (int dx = -STREAM_RADIUS_CHUNKS; dx <= STREAM_RADIUS_CHUNKS; dx++) {
-            for (int dz = -STREAM_RADIUS_CHUNKS; dz <= STREAM_RADIUS_CHUNKS; dz++) {
+        int r = Math.max(0, radius);
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
                 chunks.add(new ChunkPos(centerX + dx, centerZ + dz));
             }
         }
+        chunks.sort(Comparator.comparingInt(pos ->
+                (pos.x - centerX) * (pos.x - centerX) + (pos.z - centerZ) * (pos.z - centerZ)));
         return chunks;
     }
 
     private static void drain(MinecraftServer server) {
-        // 轮转出队：每 tick 从队头取一个、发一块、再放回队尾。
-        // 如果按"先进先出一次发完一个人"，多人同时站在门口时后面的人会被前面的人饿死
-        // （实测：4 个并发用例里最后入队的那个到 20 tick 还没收到自己的出口区块）。
+        // 轮转出队：每 tick 从队头取一个、发一块、再放回队尾，每人另有 {@link #CHUNKS_PER_TICK} 的额度。
+        // 两个上限缺一不可：只按全局先进先出会让后入队的人饿死；只按"队列长度"轮转则单人时每 tick
+        // 只能发一块（81 个区块要 4 秒才铺满，实机表现就是"先只看到门口，其它地方慢慢长出来"）。
         int budget = GLOBAL_CHUNKS_PER_TICK;
-        int rounds = QUEUE.size();
-        while (budget > 0 && !QUEUE.isEmpty() && rounds-- > 0) {
+        Map<UUID, Integer> perPlayer = new HashMap<>();
+        int guard = GLOBAL_CHUNKS_PER_TICK + QUEUE.size() * CHUNKS_PER_TICK;
+        while (budget > 0 && !QUEUE.isEmpty() && guard-- > 0) {
             Pending pending = QUEUE.poll();
             ServerPlayer player = pending.player();
             if (player == null || player.isRemoved() || player.connection == null
                     || !SENT.containsKey(pending.key())) {
                 continue;
             }
+            int used = perPlayer.getOrDefault(player.getUUID(), 0);
+            if (used >= CHUNKS_PER_TICK) {
+                // 这个玩家本 tick 的额度用完了，放回队尾让其他人先发。
+                QUEUE.addLast(pending);
+                continue;
+            }
+            perPlayer.put(player.getUUID(), used + 1);
             ServerLevel level = server.getLevel(ResourceKey.create(
                     net.minecraft.core.registries.Registries.DIMENSION,
                     net.minecraft.resources.ResourceLocation.parse(pending.dimension())));

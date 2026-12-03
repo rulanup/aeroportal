@@ -12,6 +12,7 @@ import com.aeroportal.client.RemoteChunkData;
 import com.aeroportal.net.PortalChunkPayload;
 import com.aeroportal.net.PortalChunkUnloadPayload;
 import com.aeroportal.teleport.PortalChunkWarmer;
+import com.aeroportal.teleport.PortalViewStreamer;
 import com.aeroportal.teleport.PortalPredictionHandshake;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.util.Map;
@@ -1215,12 +1216,31 @@ public class PortalTeleportGameTest {
         // 40 tick：本批次里还有其它超远用例并发，全服预算按轮转公平分配，留出足够时间。
         helper.runAfterDelay(40, () -> {
             try {
-                List<PortalChunkPayload> streamed = f.connection().payloadsOf(PortalChunkPayload.class);
-                helper.assertTrue(!streamed.isEmpty(),
+                List<PortalChunkPayload> all = f.connection().payloadsOf(PortalChunkPayload.class);
+                helper.assertTrue(!all.isEmpty(),
                         "no remote chunk was streamed to the player standing at the entrance");
-                helper.assertTrue(streamed.stream().anyMatch(chunk ->
-                                chunk.chunkX() == exitChunk.x && chunk.chunkZ() == exitChunk.z),
+                // 同一批次里其它超远用例的门可能恰好落在本用例附近，它们也会往这个连接推包；
+                // 只统计"本用例出口周围那一片"，否则断言会被别人的区块带偏。
+                int radius = PortalViewStreamer.STREAM_RADIUS_CHUNKS;
+                List<PortalChunkPayload> streamed = new ArrayList<>();
+                for (PortalChunkPayload chunk : all) {
+                    if (Math.abs(chunk.chunkX() - exitChunk.x) <= radius
+                            && Math.abs(chunk.chunkZ() - exitChunk.z) <= radius) {
+                        streamed.add(chunk);
+                    }
+                }
+                helper.assertTrue(!streamed.isEmpty(),
                         "streamed region does not include the exit chunk " + exitChunk);
+                // 由近及远：本片区域内出口区块必须第一个到，否则门口核心视野要等十几 tick 才成型。
+                helper.assertTrue(streamed.get(0).chunkX() == exitChunk.x
+                                && streamed.get(0).chunkZ() == exitChunk.z,
+                        "the exit chunk was not streamed first in its region: got ("
+                                + streamed.get(0).chunkX() + ", " + streamed.get(0).chunkZ() + ")");
+                // 半径 4 → 9×9 = 81 个区块；只发到半径 2 时远端层就只剩门口一小块。
+                int expectedChunks = (radius * 2 + 1) * (radius * 2 + 1);
+                helper.assertTrue(streamed.size() >= expectedChunks,
+                        "streamed only " + streamed.size() + " chunks in the exit region, expected "
+                                + expectedChunks);
                 PortalChunkPayload sample = streamed.get(0);
                 RemoteChunkData decoded = RemoteChunkData.decode(sample.chunkX(), sample.chunkZ(), sample.data());
                 helper.assertTrue(decoded.populatedSections() > 0,
@@ -1234,8 +1254,12 @@ public class PortalTeleportGameTest {
             f.links().removePair(f.link().id());
             helper.runAfterDelay(4, () -> {
                 try {
-                    helper.assertTrue(!f.connection().payloadsOf(PortalChunkUnloadPayload.class).isEmpty(),
+                    List<PortalChunkUnloadPayload> unloads = f.connection().payloadsOf(PortalChunkUnloadPayload.class);
+                    helper.assertTrue(!unloads.isEmpty(),
                             "unlinking the pair did not release the remote chunk cache");
+                    helper.assertTrue(unloads.get(0).radiusChunks() == PortalViewStreamer.STREAM_RADIUS_CHUNKS,
+                            "unload radius " + unloads.get(0).radiusChunks()
+                                    + " does not cover the streamed radius " + PortalViewStreamer.STREAM_RADIUS_CHUNKS);
                     helper.succeed();
                 } finally {
                     f.close();
