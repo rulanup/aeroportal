@@ -1123,6 +1123,14 @@ public final class PortalRenderHook {
                             minecraft.gameRenderer.lightTexture(),
                             view,
                             projection);
+                    // 超远门对：出口区块不在客户端区块表里时，原版离屏渲染只能画到天空。
+                    // 这里在同一 FBO、同一虚拟相机视图/投影下，用服务端流式下发的区块补画真实方块；
+                    // 视距内的门不走这条路径（shouldDrawRemote 会返回 false），行为与之前完全一致。
+                    if (RemoteTerrainRenderer.shouldDrawRemote(minecraft, mirrorTarget)) {
+                        RemoteTerrainRenderer.render(minecraft,
+                                minecraft.level.dimension().location().toString(),
+                                mirrorTarget, view, projection);
+                    }
                     supplementOffscreenLocalPlayer(
                             minecraft, portalFb, event.getPartialTick(), camera, ghost,
                             virtual.position(), angles, poseExact, view, projection, isOuterDepth);

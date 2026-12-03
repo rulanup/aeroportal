@@ -1,0 +1,266 @@
+package com.aeroportal.teleport;
+
+import com.aeroportal.AeroPortals;
+import com.aeroportal.net.PortalChunkPayload;
+import com.aeroportal.net.PortalChunkUnloadPayload;
+import com.aeroportal.net.PortalTerrainPayload;
+import com.aeroportal.portal.FrameSpace;
+import com.aeroportal.portal.PortalEndpoint;
+import com.aeroportal.portal.PortalFrameProvider;
+import com.aeroportal.portal.PortalGeometry;
+import com.aeroportal.portal.PortalLink;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.Mth;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.neoforged.neoforge.network.PacketDistributor;
+
+/**
+ * 超远门对的远端区块流式同步：玩家走到入口门口时，把出口门周围的区块推给他。
+ *
+ * <p><b>为什么必须有这一步：</b>出口超出客户端视距时，原版根本不会下发那片区块，
+ * 客户端离屏通道只能画到天空——这就是"透过门看过去什么都没有"。服务端这里把区块
+ * （含方块实体与 SkyLight/BlockLight）序列化下发，客户端解码成只读方块视图后
+ * 在离屏 FBO 里画出真实方块（{@code RemoteTerrainRenderer}）。
+ *
+ * <p><b>为什么按"是否已在该玩家视距内"判定：</b>视距内的区块原版会正常同步，
+ * 再发一遍纯属浪费带宽；只有出口落在视距外才需要这条旁路。判定用客户端自己的
+ * 视距请求（{@code requestedViewDistance}），而不是服务端配置值——两者经常不同。
+ *
+ * <p><b>为什么要逐 tick 限额：</b>{@code ChunkSerializer.write} 是同步且不便宜的，
+ * 一次推 25 个区块会在主线程上造成可见卡顿。这里每 tick 只发 {@link #CHUNKS_PER_TICK} 个，
+ * 剩下的排队，玩家走到门口的那一两秒足够发完。
+ */
+public final class PortalViewStreamer {
+
+    /** 与 {@link PortalChunkWarmer#ACTIVATION_RANGE} 一致：玩家到这个距离内才开始推送。 */
+    public static final double ACTIVATION_RANGE = PortalChunkWarmer.ACTIVATION_RANGE;
+    /** 推送半径（区块）：以出口门所在区块为中心。 */
+    public static final int STREAM_RADIUS_CHUNKS = 2;
+    /** 每 tick 最多序列化多少个区块，避免一次性卡住主线程。 */
+    static final int CHUNKS_PER_TICK = 4;
+
+    private record Key(UUID player, UUID link) {
+    }
+
+    /**
+     * 一个「玩家 × 门」的推送目标。
+     *
+     * <p>直接持有 {@link ServerPlayer} 而不是按 UUID 回查 {@code PlayerList}：
+     * 集成服务器与测试夹具里的玩家不一定在 PlayerList 中（GameTest 的玩家只挂在 level 上），
+     * 回查会静默丢掉这些玩家。
+     */
+    private record Target(ServerPlayer player, String dimension, int centerChunkX, int centerChunkZ,
+                          boolean streamChunks) {
+    }
+
+    private record Pending(ServerPlayer player, Key key, String dimension, int centerChunkX, int centerChunkZ,
+                           List<ChunkPos> remaining) {
+    }
+
+    private static final Map<Key, Target> SENT = new HashMap<>();
+    private static final ArrayDeque<Pending> QUEUE = new ArrayDeque<>();
+
+    private PortalViewStreamer() {
+    }
+
+    /**
+     * 纯判定：出口区块是否落在该玩家的客户端视距之外。
+     *
+     * <p>抽成静态纯函数是为了能单测——判定写错的表现是"永远不发"或"每 tick 重发"，
+     * 两者都不会崩，靠肉眼在实机里极难分辨。
+     *
+     * @param playerX           玩家 X
+     * @param playerZ           玩家 Z
+     * @param clientViewDistance 客户端请求的视距（区块）
+     * @param exitChunkX        出口门所在区块 X
+     * @param exitChunkZ        出口门所在区块 Z
+     */
+    public static boolean needsRemoteStreaming(double playerX, double playerZ, int clientViewDistance,
+                                               int exitChunkX, int exitChunkZ) {
+        if (!Double.isFinite(playerX) || !Double.isFinite(playerZ)) {
+            return false;
+        }
+        // 原版按视距（区块）同步，边缘还有一个区块的余量；这里多留 1 区块，宁可少发也不要重复发。
+        double reach = (Math.max(0, clientViewDistance) + 1.0) * 16.0;
+        double dx = (exitChunkX << 4) + 8.0 - playerX;
+        double dz = (exitChunkZ << 4) + 8.0 - playerZ;
+        return dx * dx + dz * dz > reach * reach;
+    }
+
+    /** 每 tick 调用：维护「谁该收哪片远端区块」的期望集合，并按限额出队发送。 */
+    public static void tick(MinecraftServer server, Collection<PortalLink> links, PortalFrameProvider frames) {
+        if (server == null) {
+            return;
+        }
+        Map<Key, Target> desired = new HashMap<>();
+        Set<Key> liveLinks = new HashSet<>();
+        for (PortalLink link : links) {
+            liveLinks.add(new Key(null, link.id()));
+            collectSide(server, link, true, frames, desired);
+            collectSide(server, link, false, frames, desired);
+        }
+        // 玩家走远、换维度、门被解链：把已经推过的那片区域通知客户端释放。
+        for (Map.Entry<Key, Target> entry : new ArrayList<>(SENT.entrySet())) {
+            Key key = entry.getKey();
+            if (desired.containsKey(key)) {
+                continue;
+            }
+            Target target = entry.getValue();
+            SENT.remove(key);
+            ServerPlayer player = target.player();
+            if (player == null || player.isRemoved() || player.connection == null) {
+                continue;
+            }
+            PacketDistributor.sendToPlayer(player, new PortalChunkUnloadPayload(
+                    target.dimension(), target.centerChunkX(), target.centerChunkZ(), STREAM_RADIUS_CHUNKS));
+        }
+        // 新出现的需求：入队（同一个 key 已在队列里就不重复入队）。
+        Set<Key> queued = new HashSet<>();
+        for (Pending pending : QUEUE) {
+            queued.add(pending.key());
+        }
+        for (Map.Entry<Key, Target> entry : desired.entrySet()) {
+            Key key = entry.getKey();
+            Target target = entry.getValue();
+            if (SENT.containsKey(key) || queued.contains(key)) {
+                continue;
+            }
+            SENT.put(key, target);
+            QUEUE.add(new Pending(target.player(), key, target.dimension(),
+                    target.centerChunkX(), target.centerChunkZ(),
+                    target.streamChunks() ? chunkList(target.centerChunkX(), target.centerChunkZ()) : List.of()));
+        }
+        drain(server);
+    }
+
+    /** 玩家站在某一侧门口时，把另一侧门所在区块登记为需求。 */
+    private static void collectSide(MinecraftServer server, PortalLink link, boolean sideA,
+                                    PortalFrameProvider frames, Map<Key, Target> desired) {
+        PortalEndpoint near = sideA ? link.a() : link.b();
+        PortalEndpoint far = sideA ? link.b() : link.a();
+        ResourceKey<Level> nearDim = sideA ? link.dimA() : link.dimB();
+        ResourceKey<Level> farDim = sideA ? link.dimB() : link.dimA();
+        ServerLevel nearLevel = server.getLevel(nearDim);
+        if (nearLevel == null || server.getLevel(farDim) == null) {
+            return;
+        }
+        if (!(near.space() instanceof FrameSpace.World) && frames.poseOf(near.space()).isEmpty()) {
+            return;
+        }
+        if (!(far.space() instanceof FrameSpace.World) && frames.poseOf(far.space()).isEmpty()) {
+            return;
+        }
+        PortalGeometry nearGeometry = near.resolve(frames);
+        PortalGeometry farGeometry = far.resolve(frames);
+        ChunkPos exitChunk = new ChunkPos(Mth.floor(farGeometry.origin().x) >> 4,
+                Mth.floor(farGeometry.origin().z) >> 4);
+        for (ServerPlayer player : nearLevel.players()) {
+            if (player.isRemoved() || player.isSpectator()) {
+                continue;
+            }
+            if (player.position().distanceToSqr(nearGeometry.origin().x, nearGeometry.origin().y,
+                    nearGeometry.origin().z) > ACTIVATION_RANGE * ACTIVATION_RANGE) {
+                continue;
+            }
+            if (!needsRemoteStreaming(player.getX(), player.getZ(), player.requestedViewDistance(),
+                    exitChunk.x, exitChunk.z)) {
+                continue;
+            }
+            // 跨维度的区块 NBT 客户端也用不上（离屏通道渲染的是当前维度），只发地形高度场。
+            boolean sameDimension = farDim.equals(nearDim);
+            desired.put(new Key(player.getUUID(), link.id()),
+                    new Target(player, farDim.location().toString(), exitChunk.x, exitChunk.z, sameDimension));
+        }
+    }
+
+    private static List<ChunkPos> chunkList(int centerX, int centerZ) {
+        List<ChunkPos> chunks = new ArrayList<>();
+        for (int dx = -STREAM_RADIUS_CHUNKS; dx <= STREAM_RADIUS_CHUNKS; dx++) {
+            for (int dz = -STREAM_RADIUS_CHUNKS; dz <= STREAM_RADIUS_CHUNKS; dz++) {
+                chunks.add(new ChunkPos(centerX + dx, centerZ + dz));
+            }
+        }
+        return chunks;
+    }
+
+    private static void drain(MinecraftServer server) {
+        int budget = CHUNKS_PER_TICK;
+        while (budget > 0 && !QUEUE.isEmpty()) {
+            Pending pending = QUEUE.poll();
+            ServerPlayer player = pending.player();
+            if (player == null || player.isRemoved() || player.connection == null
+                    || !SENT.containsKey(pending.key())) {
+                continue;
+            }
+            ServerLevel level = server.getLevel(ResourceKey.create(
+                    net.minecraft.core.registries.Registries.DIMENSION,
+                    net.minecraft.resources.ResourceLocation.parse(pending.dimension())));
+            if (level == null) {
+                continue;
+            }
+            if (!pending.remaining().isEmpty()) {
+                ChunkPos pos = pending.remaining().remove(0);
+                ChunkAccess chunk = level.getChunk(pos.x, pos.z, ChunkStatus.FULL, true);
+                if (chunk != null) {
+                    CompoundTag tag = net.minecraft.world.level.chunk.storage.ChunkSerializer.write(level, chunk);
+                    PacketDistributor.sendToPlayer(player, new PortalChunkPayload(
+                            pending.dimension(), pos.x, pos.z, tag));
+                }
+                budget--;
+                if (!pending.remaining().isEmpty()) {
+                    QUEUE.addFirst(pending);
+                } else {
+                    sendTerrain(player, level, pending);
+                }
+                continue;
+            }
+            budget--;
+        }
+    }
+
+    private static void sendTerrain(ServerPlayer player, ServerLevel level, Pending pending) {
+        int size = 16;
+        int baseX = (pending.centerChunkX() << 4) + 8 - size / 2;
+        int baseZ = (pending.centerChunkZ() << 4) + 8 - size / 2;
+        int baseY = player.getBlockY();
+        byte[] heights = new byte[size * size];
+        for (int i = 0; i < size; i++) {
+            for (int j = 0; j < size; j++) {
+                int surface = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
+                        baseX + i, baseZ + j);
+                heights[i * size + j] = (byte) Math.max(-16, Math.min(16, surface - baseY));
+            }
+        }
+        PacketDistributor.sendToPlayer(player, new PortalTerrainPayload(
+                pending.dimension(), baseX, baseY, baseZ, size, heights));
+        AeroPortals.LOGGER.debug("streamed remote chunks around {} to {}",
+                new ChunkPos(pending.centerChunkX(), pending.centerChunkZ()), player.getGameProfile().getName());
+    }
+
+    /** 服务端停止时清空排队与记录（票据由 {@link PortalChunkWarmer} 负责释放）。 */
+    public static void reset() {
+        SENT.clear();
+        QUEUE.clear();
+    }
+
+    /** 诊断/测试：当前有多少个「已推送」的区域。 */
+    public static int trackedRegions() {
+        return SENT.size();
+    }
+}

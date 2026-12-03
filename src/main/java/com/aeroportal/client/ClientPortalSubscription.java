@@ -98,14 +98,13 @@ public final class ClientPortalSubscription {
             return;
         }
 
-        int radius = viewRadiusChunks();
+        // 自动订阅已交给服务端：玩家靠近门口时由 PortalViewStreamer 主动推送对侧区块，
+        // 走时再发卸载。这里只保留记录，避免同一片区块被订阅包和流式推送各发一遍。
         for (UUID id : fresh) {
-            if (subscribedIds.add(id)) {
-                PacketDistributor.sendToServer(new PortalViewSubscribePayload(id, radius));
-            }
+            subscribedIds.add(id);
         }
-        AeroPortals.LOGGER.debug("subscribed {} new portal(s) with radius {} (total tracked {})",
-                fresh.size(), radius, subscribedIds.size());
+        AeroPortals.LOGGER.debug("tracked {} new portal(s); remote chunks are streamed by the server (total {})",
+                fresh.size(), subscribedIds.size());
     }
 
     /**
@@ -118,6 +117,9 @@ public final class ClientPortalSubscription {
     @SubscribeEvent
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
         reset();
+        // 服务端换实例后远端区块全部作废：不清掉的话重连进同一存档会拿旧地形去画透视。
+        RemoteChunkStorage.clear();
+        RemoteTerrainRenderer.reset();
     }
 
     private static void reset() {

@@ -1,0 +1,67 @@
+package com.aeroportal.client;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * 远端区块的调色板位压缩解包。
+ *
+ * <p>这是整条远端渲染链里最容易静默出错的一步：位宽或每 long 个数算错不会抛异常，
+ * 只会把地形解成一片错位的方块。纯函数，不需要 Bootstrap。
+ */
+class RemoteChunkBitsTest {
+
+    @Test
+    void paletteBitWidthMatchesVanillaPacking() {
+        assertEquals(4, RemoteChunkData.bitsFor(1));
+        assertEquals(4, RemoteChunkData.bitsFor(2));
+        assertEquals(4, RemoteChunkData.bitsFor(16));
+        assertEquals(5, RemoteChunkData.bitsFor(17));
+        assertEquals(5, RemoteChunkData.bitsFor(32));
+        assertEquals(6, RemoteChunkData.bitsFor(33));
+        assertEquals(8, RemoteChunkData.bitsFor(256));
+    }
+
+    @Test
+    void unpacksEveryIndexInOrder() {
+        // bits=4 → 每个 long 装 16 个索引，按小端顺序
+        long packed = 0L;
+        for (int i = 0; i < 16; i++) {
+            packed |= ((long) (i & 0x0F)) << (i * 4);
+        }
+        int[] values = RemoteChunkData.unpackIndices(new long[]{packed}, 4, 16);
+        for (int i = 0; i < 16; i++) {
+            assertEquals(i, values[i], "index " + i);
+        }
+    }
+
+    @Test
+    void unpacksAcrossMultipleLongs() {
+        // bits=5 → 每个 long 装 12 个索引（64/5）；第 13 个索引落到第二个 long 的第 0 位
+        long first = 0L;
+        long second = 7L;   // 第二个 long 的第 0 个索引 = 7
+        int[] values = RemoteChunkData.unpackIndices(new long[]{first, second}, 5, 13);
+        assertEquals(0, values[0]);
+        assertEquals(0, values[11]);
+        assertEquals(7, values[12]);
+    }
+
+    @Test
+    void truncatedDataYieldsMissingMarkersInsteadOfGarbage() {
+        int[] values = RemoteChunkData.unpackIndices(new long[]{0L}, 5, 40);
+        assertEquals(0, values[0]);
+        assertEquals(0, values[11]);
+        // 第二个 long 缺失：后面全部标 -1，调用方会退回调色板首项（空气/石头），不会读到垃圾索引
+        assertEquals(-1, values[12]);
+        assertEquals(-1, values[39]);
+    }
+
+    @Test
+    void degenerateInputsAreRejected() {
+        assertArrayEquals(new int[]{-1, -1}, RemoteChunkData.unpackIndices(null, 4, 2));
+        assertArrayEquals(new int[]{-1, -1}, RemoteChunkData.unpackIndices(new long[]{0L}, 0, 2));
+        assertArrayEquals(new int[]{-1, -1}, RemoteChunkData.unpackIndices(new long[]{0L}, 33, 2));
+        assertEquals(0, RemoteChunkData.unpackIndices(new long[]{0L}, 4, 0).length);
+    }
+}

@@ -1,0 +1,121 @@
+package com.aeroportal.client;
+
+import java.util.Map;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.world.level.BlockAndTintGetter;
+import net.minecraft.world.level.ColorResolver;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.FluidState;
+
+/**
+ * 只读的「远端区块视图」：把 {@link RemoteChunkStorage} 里解码后的方块喂给方块渲染器。
+ *
+ * <p>实现 {@link BlockAndTintGetter} 而不是造一个 {@code ClientLevel}：原版
+ * {@code BlockRenderDispatcher#renderBatched} 只要求这个接口，而造 ClientLevel 需要
+ * {@code ClientPacketListener}，并且会让远端区块进入原版的区块/实体/光照系统——正是要避免的污染。
+ *
+ * <p>光照取服务端下发的 SkyLight/BlockLight；缺数据时按天空 15 处理，宁可偏亮也不要整片全黑。
+ * 生物群系染色返回 -1（不着色）：远端区块没有群系数据，返回默认群系颜色会让草地整片偏绿。
+ */
+final class RemoteBlockView implements BlockAndTintGetter {
+
+    private final Map<Long, RemoteChunkData> chunks;
+    private final int minY;
+    private final int maxY;
+
+    RemoteBlockView(Map<Long, RemoteChunkData> chunks, int minY, int maxY) {
+        this.chunks = chunks;
+        this.minY = minY;
+        this.maxY = maxY;
+    }
+
+    private static long key(int chunkX, int chunkZ) {
+        return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
+    }
+
+    @Override
+    public BlockState getBlockState(BlockPos pos) {
+        if (pos.getY() < minY || pos.getY() >= maxY) {
+            return Blocks.AIR.defaultBlockState();
+        }
+        RemoteChunkData chunk = chunks.get(key(pos.getX() >> 4, pos.getZ() >> 4));
+        if (chunk == null) {
+            return Blocks.AIR.defaultBlockState();
+        }
+        return chunk.stateAt(pos.getX() & 15, pos.getY(), pos.getZ() & 15);
+    }
+
+    @Override
+    public FluidState getFluidState(BlockPos pos) {
+        return getBlockState(pos).getFluidState();
+    }
+
+    @Override
+    public BlockEntity getBlockEntity(BlockPos pos) {
+        return null;
+    }
+
+    /**
+     * 方块渲染路径不查询光照引擎（亮度走 {@link #getBrightness}），远端视图也没有真正的光照引擎，
+     * 因此返回 {@code null}；任何调用方都必须先判空。
+     */
+    @Override
+    public net.minecraft.world.level.lighting.LevelLightEngine getLightEngine() {
+        return null;
+    }
+
+    @Override
+    public int getHeight() {
+        return maxY;
+    }
+
+    @Override
+    public int getMinBuildHeight() {
+        return minY;
+    }
+
+    @Override
+    public float getShade(Direction direction, boolean shade) {
+        return shade ? switch (direction) {
+            case DOWN -> 0.5F;
+            case UP -> 1.0F;
+            case NORTH, SOUTH -> 0.8F;
+            case EAST, WEST -> 0.6F;
+        } : 1.0F;
+    }
+
+    @Override
+    public int getBrightness(LightLayer layer, BlockPos pos) {
+        RemoteChunkData chunk = chunks.get(key(pos.getX() >> 4, pos.getZ() >> 4));
+        if (chunk == null) {
+            return layer == LightLayer.SKY ? 15 : 0;
+        }
+        int value = layer == LightLayer.SKY
+                ? chunk.skyLightAt(pos.getX() & 15, pos.getY(), pos.getZ() & 15)
+                : chunk.blockLightAt(pos.getX() & 15, pos.getY(), pos.getZ() & 15);
+        if (value < 0) {
+            return layer == LightLayer.SKY ? 15 : 0;
+        }
+        return value;
+    }
+
+    @Override
+    public int getRawBrightness(BlockPos pos, int amount) {
+        return Math.max(getBrightness(LightLayer.SKY, pos) - amount, getBrightness(LightLayer.BLOCK, pos));
+    }
+
+    @Override
+    public int getBlockTint(BlockPos pos, ColorResolver colorResolver) {
+        return -1;
+    }
+
+    @Override
+    public int getLightEmission(BlockPos pos) {
+        return getBlockState(pos).getLightEmission();
+    }
+
+}

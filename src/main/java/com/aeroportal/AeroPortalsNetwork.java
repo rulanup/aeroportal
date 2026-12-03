@@ -6,6 +6,7 @@ import com.aeroportal.item.PortalConnectorItem;
 import com.aeroportal.item.PortalConnectorState;
 import com.aeroportal.item.PortalPointSelection;
 import com.aeroportal.net.PortalChunkPayload;
+import com.aeroportal.net.PortalChunkUnloadPayload;
 import com.aeroportal.net.PortalConnectorActionPayload;
 import com.aeroportal.net.PortalSelectPointPayload;
 import com.aeroportal.net.PortalSuppressLoadingPayload;
@@ -64,6 +65,10 @@ public final class AeroPortalsNetwork {
                     RemoteChunkStorage.put(payload.dimension(), payload.chunkX(), payload.chunkZ(), payload.data());
                 }));
 
+        registrar.playToClient(PortalChunkUnloadPayload.TYPE, PortalChunkUnloadPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() ->
+                        RemoteChunkStorage.clearRegion(payload.dimension(), payload.centerChunkX(),
+                                payload.centerChunkZ(), payload.radiusChunks())));
         registrar.playToClient(PortalTerrainPayload.TYPE, PortalTerrainPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() -> RemoteTerrainCache.put(payload)));
 

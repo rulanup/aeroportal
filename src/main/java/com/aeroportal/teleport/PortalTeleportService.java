@@ -34,6 +34,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.TicketType;
+import java.util.Comparator;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.entity.Entity;
@@ -182,6 +183,8 @@ public final class PortalTeleportService {
         }
         // 超远门对：玩家站到任一侧门口时预热对侧区块，穿门那一刻才不用同步生成地形。
         PortalChunkWarmer.tick(server, allLinks, links.frameProvider());
+        // 同一时刻把对侧区块流式推给该玩家：客户端视距外的区块原版不会下发，透视就只剩天空。
+        PortalViewStreamer.tick(server, allLinks, links.frameProvider());
         // 先收集本 tick 所有合法候选，再按射线参数 t 取"最先碰到的那一扇门"。
         // 掉帧后 prev->curr 可能是一条从入口门 A 前拉到出口门 B 附近的长弦，会同时与 A、B 相交；
         // 若按遍历顺序先碰到 B，就会执行 B -> A 的逆向变换，把实体甩到 A 后方一个门间距处。
@@ -202,6 +205,7 @@ public final class PortalTeleportService {
     @SubscribeEvent
     public void onServerStopping(net.neoforged.neoforge.event.server.ServerStoppingEvent event) {
         PortalChunkWarmer.releaseAll(event.getServer());
+        PortalViewStreamer.reset();
     }
 
     @SubscribeEvent
@@ -772,9 +776,21 @@ public final class PortalTeleportService {
      *
      * @return 加载后该位置是否真的可用；失败（超界/生成异常）返回 {@code false}，调用方按不可放置处理
      */
+    /**
+     * 落点加载票据的有效期（tick）。
+     *
+     * <p>用有界自定义票据而不是 {@code TicketType.PORTAL}（300 tick）：停服时
+     * {@code MinecraftServer#stopServer} 会一直循环到 {@code distanceManager.hasTickets()} 为假，
+     * 300 tick 的票据会把停服拖长十几秒。落地之后玩家的区块跟踪票据会接管，60 tick 足够。
+     */
+    private static final int PLACEMENT_TICKET_TICKS = 60;
+    private static final TicketType<BlockPos> PLACEMENT_TICKET =
+            TicketType.create("aeroportal_portal_placement", Comparator.comparingLong(BlockPos::asLong),
+                    PLACEMENT_TICKET_TICKS);
+
     public static boolean ensureChunkForPlacement(ServerLevel level,BlockPos cell) {
         ChunkPos chunk=new ChunkPos(cell);
-        level.getChunkSource().addRegionTicket(TicketType.PORTAL,chunk,2,cell);
+        level.getChunkSource().addRegionTicket(PLACEMENT_TICKET,chunk,2,cell);
         try {
             level.getChunk(chunk.x,chunk.z,net.minecraft.world.level.chunk.status.ChunkStatus.FULL,true);
         } catch(RuntimeException failure) {

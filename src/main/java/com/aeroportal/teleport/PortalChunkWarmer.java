@@ -50,9 +50,27 @@ public final class PortalChunkWarmer {
     /** 票据覆盖半径（区块）：2 → 以对侧门所在区块为中心的 5×5。 */
     public static final int TICKET_RADIUS = 2;
 
-    /** 两参 {@code create} 的 timeout 为 0，即永不过期；释放只能靠 {@link #releaseAll}。 */
+    /**
+     * 预热票据的有效期（tick）。
+     *
+     * <p><b>不能是 0（永不过期）：</b>{@code MinecraftServer#stopServer} 在存世界前有一个
+     * {@code while (...hasWork())} 循环，而 {@code ChunkMap#hasWork()} 包含
+     * {@code distanceManager.hasTickets()}；{@code removeTicketsOnClosing()} 只清
+     * UNKNOWN/POST_TELEPORT。于是"永不过期"的票据会让停服循环永远转下去（实测挂死 20 分钟）。
+     * 这里给一个有界有效期，由 {@link #REFRESH_INTERVAL_TICKS} 定期续期。
+     */
+    static final int TICKET_TIMEOUT_TICKS = 60;
+
+    /** 续期间隔：必须明显小于 {@link #TICKET_TIMEOUT_TICKS}，留出掉帧余量。 */
+    static final int REFRESH_INTERVAL_TICKS = 20;
+
+    // 三参 create 的第三个参数是 timeout（tick），不是等级：等级由 addRegionTicket 的 distance 决定。
     private static final TicketType<ChunkPos> WARM =
-            TicketType.create("aeroportal_portal_warm", Comparator.comparingLong(ChunkPos::toLong));
+            TicketType.create("aeroportal_portal_warm", Comparator.comparingLong(ChunkPos::toLong),
+                    TICKET_TIMEOUT_TICKS);
+
+    /** 上次续期的 tick；-1 表示还没续过。 */
+    private static long lastRefreshTick = Long.MIN_VALUE;
 
     private record Key(ResourceKey<Level> dimension, ChunkPos chunk) {
     }
@@ -86,16 +104,25 @@ public final class PortalChunkWarmer {
             release(server, held);
             HELD.remove(held);
         }
+        long now = server.overworld().getGameTime();
+        boolean refresh = now - lastRefreshTick >= REFRESH_INTERVAL_TICKS;
+        if (refresh) {
+            lastRefreshTick = now;
+        }
         for (Key wanted : desired) {
-            if (HELD.contains(wanted)) {
-                continue;
-            }
             ServerLevel level = server.getLevel(wanted.dimension());
             if (level == null) {
                 continue;
             }
-            level.getChunkSource().addRegionTicket(WARM, wanted.chunk(), TICKET_RADIUS, wanted.chunk());
-            HELD.add(wanted);
+            if (!HELD.contains(wanted)) {
+                level.getChunkSource().addRegionTicket(WARM, wanted.chunk(), TICKET_RADIUS, wanted.chunk());
+                HELD.add(wanted);
+            } else if (refresh) {
+                // 先移除再加回：addTicket 对同一 (类型, 等级, key) 不会刷新 createdTick，
+                // 只 add 的话票据会在 60 tick 后自己过期，玩家还站在门口区块却已卸载。
+                level.getChunkSource().removeRegionTicket(WARM, wanted.chunk(), TICKET_RADIUS, wanted.chunk());
+                level.getChunkSource().addRegionTicket(WARM, wanted.chunk(), TICKET_RADIUS, wanted.chunk());
+            }
         }
     }
 

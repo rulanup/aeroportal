@@ -8,6 +8,9 @@ import com.aeroportal.net.PortalPredictTeleportPayload;
 import com.aeroportal.net.PortalPredictSweepPayload;
 import com.aeroportal.net.PortalPredictionResultPayload;
 import com.aeroportal.mixin.ServerGamePacketListenerAccessor;
+import com.aeroportal.client.RemoteChunkData;
+import com.aeroportal.net.PortalChunkPayload;
+import com.aeroportal.net.PortalChunkUnloadPayload;
 import com.aeroportal.teleport.PortalChunkWarmer;
 import com.aeroportal.teleport.PortalPredictionHandshake;
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -1105,6 +1108,7 @@ public class PortalTeleportGameTest {
     private static final int FAR_PLACEMENT_DISTANCE = 20000;
     private static final int FAR_WARM_DISTANCE = 21000;
     private static final int FAR_PAIR_DISTANCE = 22000;
+    private static final int FAR_STREAM_DISTANCE = 2500;
 
     /**
      * 落点校验必须按需加载目标区块，而不是「没加载就直接判失败」。
@@ -1190,6 +1194,52 @@ public class PortalTeleportGameTest {
             } finally {
                 f.close();
             }
+        });
+    }
+
+    /**
+     * 超远门对（2500 格，出口远超客户端视距）的远端区块流式同步与释放。
+     *
+     * <p>修复前：服务端只在建门时按订阅包发一次半径 8 的区块，玩家走到门口没有任何推送，
+     * 客户端那片区块始终为空——离屏通道只能画到天空，就是"透过门看过去什么都没有"。
+     *
+     * <p>这条同时验证了<b>编码→解码</b>闭环：把服务端真实写出的区块 NBT 交给客户端解码器，
+     * 必须能解出非空区段，否则渲染层拿到的仍是一片空气。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 240, batch = "far")
+    public static void testFarPairStreamsRemoteChunksAndReleasesOnUnlink(GameTestHelper helper) {
+        PredictionFixture f = predictionFixture(helper, 0.3, 0.0, FAR_STREAM_DISTANCE, 0.0);
+        ServerLevel level = f.player().serverLevel();
+        PortalGeometry dst = f.link().b().resolve(f.links().frameProvider());
+        ChunkPos exitChunk = new ChunkPos(BlockPos.containing(dst.origin().x, dst.origin().y, dst.origin().z));
+        helper.runAfterDelay(20, () -> {
+            try {
+                List<PortalChunkPayload> streamed = f.connection().payloadsOf(PortalChunkPayload.class);
+                helper.assertTrue(!streamed.isEmpty(),
+                        "no remote chunk was streamed to the player standing at the entrance");
+                helper.assertTrue(streamed.stream().anyMatch(chunk ->
+                                chunk.chunkX() == exitChunk.x && chunk.chunkZ() == exitChunk.z),
+                        "streamed region does not include the exit chunk " + exitChunk);
+                PortalChunkPayload sample = streamed.get(0);
+                RemoteChunkData decoded = RemoteChunkData.decode(sample.chunkX(), sample.chunkZ(), sample.data());
+                helper.assertTrue(decoded.populatedSections() > 0,
+                        "streamed chunk NBT decoded into zero sections (client would render air)");
+                helper.assertTrue(level.hasChunkAt(BlockPos.containing(dst.origin().x, dst.origin().y, dst.origin().z)),
+                        "exit chunk was not loaded on the server while streaming");
+            } catch (RuntimeException | Error failure) {
+                f.close();
+                throw failure;
+            }
+            f.links().removePair(f.link().id());
+            helper.runAfterDelay(4, () -> {
+                try {
+                    helper.assertTrue(!f.connection().payloadsOf(PortalChunkUnloadPayload.class).isEmpty(),
+                            "unlinking the pair did not release the remote chunk cache");
+                    helper.succeed();
+                } finally {
+                    f.close();
+                }
+            });
         });
     }
 
@@ -1635,6 +1685,18 @@ public class PortalTeleportGameTest {
 
         private long positionResets() {
             return packets.stream().filter(ClientboundPlayerPositionPacket.class::isInstance).count();
+        }
+
+        /** 取本连接上实际发出的自定义负载（NeoForge 会把它包成 ClientboundCustomPayloadPacket）。 */
+        private <T> List<T> payloadsOf(Class<T> type) {
+            List<T> out = new ArrayList<>();
+            for (Packet<?> packet : packets) {
+                if (packet instanceof net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket custom
+                        && type.isInstance(custom.payload())) {
+                    out.add(type.cast(custom.payload()));
+                }
+            }
+            return out;
         }
 
         private ClientboundPlayerPositionPacket lastPositionPacket() {

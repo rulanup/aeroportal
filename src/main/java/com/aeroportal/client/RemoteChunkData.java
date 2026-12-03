@@ -1,0 +1,217 @@
+package com.aeroportal.client;
+
+import java.util.List;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.LongArrayTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Property;
+
+/**
+ * 远端区块的方块与光照快照：由服务端下发的区块 NBT 解出，<b>不进入 ClientChunkCache</b>。
+ *
+ * <p>为什么自己解而不是 {@code ChunkSerializer.read}：后者要一个真实的 {@code Level} 与
+ * {@code PoiManager}，而这条链路恰恰是在"客户端没有那个维度的 ClientLevel"时才需要。
+ * 这里只认区块 NBT 里真正用到的三块：{@code sections[].block_states}（调色板 + 位压缩索引）、
+ * {@code SkyLight}、{@code BlockLight}，不构造 LevelChunk，也不改动原版区块表。
+ *
+ * <p>调色板条目是 {@code {Name, Properties}}；索引位宽 {@code max(4, ceil(log2(palette)))}
+ * 由写入端决定，必须按同一公式解包，否则整片地形会错位成噪点。
+ */
+public final class RemoteChunkData {
+
+    /** 1.21 主世界高度范围 -64..319，共 24 个 16 格区段。 */
+    public static final int SECTION_COUNT = 24;
+    public static final int MIN_SECTION_Y = -4;
+    private static final int BLOCKS_PER_SECTION = 4096;
+    private static final int LIGHT_VALUES = 2048;
+
+    private final int chunkX;
+    private final int chunkZ;
+    private final BlockState[][] sections = new BlockState[SECTION_COUNT][];
+    private final byte[][] skyLight = new byte[SECTION_COUNT][];
+    private final byte[][] blockLight = new byte[SECTION_COUNT][];
+    private final boolean[] present = new boolean[SECTION_COUNT];
+
+    private RemoteChunkData(int chunkX, int chunkZ) {
+        this.chunkX = chunkX;
+        this.chunkZ = chunkZ;
+    }
+
+    public int chunkX() {
+        return chunkX;
+    }
+
+    public int chunkZ() {
+        return chunkZ;
+    }
+
+    public static RemoteChunkData decode(int chunkX, int chunkZ, CompoundTag tag) {
+        RemoteChunkData data = new RemoteChunkData(chunkX, chunkZ);
+        ListTag sectionsTag = tag.getList("sections", Tag.TAG_COMPOUND);
+        for (int i = 0; i < sectionsTag.size(); i++) {
+            CompoundTag section = sectionsTag.getCompound(i);
+            int index = section.getByte("Y") - MIN_SECTION_Y;
+            if (index < 0 || index >= SECTION_COUNT) {
+                continue;
+            }
+            data.present[index] = true;
+            data.sections[index] = decodeStates(section.getCompound("block_states"));
+            data.skyLight[index] = section.contains("SkyLight", Tag.TAG_BYTE_ARRAY)
+                    ? section.getByteArray("SkyLight") : null;
+            data.blockLight[index] = section.contains("BlockLight", Tag.TAG_BYTE_ARRAY)
+                    ? section.getByteArray("BlockLight") : null;
+        }
+        return data;
+    }
+
+    private static BlockState[] decodeStates(CompoundTag blockStates) {
+        BlockState[] states = new BlockState[BLOCKS_PER_SECTION];
+        ListTag paletteTag = blockStates.getList("palette", Tag.TAG_COMPOUND);
+        if (paletteTag.isEmpty()) {
+            return states;
+        }
+        BlockState[] palette = new BlockState[paletteTag.size()];
+        for (int i = 0; i < paletteTag.size(); i++) {
+            palette[i] = resolveState(paletteTag.getCompound(i));
+        }
+        if (blockStates.contains("data", Tag.TAG_LONG_ARRAY)) {
+            long[] packed = ((LongArrayTag) blockStates.get("data")).getAsLongArray();
+            int bits = bitsFor(palette.length);
+            int[] indices = unpackIndices(packed, bits, BLOCKS_PER_SECTION);
+            for (int i = 0; i < BLOCKS_PER_SECTION; i++) {
+                int paletteIndex = indices[i];
+                states[i] = paletteIndex >= 0 && paletteIndex < palette.length ? palette[paletteIndex] : palette[0];
+            }
+        } else {
+            // 单一调色板（整段同一种方块）时写入端不写 data
+            java.util.Arrays.fill(states, palette[0]);
+        }
+        return states;
+    }
+
+    /** 调色板索引位宽：写入端用 {@code max(4, ceil(log2(size)))}，解包必须用同一公式。 */
+    static int bitsFor(int paletteSize) {
+        if (paletteSize <= 1) {
+            return 4;
+        }
+        return Math.max(4, 32 - Integer.numberOfLeadingZeros(paletteSize - 1));
+    }
+
+    /**
+     * 位压缩调色板索引解包（纯函数，可单测）。
+     *
+     * <p>每个 long 按小端顺序装 {@code 64/bits} 个索引，跨 long 的索引不会出现——
+     * 这是原版 {@code PalettedContainer} 的打包约定，算错位宽或每 long 个数就会整片错位。
+     *
+     * @return 长度 {@code count} 的索引数组；越界（损坏包）位置填 -1
+     */
+    static int[] unpackIndices(long[] packed, int bits, int count) {
+        int[] out = new int[count];
+        java.util.Arrays.fill(out, -1);
+        if (packed == null || bits <= 0 || bits > 32 || count <= 0) {
+            return out;
+        }
+        int perLong = 64 / bits;
+        long mask = (1L << bits) - 1L;
+        for (int i = 0; i < count; i++) {
+            int longIndex = i / perLong;
+            if (longIndex >= packed.length) {
+                break;
+            }
+            int shift = (i % perLong) * bits;
+            out[i] = (int) ((packed[longIndex] >>> shift) & mask);
+        }
+        return out;
+    }
+
+    private static BlockState resolveState(CompoundTag entry) {
+        ResourceLocation id = ResourceLocation.tryParse(entry.getString("Name"));
+        Block block = id == null ? null : BuiltInRegistries.BLOCK.get(id);
+        BlockState state = block == null ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
+                : block.defaultBlockState();
+        CompoundTag properties = entry.getCompound("Properties");
+        if (!properties.isEmpty()) {
+            for (String key : properties.getAllKeys()) {
+                state = withProperty(state, key, properties.getString(key));
+            }
+        }
+        return state;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static BlockState withProperty(BlockState state, String key, String value) {
+        Property<?> property = state.getBlock().getStateDefinition().getProperty(key);
+        if (property == null) {
+            return state;
+        }
+        // 属性值是 NBT 里的字符串，只能按属性自身的解析器还原；泛型在这里被擦除，
+        // 用 raw 调用再交给 applyValue 做类型安全的单次转换。
+        return applyValue(state, (Property) property, value);
+    }
+
+    private static <T extends Comparable<T>> BlockState applyValue(BlockState state, Property<T> property,
+                                                                   String value) {
+        return property.getValue(value).map(parsed -> state.setValue(property, parsed)).orElse(state);
+    }
+
+    /** 局部坐标（0..15）取方块；区块外或区段缺失返回空气。 */
+    public BlockState stateAt(int localX, int y, int localZ) {
+        int index = (y >> 4) - MIN_SECTION_Y;
+        if (index < 0 || index >= SECTION_COUNT || sections[index] == null) {
+            return net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+        }
+        if ((localX | localZ) < 0 || localX > 15 || localZ > 15) {
+            return net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+        }
+        int i = ((y & 15) << 8) | (localZ << 4) | localX;
+        BlockState state = sections[index][i];
+        return state == null ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState() : state;
+    }
+
+    /** 该区段是否真的收到过（用来区分"空区块"和"没数据"）。 */
+    public boolean hasSection(int y) {
+        int index = (y >> 4) - MIN_SECTION_Y;
+        return index >= 0 && index < SECTION_COUNT && present[index];
+    }
+
+    public int skyLightAt(int localX, int y, int localZ) {
+        return nibble(skyLight, localX, y, localZ);
+    }
+
+    public int blockLightAt(int localX, int y, int localZ) {
+        return nibble(blockLight, localX, y, localZ);
+    }
+
+    private int nibble(byte[][] arrays, int localX, int y, int localZ) {
+        int index = (y >> 4) - MIN_SECTION_Y;
+        if (index < 0 || index >= SECTION_COUNT || arrays[index] == null || arrays[index].length < LIGHT_VALUES) {
+            return -1;
+        }
+        if ((localX | localZ) < 0 || localX > 15 || localZ > 15) {
+            return -1;
+        }
+        int i = ((y & 15) << 8) | (localZ << 4) | localX;
+        int value = arrays[index][i >> 1];
+        return (i & 1) == 0 ? value & 0x0F : (value >> 4) & 0x0F;
+    }
+
+    /** 供诊断/测试用：解出的非空区段数量。 */
+    public int populatedSections() {
+        int count = 0;
+        for (boolean value : present) {
+            if (value) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    static List<Long> debugPack(long[] values) {
+        return java.util.Arrays.stream(values).boxed().toList();
+    }
+}
