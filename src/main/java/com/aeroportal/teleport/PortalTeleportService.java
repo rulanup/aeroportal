@@ -76,9 +76,33 @@ public final class PortalTeleportService {
     private record Sample(Vector3d position, long tick) {
     }
 
+    private static boolean teleportDebugEnabled() {
+        return Boolean.getBoolean("aeroportal.teleportDebug");
+    }
+
     /** 动态门姿态与实体位置必须来自相邻服务端 tick，避免 t-2 位置配 t-1 姿态。 */
     static boolean isSampleContinuous(long previousTick, long currentTick) {
         return currentTick - previousTick == 1L;
+    }
+
+    /**
+     * 门平面容差（格）。
+     *
+     * <p>{@link PortalCrossingDetector} 刻意把 {@code d == 0} 判为"不是跨越"（避免贴面抖动反复触发），
+     * 这个约定只有在"已存样本永远不在平面上"时才自洽。一旦把平面点存成新样本，
+     * 下一 tick 的 {@code d0} 仍是 0，跨面事件会被永久吞掉——实体看起来径直穿过了门却没有任何反应。
+     */
+    static final double SAMPLE_PLANE_EPSILON = 1.0e-7;
+
+    /**
+     * 当前采样是否应保留上一个非零侧样本。
+     *
+     * <p>判据：当前点恰好落在门平面上、而上一样本明显在某一侧。此时不覆盖样本、只刷新 tick，
+     * 于是下一 tick 仍从"已知的哪一侧"出发做跨面判定，既不会丢事件，也不会把平面点本身当成跨越。
+     */
+    static boolean shouldKeepPreviousSample(double previousDistance, double currentDistance) {
+        return Math.abs(currentDistance) <= SAMPLE_PLANE_EPSILON
+                && Math.abs(previousDistance) > SAMPLE_PLANE_EPSILON;
     }
 
     /**
@@ -218,11 +242,41 @@ public final class PortalTeleportService {
             // 防乒乓冷却与出口滞回锁定：未过冷却期或尚未脱离刚穿出的门角滞回区前，清除采样不触发反向穿越
             if (cooldown.isOnCooldown(entity.getUUID(), now)
                     || cooldown.isBlockedByExitHysteresis(entity.getUUID(), geometry, current, now)) {
+                if (teleportDebugEnabled() && entity instanceof LivingEntity) {
+                    AeroPortals.LOGGER.info("[teleport-debug] clear entity={} link={} sideA={} tick={} local={} cooldown={}",
+                            entity.getUUID(), link.id(), sideA, now, geometry.toLocal(current),
+                            cooldown.isOnCooldown(entity.getUUID(), now));
+                }
                 clearSamplesFor(entity.getUUID());
                 continue;
             }
             SampleKey sampleKey = new SampleKey(entity.getUUID(), link.id(), sideA);
-            Sample previous = samples.put(sampleKey, new Sample(current, now));
+            Sample previous = samples.get(sampleKey);
+            if (previous != null && isSampleContinuous(previous.tick(), now)
+                    && shouldKeepPreviousSample(geometry.signedDistance(previous.position()),
+                            geometry.signedDistance(current))) {
+                // 恰好压在门平面上的一 tick 不是跨越事件：保留上一个非零侧位置、只刷新 tick。
+                // 若把平面点存成新样本，下一 tick 的 d0 仍是 0，跨面会被永久吞掉。
+                samples.put(sampleKey, new Sample(previous.position(), now));
+                continue;
+            }
+            previous = samples.put(sampleKey, new Sample(current, now));
+            if (teleportDebugEnabled() && entity instanceof LivingEntity && previous == null) {
+                AeroPortals.LOGGER.info("[teleport-debug] first entity={} link={} sideA={} tick={} local={}",
+                        entity.getUUID(), link.id(), sideA, now, geometry.toLocal(current));
+            }
+            if (teleportDebugEnabled() && entity instanceof LivingEntity && previous != null) {
+                Vector3d local0 = geometry.toLocal(previous.position());
+                Vector3d local1 = geometry.toLocal(current);
+                AeroPortals.LOGGER.info("[teleport-debug] entity={} link={} sideA={} tick={} prevTick={} "
+                                + "d0={} d1={} u0={} v0={} u1={} v1={} width={} height={} "
+                                + "cooldown={} hysteresis={}",
+                        entity.getUUID(), link.id(), sideA, now, previous.tick(),
+                        local0.z, local1.z, local0.x, local0.y, local1.x, local1.y,
+                        geometry.width(), geometry.height(),
+                        cooldown.isOnCooldown(entity.getUUID(), now),
+                        cooldown.isBlockedByExitHysteresis(entity.getUUID(), geometry, current, now));
+            }
             if (previous == null || !isSampleContinuous(previous.tick(), now)) {
                 // 只允许相邻 tick 配对，确保位置样本与上一帧门姿态处于同一时间差。
                 continue;

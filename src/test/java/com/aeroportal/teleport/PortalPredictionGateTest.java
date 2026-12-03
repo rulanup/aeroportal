@@ -65,4 +65,19 @@ class PortalPredictionGateTest {
         assertFalse(PortalTeleportService.isSampleContinuous(10L, 12L));
         assertFalse(PortalTeleportService.isSampleContinuous(12L, 10L));
     }
+
+    @Test
+    void planeSampleKeepsTheLastOffPlaneSideSoTheFollowingCrossingIsNotLost() {
+        // 恰好压在门平面上的一 tick 不是跨越（PortalCrossingDetector 用 d0*d1 >= 0 拒绝），
+        // 但它也**不能**被存成新样本：那样下一 tick 的 d0 仍是 0，跨面事件被永久吞掉，
+        // 实体看起来径直穿过了门却没有任何反应。所以要保留上一个非零侧位置、只刷新 tick。
+        assertTrue(PortalTeleportService.shouldKeepPreviousSample(0.32, 0.0));
+        assertTrue(PortalTeleportService.shouldKeepPreviousSample(-0.18, 1.0e-9));
+
+        // 真正的过面（两侧都有明显距离）交给检测器判定，不在这里吞掉。
+        assertFalse(PortalTeleportService.shouldKeepPreviousSample(0.32, -0.18));
+        // 上一 tick 本来就在平面上时没有"哪一侧"可保留，只能按普通采样处理。
+        assertFalse(PortalTeleportService.shouldKeepPreviousSample(0.0, -0.5));
+        assertFalse(PortalTeleportService.shouldKeepPreviousSample(0.0, 0.0));
+    }
 }

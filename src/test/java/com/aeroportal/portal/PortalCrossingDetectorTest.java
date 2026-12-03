@@ -60,6 +60,20 @@ class PortalCrossingDetectorTest {
     }
 
     @Test
+    void exactPlaneSampleDoesNotLoseTheFollowingReverseCrossing() {
+        PortalGeometry g = new PortalGeometry(new Vector3d(6_491_500, -59, -10_756_986),
+                new Vector3d(-1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        Vector3d onPlane = g.fromLocal(new Vector3d(1.0, 1.0, 0.0));
+        Vector3d backSide = g.fromLocal(new Vector3d(1.0, 1.0, -0.5));
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(g, onPlane, backSide).isEmpty());
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(g,
+                g.fromLocal(new Vector3d(1.0, 1.0, 0.5)), backSide).isPresent());
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(g,
+                g.fromLocal(new Vector3d(1.0, 1.0, -0.4)),
+                g.fromLocal(new Vector3d(1.0, 1.0, 0.1)), 0.6, 1.95).isPresent());
+    }
+
+    @Test
     void sideFrameMicroWobbleDoesNotCountAsAnApertureCrossing() {
         // 轨迹只在左门柱安全带内横向微晃；中心线虽过面，实体碰撞箱仍会擦柱，必须拒绝。
         assertTrue(PortalCrossingDetector.detectApertureCrossing(
