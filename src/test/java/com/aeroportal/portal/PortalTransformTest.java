@@ -101,4 +101,38 @@ class PortalTransformTest {
         assertEquals(1.0, deepLocal.x, 1e-9);
         assertEquals(0.6, deepLocal.z, 1e-9);
     }
+
+    @Test
+    void testMapExitPositionInsetsPlayerCollisionBoxInsidePortalBounds() {
+        PortalGeometry a = unit();
+        PortalGeometry b = new PortalGeometry(
+                new Vector3d(10, 0, 0), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 2.0);
+        double playerWidth = 0.6;
+        double playerHeight = 1.8;
+
+        // 1) 从 A 门靠近右框穿过，原始镜像在 B 门落在 u'=0.08（距离左柱体仅 0.08 < 玩家半宽 0.30）：
+        // 若直接落地会半嵌进左柱体被原版碰撞挤出门外；传实体尺寸后必须安全内缩至 u' >= 0.32
+        Vector3d nearRimSource = a.fromLocal(new Vector3d(1.92, 0.0, -0.05));
+        Vector3d insetLeftLocal = b.toLocal(PortalTransform.mapExitPosition(
+                a, b, nearRimSource, 1.0, PortalTransform.DEFAULT_EXIT_CLEARANCE, playerWidth, playerHeight));
+        assertTrue(insetLeftLocal.x >= PortalTransform.DEFAULT_EXIT_HORIZONTAL_MARGIN - 1e-9,
+                "左侧边缘穿门中心必须安全内缩至 >= 0.32，实测 " + insetLeftLocal.x);
+        assertEquals(0.32, insetLeftLocal.x, 1e-9);
+        assertTrue(insetLeftLocal.x - playerWidth * 0.5 > 0.0, "玩家碰撞箱左边界必须完全在门洞内");
+
+        // 2) 对称侧 u'=1.92 同样必须内缩到 <= width - 0.32 = 1.68，且竖直方向受 height - 1.8 = 0.20 保护
+        Vector3d highNearRightSource = a.fromLocal(new Vector3d(0.08, 0.9, -0.05));
+        Vector3d insetRightLocal = b.toLocal(PortalTransform.mapExitPosition(
+                a, b, highNearRightSource, 1.0, PortalTransform.DEFAULT_EXIT_CLEARANCE, playerWidth, playerHeight));
+        assertEquals(1.68, insetRightLocal.x, 1e-9);
+        assertTrue(insetRightLocal.x + playerWidth * 0.5 < b.width(), "玩家碰撞箱右边界必须完全在门洞内");
+        assertEquals(0.20, insetRightLocal.y, 1e-9, "顶部门楣安全内缩后头顶不超过高度");
+
+        // 3) 门洞窄于 2 * marginU（例如宽 0.50 < 0.64）时退回居中到 width * 0.5
+        PortalGeometry narrow = new PortalGeometry(
+                new Vector3d(20, 0, 0), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 0.5, 2.5);
+        Vector3d centeredLocal = narrow.toLocal(PortalTransform.mapExitPosition(
+                a, narrow, nearRimSource, 1.0, PortalTransform.DEFAULT_EXIT_CLEARANCE, playerWidth, playerHeight));
+        assertEquals(0.25, centeredLocal.x, 1e-9);
+    }
 }

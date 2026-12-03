@@ -61,6 +61,11 @@ public final class PortalCrossingDetector {
     public static final double MIN_CROSSING_NORMAL_RATIO = 0.10;
     public static final double APERTURE_SIDE_MARGIN = 1.0e-4;
     public static final double GRAZE_START_OUTSIDE_TOLERANCE = 0.02;
+    /** 贴面碰撞微抖阈值（格）：起点和终点距门平面均不足 1mm 视作方块碰撞数值抖动而非主动跨面。 */
+    public static final double MIN_SURFACE_JITTER_DEPTH = 1.0e-3;
+    /** 贴框侧柱安全半宽（格）：距左右边框不足玩家半宽（0.30 格）时，纯/高横向比例蹭框滑动严禁触发穿门。 */
+    public static final double RIM_GRAZE_HALF_WIDTH = 0.30;
+    public static final double MIN_RIM_CROSSING_NORMAL_RATIO = 0.25;
 
     private PortalCrossingDetector() {
     }
@@ -230,8 +235,13 @@ public final class PortalCrossingDetector {
         Vector3d local0 = portal.toLocal(previous);
         Vector3d local1 = portal.toLocal(current);
         double dd = Math.abs(local1.z - local0.z);
+        double du = Math.abs(local1.x - local0.x);
         double transverse = Math.hypot(local1.x - local0.x, local1.y - local0.y);
         if (!(dd > 0.0)) {
+            return Optional.empty();
+        }
+        if (Math.abs(local0.z) < MIN_SURFACE_JITTER_DEPTH
+                && Math.abs(local1.z) < MIN_SURFACE_JITTER_DEPTH) {
             return Optional.empty();
         }
         if (transverse > MIN_LATERAL_GUARD_TRANSVERSE
@@ -239,8 +249,14 @@ public final class PortalCrossingDetector {
                 && dd < MIN_CROSSING_NORMAL_RATIO * transverse) {
             return Optional.empty();
         }
+        double hitU = base.get().local().x;
+        double rimDistance = Math.min(hitU, portal.width() - hitU);
+        if (rimDistance < RIM_GRAZE_HALF_WIDTH
+                && du > MIN_LATERAL_GUARD_TRANSVERSE
+                && dd < MIN_RIM_CROSSING_NORMAL_RATIO * du) {
+            return Optional.empty();
+        }
         if (dd < MAX_GRAZE_NORMAL_DELTA) {
-            double hitU = base.get().local().x;
             if (hitU <= APERTURE_SIDE_MARGIN || hitU >= portal.width() - APERTURE_SIDE_MARGIN) {
                 return Optional.empty();
             }

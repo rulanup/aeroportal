@@ -262,7 +262,8 @@ public final class ClientPortalTeleportPrediction {
                 new Vector3d(delta.x, delta.y, delta.z));
         double exitSign = PortalTransform.exitSign(src, dst, feet, velocity);
         Vector3d newFeet = PortalTransform.mapExitPosition(
-                src, dst, feet, exitSign, PortalTransform.DEFAULT_EXIT_CLEARANCE);
+                src, dst, feet, exitSign, PortalTransform.DEFAULT_EXIT_CLEARANCE,
+                player.getBbWidth(), player.getBbHeight());
         Vector3d rawMappedFeet = PortalTransform.mapPosition(src, dst, feet);
         Vector3d clearanceShift = new Vector3d(newFeet).sub(rawMappedFeet);
         Vector3d newPreviousFeet = PortalTransform.mapPosition(src, dst, lastFeet).add(clearanceShift);

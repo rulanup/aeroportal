@@ -18,6 +18,12 @@ public final class PortalTransform {
      */
     public static final double DEFAULT_EXIT_CLEARANCE = 0.28;
 
+    /** 默认水平半宽安全内缩（格）：普通玩家宽 0.6 格，半宽 0.30 + 0.02 碰撞余量 = 0.32 格，防止落点碰撞箱嵌进门柱被挤出门外。 */
+    public static final double DEFAULT_EXIT_HORIZONTAL_MARGIN = 0.32;
+
+    /** 实体碰撞箱半宽之外额外保留的防嵌墙安全间隙（格）。 */
+    public static final double ENTITY_COLLISION_SKIN = 0.02;
+
     private PortalTransform() {
     }
 
@@ -69,15 +75,25 @@ public final class PortalTransform {
     /**
      * 传送专用安全落点映射（不改变渲染链 {@link #mapPosition} 的严格刚体语义）：
      * <ul>
-     *   <li>将横向/纵向坐标严格钳制在目标门洞有效内孔 {@code [0, width] × [0, height]}（消除“里→外”拐角甩出）；</li>
+     *   <li>当传入实体宽高尺寸时，将横向坐标按 {@code max(0.32, bbWidth * 0.5 + 0.02)} 安全内缩到
+     *       {@code [marginU, width - marginU]}（门洞窄于 {@code 2 * marginU} 时居中到 {@code width * 0.5}），
+     *       并将纵向脚位钳制到 {@code [0, height - marginV]}，彻底避免边缘穿门后碰撞箱嵌进门框被挤出门外；</li>
      *   <li>沿出口穿过方向推离门平面至少 {@code exitClearance} 格（避免刚过门就因碰撞抖动触发二次反穿）。</li>
      * </ul>
      */
     public static Vector3d mapExitPosition(PortalGeometry src, PortalGeometry dst, Vector3d sourcePos,
-                                           double fallbackExitSign, double exitClearance) {
+                                           double fallbackExitSign, double exitClearance,
+                                           double entityWidth, double entityHeight) {
         Vector3d local = src.toLocal(sourcePos);
-        double u = Math.max(0.0, Math.min(dst.width(), dst.width() - local.x));
-        double v = Math.max(0.0, Math.min(dst.height(), local.y));
+        double marginU = safeHorizontalMargin(entityWidth);
+        double marginV = entityHeight > 0.0 && Double.isFinite(entityHeight)
+                ? Math.min(dst.height(), entityHeight)
+                : 0.0;
+        double u = marginU * 2.0 >= dst.width()
+                ? dst.width() * 0.5
+                : Math.max(marginU, Math.min(dst.width() - marginU, dst.width() - local.x));
+        double maxV = Math.max(0.0, dst.height() - marginV);
+        double v = Math.max(0.0, Math.min(maxV, local.y));
         double mappedD = -local.z;
         double clearance = Math.max(0.0, exitClearance);
         double sign = Math.abs(mappedD) > 1.0e-9
@@ -87,8 +103,21 @@ public final class PortalTransform {
         return dst.fromLocal(new Vector3d(u, v, d));
     }
 
+    public static Vector3d mapExitPosition(PortalGeometry src, PortalGeometry dst, Vector3d sourcePos,
+                                           double fallbackExitSign, double exitClearance) {
+        return mapExitPosition(src, dst, sourcePos, fallbackExitSign, exitClearance, 0.0, 0.0);
+    }
+
     public static Vector3d mapExitPosition(PortalGeometry src, PortalGeometry dst, Vector3d sourcePos) {
-        return mapExitPosition(src, dst, sourcePos, 1.0, DEFAULT_EXIT_CLEARANCE);
+        return mapExitPosition(src, dst, sourcePos, 1.0, DEFAULT_EXIT_CLEARANCE, 0.0, 0.0);
+    }
+
+    /** 根据实体碰撞箱宽度计算出口水平边界安全内缩（格）。 */
+    public static double safeHorizontalMargin(double entityWidth) {
+        if (!(entityWidth > 0.0) || !Double.isFinite(entityWidth)) {
+            return 0.0;
+        }
+        return Math.max(DEFAULT_EXIT_HORIZONTAL_MARGIN, entityWidth * 0.5 + ENTITY_COLLISION_SKIN);
     }
 
     /**

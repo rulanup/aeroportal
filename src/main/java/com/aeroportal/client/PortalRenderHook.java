@@ -976,9 +976,15 @@ public final class PortalRenderHook {
             ghost.setOldPosAndRot();
 
             float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);
-            // 还原真实相机时直接按玩家视角模式取 detached/mirrored 语义，避免嵌套重入期间被 CameraMixin 污染
+            // 还原真实相机时直接按玩家视角模式取 detached/mirrored 语义，避免嵌套重入期间被 CameraMixin 污染；
+            // 若当前已是嵌套层（!isOuterDepth），则必须保存并在 finally 还原父层的虚拟相机姿态，
+            // 否则内层退出时会把共享 camera 重设回玩家主相机，导致外层补画 LocalPlayer 坐标错乱而消失。
             boolean wasDetached = minecraft.options.getCameraType() != CameraType.FIRST_PERSON;
             boolean wasMirrored = minecraft.options.getCameraType().isMirrored();
+            Entity incomingCamEntity = camera.getEntity();
+            boolean incomingCamDetached = camera.isDetached();
+            PortalCameraOrientation.YawPitchRoll incomingCamAngles =
+                    PortalCameraOrientation.fromRotation(new Quaternionf(camera.rotation()));
             // detached 传 false：detached=true 是第三人称分支，setup 会把相机沿视线向后推
             // 最多 4 格（move(-getMaxZoom(4.0))），虚拟相机不能有这种偏移。
             camera.setup(minecraft.level, ghost, false, false, partialTick);
@@ -1102,7 +1108,8 @@ public final class PortalRenderHook {
                             view,
                             projection);
                     supplementOffscreenLocalPlayer(
-                            minecraft, portalFb, event.getPartialTick(), camera, view, projection, isOuterDepth);
+                            minecraft, portalFb, event.getPartialTick(), camera, ghost,
+                            virtual.position(), angles, poseExact, view, projection, isOuterDepth);
                     reentrantRenders++;
                     cameraMovedRenders++;
                     viewRendered = true;
@@ -1123,12 +1130,22 @@ public final class PortalRenderHook {
                     minecraft.levelRenderer.prepareCullFrustum(savedCameraPos, savedView, savedProjection);
                 }
             } finally {
-                Entity player = minecraft.player;
-                if (player != null) {
-                    // detached/mirrored 用原来的值：第三人称时真实相机是 detached 的，
-                    // 一律传 false 会让这一帧剩下的渲染看到一个"第一人称"的相机。
-                    camera.setup(minecraft.level, player, wasDetached, wasMirrored, partialTick);
-                    // 同步还原 EntityRenderDispatcher 的主相机朝向，避免后续粒子/轮廓与实体广告牌朝向闪烁
+                if (isOuterDepth) {
+                    Entity player = minecraft.player;
+                    if (player != null) {
+                        // detached/mirrored 用原来的值：第三人称时真实相机是 detached 的，
+                        // 一律传 false 会让这一帧剩下的渲染看到一个"第一人称"的相机。
+                        camera.setup(minecraft.level, player, wasDetached, wasMirrored, partialTick);
+                        // 同步还原 EntityRenderDispatcher 的主相机朝向，避免后续粒子/轮廓与实体广告牌朝向闪烁
+                        minecraft.getEntityRenderDispatcher().prepare(
+                                minecraft.level, camera, minecraft.crosshairPickEntity);
+                    }
+                } else {
+                    // 嵌套内层退出：还原回上一层虚拟相机，保证父层剩余阶段与 LocalPlayer 补画不受破坏
+                    if (incomingCamEntity != null) {
+                        camera.setup(minecraft.level, incomingCamEntity, incomingCamDetached, false, partialTick);
+                    }
+                    PortalCameraPose.apply(camera, savedCameraPos, incomingCamAngles);
                     minecraft.getEntityRenderDispatcher().prepare(
                             minecraft.level, camera, minecraft.crosshairPickEntity);
                 }
@@ -1156,13 +1173,17 @@ public final class PortalRenderHook {
      * 离屏渲染 {@code LevelRenderer#renderLevel} 结束、提交离屏 FBO 前，对门内可视范围的
      * {@code LocalPlayer} 执行去重补画（参考 Immersive Portals {@code CrossPortalEntityRenderer}）：
      * 若原版实体循环已在当前层画出 {@code LocalPlayer}，直接跳过避免重影；
-     * 若被原版自剔除、区块编译判定或渲染兼容模组跳过，则使用当前层虚拟相机坐标、
-     * 解耦 {@code ModelViewStack} 与当前层斜裁剪投影显式调用 {@link EntityRenderDispatcher#render} 补画。
+     * 若被原版自剔除、区块编译判定或渲染兼容模组跳过，则同步当前层虚拟相机朝向并关闭阴影，
+     * 显式绘制 {@code LocalPlayer} 后立即调用 {@code endBatch()} 提交至当前层离屏 FBO，防止跨层滞留串帧。
      */
     private static void supplementOffscreenLocalPlayer(Minecraft minecraft,
                                                        TextureTarget portalFb,
                                                        DeltaTracker deltaTracker,
                                                        Camera camera,
+                                                       Entity virtualCameraEntity,
+                                                       Vector3d virtualPosition,
+                                                       PortalCameraOrientation.YawPitchRoll virtualAngles,
+                                                       boolean poseExact,
                                                        Matrix4f view,
                                                        Matrix4f projection,
                                                        boolean isOuterDepth) {
@@ -1180,49 +1201,88 @@ public final class PortalRenderHook {
                     || minecraft.levelRenderer.isSectionCompiled(player.blockPosition());
             PortalRenderContext.recordOuterLocalPlayerProbe(decision, sectionCompiled);
         }
-        if (!PortalRenderContext.shouldSupplementOffscreenLocalPlayer(alreadyRendered, decision)) {
-            return;
-        }
 
         float partialTick = deltaTracker.getGameTimeDeltaPartialTick(
                 !minecraft.level.tickRateManager().isEntityFrozen(player));
-        Vec3 camPos = camera.getPosition();
-        double px = Mth.lerp(partialTick, player.xOld, player.getX()) - camPos.x;
-        double py = Mth.lerp(partialTick, player.yOld, player.getY()) - camPos.y;
-        double pz = Mth.lerp(partialTick, player.zOld, player.getZ()) - camPos.z;
-        float rotY = Mth.lerp(partialTick, player.yRotO, player.getYRot());
-
-        portalFb.bindWrite(false);
-        EntityRenderDispatcher dispatcher = minecraft.getEntityRenderDispatcher();
-        dispatcher.prepare(minecraft.level, camera, minecraft.crosshairPickEntity);
-        if (minecraft.level.effects().constantAmbientLight()) {
-            Lighting.setupNetherLevel();
-        } else {
-            Lighting.setupLevel();
+        if (poseExact && virtualPosition != null && virtualAngles != null) {
+            // 再次确认共享 camera 对齐当前层虚拟相机坐标与朝向，防止子层或外部 Hook 残留主相机状态
+            camera.setup(minecraft.level, virtualCameraEntity, false, false, partialTick);
+            PortalCameraPose.apply(camera, new Vec3(virtualPosition.x, virtualPosition.y, virtualPosition.z), virtualAngles);
         }
 
-        Matrix4fStack mvStack = RenderSystem.getModelViewStack();
-        mvStack.pushMatrix();
-        mvStack.mul(view);
-        RenderSystem.applyModelViewMatrix();
-        RenderSystem.backupProjectionMatrix();
-        RenderSystem.setProjectionMatrix(projection, VertexSorting.DISTANCE_TO_ORIGIN);
+        MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
+        EntityRenderDispatcher dispatcher = minecraft.getEntityRenderDispatcher();
+        supplementOffscreenLocalPlayerStep(
+                alreadyRendered,
+                decision,
+                () -> {
+                    Vec3 camPos = camera.getPosition();
+                    double px = Mth.lerp(partialTick, player.xOld, player.getX()) - camPos.x;
+                    double py = Mth.lerp(partialTick, player.yOld, player.getY()) - camPos.y;
+                    double pz = Mth.lerp(partialTick, player.zOld, player.getZ()) - camPos.z;
+                    float rotY = Mth.lerp(partialTick, player.yRotO, player.getYRot());
+
+                    portalFb.bindWrite(false);
+                    dispatcher.prepare(minecraft.level, camera, null);
+                    dispatcher.setRenderShadow(false);
+                    if (minecraft.level.effects().constantAmbientLight()) {
+                        Lighting.setupNetherLevel();
+                    } else {
+                        Lighting.setupLevel();
+                    }
+
+                    Matrix4fStack mvStack = RenderSystem.getModelViewStack();
+                    mvStack.pushMatrix();
+                    mvStack.mul(view);
+                    RenderSystem.applyModelViewMatrix();
+                    RenderSystem.backupProjectionMatrix();
+                    RenderSystem.setProjectionMatrix(projection, VertexSorting.DISTANCE_TO_ORIGIN);
+                    // 刷空 renderLevel 尾段残留顶点后再绘制本层 LocalPlayer，避免不同投影矩阵串帧
+                    buffers.endBatch();
+                    PoseStack entityPose = new PoseStack();
+                    int light = dispatcher.getPackedLightCoords(player, partialTick);
+                    dispatcher.render(player, px, py, pz, rotY, partialTick, entityPose, buffers, light);
+                },
+                () -> {
+                    try {
+                        buffers.endLastBatch();
+                        buffers.endBatch();
+                    } finally {
+                        dispatcher.setRenderShadow(minecraft.options.entityShadows().get());
+                        RenderSystem.restoreProjectionMatrix();
+                        RenderSystem.getModelViewStack().popMatrix();
+                        RenderSystem.applyModelViewMatrix();
+                    }
+                },
+                isOuterDepth);
+    }
+
+    /**
+     * 当前层 {@code LocalPlayer} 离屏补画执行器（纯调度逻辑，供实机路径与多层递归单测共用）：
+     * 同层已画过则去重跳过；未画过则严格先绘制、再立即提交 {@code endBatch} 刷新并置位当前层标记。
+     */
+    static boolean supplementOffscreenLocalPlayerStep(boolean alreadyRenderedInPass,
+                                                      PortalRenderContext.LocalPlayerDecision decision,
+                                                      Runnable drawPlayerAction,
+                                                      Runnable endBatchAction,
+                                                      boolean isOuterDepth) {
+        if (!PortalRenderContext.shouldSupplementOffscreenLocalPlayer(alreadyRenderedInPass, decision)) {
+            return false;
+        }
         try {
-            MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
-            PoseStack entityPose = new PoseStack();
-            int light = dispatcher.getPackedLightCoords(player, partialTick);
-            dispatcher.render(player, px, py, pz, rotY, partialTick, entityPose, buffers, light);
-            buffers.endLastBatch();
-            buffers.endBatch();
-            PortalRenderContext.markCurrentLayerLocalPlayerRendered();
-            if (isOuterDepth) {
-                probeLocalPlayerSupplemented = true;
+            if (drawPlayerAction != null) {
+                drawPlayerAction.run();
             }
         } finally {
-            RenderSystem.restoreProjectionMatrix();
-            mvStack.popMatrix();
-            RenderSystem.applyModelViewMatrix();
+            if (endBatchAction != null) {
+                endBatchAction.run();
+            }
         }
+        PortalRenderContext.markCurrentLayerLocalPlayerRendered();
+        if (isOuterDepth) {
+            probeLocalPlayerSupplemented = true;
+        }
+        return true;
     }
 
     /**

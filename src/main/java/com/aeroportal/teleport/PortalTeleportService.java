@@ -401,7 +401,8 @@ public final class PortalTeleportService {
                 new Vector3d(delta.x, delta.y, delta.z));
         double exitSign = PortalTransform.exitSign(src, dst, pos, newVel);
         Vector3d newPos = PortalTransform.mapExitPosition(
-                src, dst, pos, exitSign, PortalTransform.DEFAULT_EXIT_CLEARANCE);
+                src, dst, pos, exitSign, PortalTransform.DEFAULT_EXIT_CLEARANCE,
+                entity.getBbWidth(), entity.getBbHeight());
 
         // 孤儿乘客兜底：正常情况下列表里根本不会有"载具在范围内的乘客"（循环开头已经跳过），
         // 能走到这里的乘客说明它的载具不在本门附近——那就不存在"被载具带走"这回事，

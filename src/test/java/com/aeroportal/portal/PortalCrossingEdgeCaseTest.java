@@ -215,4 +215,35 @@ class PortalCrossingEdgeCaseTest {
         assertTrue(dst.containsLocal(exitLocal.x, exitLocal.y), "出口落点必须严格位于门洞内孔");
         assertTrue(exitLocal.z >= PortalTransform.DEFAULT_EXIT_CLEARANCE - 1e-9);
     }
+
+    @Test
+    void microJitterAndLateralRimGrazeNearFrameEdgeNeverTriggersApertureCrossing() {
+        PortalGeometry g = unit();
+        PortalGeometry dst = new PortalGeometry(
+                new Vector3d(10, 0, 0), new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+
+        // 1) 贴面碰撞数值微抖（|prevD| < 1e-3 && |currD| < 1e-3）：哪怕原地/横向移动都不算穿门
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(g,
+                new Vector3d(1.0, 0.0, 0.0004), new Vector3d(1.0, 0.0, -0.0005)).isEmpty(),
+                "两端距门平面均小于 1mm 的贴面微抖不得触发穿门");
+
+        // 2) 距左右边框不足半宽 0.30 格时的侧向蹭框滑动（du=0.25 >> dd=0.05）：绝不触发“里 ↔ 外”误传
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(g,
+                new Vector3d(0.05, 0.0, 0.025), new Vector3d(0.30, 0.0, -0.025)).isEmpty(),
+                "左门柱半宽内的高横向比蹭框滑动不得触发穿门");
+        assertTrue(PortalCrossingDetector.detectApertureCrossing(g,
+                new Vector3d(1.95, 0.0, 0.025), new Vector3d(1.70, 0.0, -0.025)).isEmpty(),
+                "右门柱半宽内的高横向比蹭框滑动不得触发穿门");
+
+        // 3) 玩家（宽 0.6 格）从靠近边缘 u=0.08 / u=1.92 处正面真正穿门时仍能触发，
+        // 且带尺寸的 mapExitPosition 将出口中心安全内缩至 [0.32, width - 0.32]
+        Vector3d crossSrcPos = new Vector3d(1.92, 0.0, -0.05);
+        Optional<PortalCrossingDetector.Crossing> edgePass = PortalCrossingDetector.detectApertureCrossing(
+                g, new Vector3d(1.92, 0.0, 0.25), crossSrcPos);
+        assertTrue(edgePass.isPresent(), "边缘正面主动穿过门面必须正常触发");
+        Vector3d safePlayerExit = dst.toLocal(PortalTransform.mapExitPosition(
+                g, dst, crossSrcPos, 1.0, PortalTransform.DEFAULT_EXIT_CLEARANCE, 0.6, 1.8));
+        assertTrue(safePlayerExit.x >= 0.32 - 1e-9, "u=0.08 处出口中心必须内缩至 >= 0.32，实测 " + safePlayerExit.x);
+        assertTrue(safePlayerExit.x <= dst.width() - 0.32 + 1e-9);
+    }
 }

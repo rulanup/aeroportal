@@ -353,4 +353,84 @@ class PortalRenderContextTest {
             PortalRenderContext.clear();
         }
     }
+
+    @Test
+    void multiDepthRecursionTriggersIndependentSupplementAndBatchFlushPerLayer() {
+        PortalGeometry srcA = new PortalGeometry(
+                new Vector3d(0.0, 64.0, 10.5),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+        PortalGeometry dstB = new PortalGeometry(
+                new Vector3d(0.0, 64.0, 0.5),
+                new Vector3d(1.0, 0.0, 0.0),
+                new Vector3d(0.0, 1.0, 0.0),
+                2.0, 3.0);
+        Matrix4f standardProj = new Matrix4f().perspective((float) Math.toRadians(70.0), 16f / 9f, 0.05f, 256f);
+        Vec3 entityPos = new Vec3(1.0, 64.0, 13.0);
+        Vec3 eyePos = new Vec3(1.0, 65.62, 13.0);
+        AABB box = new AABB(0.7, 64.0, 12.7, 1.3, 65.8, 13.3);
+        Quaternionf straightLook = new Quaternionf();
+        Pose virt = PortalCameraMath.virtualCamera(srcA, dstB,
+                new Pose(new Vector3d(eyePos.x, eyePos.y, eyePos.z), new Quaterniond(straightLook)));
+        assertNotNull(virt);
+        Frustum virtFrustum = new Frustum(
+                PortalCameraOrientation.viewMatrix(new Quaternionf(virt.rotation())), standardProj);
+        virtFrustum.prepare(virt.position().x, virt.position().y, virt.position().z);
+        Vec3 virtCamPos = new Vec3(virt.position().x, virt.position().y, virt.position().z);
+        PortalRenderContext.LocalPlayerDecision decision = PortalRenderContext.evaluateLocalPlayerOffscreen(
+                srcA, dstB, virtFrustum, virtCamPos,
+                true, false, true, eyePos, box, box, entityPos, false);
+        assertTrue(decision.shouldRender());
+
+        PortalRenderHook.resetFrameProbes();
+        PortalRenderContext.clear();
+        java.util.List<String> events = new java.util.ArrayList<>();
+        try {
+            // 模拟 3 层嵌套传送门递归压栈：depth 1 -> depth 2 -> depth 3
+            PortalRenderContext.push(srcA, dstB, virtCamPos, virtFrustum, standardProj, null);
+            PortalRenderContext.push(srcA, dstB, virtCamPos, virtFrustum, standardProj, null);
+            PortalRenderContext.push(srcA, dstB, virtCamPos, virtFrustum, standardProj, null);
+
+            for (int depth = 3; depth >= 1; depth--) {
+                int d = depth;
+                PortalRenderContext.Layer activeLayer = PortalRenderContext.current();
+                assertNotNull(activeLayer);
+                assertFalse(PortalRenderContext.wasCurrentLayerLocalPlayerRendered(),
+                        "depth=" + d + " 进入补画前不应被内层标记污染");
+                boolean ran = PortalRenderHook.supplementOffscreenLocalPlayerStep(
+                        PortalRenderContext.wasCurrentLayerLocalPlayerRendered(),
+                        decision,
+                        () -> {
+                            assertSame(activeLayer, PortalRenderContext.current(),
+                                    "绘制必须在当前层仍在栈顶时执行");
+                            events.add("draw-" + d);
+                        },
+                        () -> {
+                            assertSame(activeLayer, PortalRenderContext.current(),
+                                    "endBatch 刷新必须在解绑/弹栈前于当前层完成");
+                            events.add("flush-" + d);
+                        },
+                        depth == 1);
+                assertTrue(ran, "depth=" + d + " 必须独立触发离屏补画与批次刷新");
+                // 同层重复调用必须去重跳过
+                assertFalse(PortalRenderHook.supplementOffscreenLocalPlayerStep(
+                        PortalRenderContext.wasCurrentLayerLocalPlayerRendered(),
+                        decision,
+                        () -> events.add("dup-draw-" + d),
+                        () -> events.add("dup-flush-" + d),
+                        depth == 1));
+                PortalRenderContext.pop();
+            }
+
+            assertEquals(java.util.List.of(
+                    "draw-3", "flush-3",
+                    "draw-2", "flush-2",
+                    "draw-1", "flush-1"), events,
+                    "每层必须严格按『先绘制、后立即 endBatch 刷新、互不串帧』顺序执行");
+        } finally {
+            PortalRenderContext.clear();
+            PortalRenderHook.resetFrameProbes();
+        }
+    }
 }
