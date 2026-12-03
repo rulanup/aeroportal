@@ -49,8 +49,11 @@ public final class PortalSurfaceRenderer {
      */
     public static final float FACE_ALPHA = 0.35F;
 
-    /** 3D FBO 门面四边向门框实心内缘外扩 0.002 格，配合深度测试消除左右/上下漏天缝。 */
-    public static final double PORTAL_QUAD_EDGE_MARGIN = 0.002;
+    /**
+     * 3D FBO 门面边缘外扩量（格）：严格收紧至 {@code 0.0}，令门面四边形精准贴合有效内孔
+     * {@code [0, width] × [0, height]}，消除贴近斜看时门面切入黑曜石柱体导致的竖直切缝。
+     */
+    public static final double PORTAL_QUAD_EDGE_MARGIN = 0.0;
 
     /**
      * 门面四边形沿法向朝观察者前移后，与门框前表面保留的深度余量（格）。

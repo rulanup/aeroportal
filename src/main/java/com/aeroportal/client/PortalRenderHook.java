@@ -36,6 +36,7 @@ import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import org.joml.Matrix4f;
+import org.joml.Matrix4fStack;
 import org.joml.Vector4f;
 import org.joml.Quaterniond;
 import org.joml.Quaternionf;
@@ -76,6 +77,8 @@ public final class PortalRenderHook {
      * 只看到 yaw/pitch。像素断言和人工验收都可以先看这一位。
      */
     public static volatile boolean lastPoseExact;
+    /** 最近一次离屏通道是否已将 RenderSystem ModelViewStack 隔离为单位矩阵（解除实体对主相机联动）。 */
+    public static volatile boolean lastMvStackDecoupled;
     /**
      * 模板测试的读/写端。
      *
@@ -532,6 +535,9 @@ public final class PortalRenderHook {
         // 区段读数一律取自 depth=1（最外层离屏通道 = "透过门看进去"那一层）。
         // 更深层的数字单独汇总进 note，供判断嵌套门是否有别的问题。
         PortalSectionProbe.Slot outer = PortalSectionProbe.slot(1);
+        Vec3 localPlayerPos = minecraft.player != null ? minecraft.player.position() : null;
+        String playerDiag = formatPlayerDiagnostics(
+                probeSource, probeDestination, localPlayerPos, virtualPos, lastMvStackDecoupled);
         PortalRenderDebug snapshot = new PortalRenderDebug(
                 frameCounter,
                 renderDepth,
@@ -571,8 +577,40 @@ public final class PortalRenderHook {
                         + " drawableSolid=" + outer.drawableSolid()
                         + " drawableAny=" + outer.drawableAny()
                         + " inner=" + PortalSectionProbe.describeInner(1)
+                        + " " + playerDiag
                         + (lastFailure == null ? "" : " lastFailure=" + lastFailure));
         PortalRenderDebugLogger.publish(snapshot);
+    }
+
+    /** 格式化离屏通道下的玩家世界坐标、虚拟相机坐标与门局部 (u, v, d) 投影，供 /aeroportal debug dump 排障。 */
+    static String formatPlayerDiagnostics(PortalGeometry source,
+                                          PortalGeometry destination,
+                                          Vec3 playerPos,
+                                          Vector3d virtualCameraPos,
+                                          boolean mvStackDecoupled) {
+        String pWorld = playerPos == null
+                ? "none"
+                : String.format(java.util.Locale.ROOT, "(%.3f,%.3f,%.3f)",
+                        playerPos.x, playerPos.y, playerPos.z);
+        String pLocal = "none";
+        if (source != null && playerPos != null) {
+            Vector3d uv = source.toLocal(new Vector3d(playerPos.x, playerPos.y, playerPos.z));
+            pLocal = String.format(java.util.Locale.ROOT, "(u=%.3f,v=%.3f,d=%.3f)", uv.x, uv.y, uv.z);
+        }
+        String vWorld = virtualCameraPos == null
+                ? "none"
+                : String.format(java.util.Locale.ROOT, "(%.3f,%.3f,%.3f)",
+                        virtualCameraPos.x, virtualCameraPos.y, virtualCameraPos.z);
+        String vLocal = "none";
+        if (destination != null && virtualCameraPos != null) {
+            Vector3d uv = destination.toLocal(virtualCameraPos);
+            vLocal = String.format(java.util.Locale.ROOT, "(u=%.3f,v=%.3f,d=%.3f)", uv.x, uv.y, uv.z);
+        }
+        return "playerWorld=" + pWorld
+                + " playerLocal=" + pLocal
+                + " virtCamWorld=" + vWorld
+                + " virtCamLocal=" + vLocal
+                + " mvDecoupled=" + mvStackDecoupled;
     }
 
     /** 从投影矩阵反解垂直视场角（度）。矩阵里可能含 bob/hurt 变换，作为诊断量足够。 */
@@ -734,6 +772,7 @@ public final class PortalRenderHook {
         probeZndc65 = Double.NaN;
         lastPoseExact = false;
         lastObliqueApplied = false;
+        lastMvStackDecoupled = false;
     }
 
     /** 探针 B：摆虚拟相机 + 离屏 FBO 重入 renderLevel + 3D 门面深度采样合成。 */
@@ -833,8 +872,9 @@ public final class PortalRenderHook {
             ghost.setOldPosAndRot();
 
             float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);
-            // 还原真实相机时直接按玩家视角模式取 detached 语义，避免嵌套重入期间被 CameraMixin 污染
+            // 还原真实相机时直接按玩家视角模式取 detached/mirrored 语义，避免嵌套重入期间被 CameraMixin 污染
             boolean wasDetached = minecraft.options.getCameraType() != CameraType.FIRST_PERSON;
+            boolean wasMirrored = minecraft.options.getCameraType().isMirrored();
             // detached 传 false：detached=true 是第三人称分支，setup 会把相机沿视线向后推
             // 最多 4 格（move(-getMaxZoom(4.0))），虚拟相机不能有这种偏移。
             camera.setup(minecraft.level, ghost, false, false, partialTick);
@@ -939,6 +979,15 @@ public final class PortalRenderHook {
                     }
                 }
 
+                // 离屏实体渲染解耦：RenderLevelStageEvent.AFTER_TRANSLUCENT_BLOCKS 触发时，
+                // RenderSystem.getModelViewStack() 栈顶仍压着主摄像机的 frustumMatrix；
+                // LevelRenderer.renderLevel 内层只会把虚拟相机 view 乘到当前栈顶上，若不清零栈顶，
+                // 门内所有实体与本地玩家模型都会叠加一层主相机旋转（表现为左右/上下反向及随主镜头漂移）。
+                Matrix4fStack modelViewStack = RenderSystem.getModelViewStack();
+                modelViewStack.pushMatrix();
+                modelViewStack.identity();
+                RenderSystem.applyModelViewMatrix();
+                lastMvStackDecoupled = true;
                 try {
                     minecraft.levelRenderer.renderLevel(
                             event.getPartialTick(),
@@ -952,6 +1001,8 @@ public final class PortalRenderHook {
                     cameraMovedRenders++;
                     viewRendered = true;
                 } finally {
+                    modelViewStack.popMatrix();
+                    RenderSystem.applyModelViewMatrix();
                     // 先恢复别人的 GL 状态，再还原我们自己的渲染目标
                     stencilGuard.close();
                     SectionListLock.clearDepth(renderDepth);
@@ -968,9 +1019,9 @@ public final class PortalRenderHook {
             } finally {
                 Entity player = minecraft.player;
                 if (player != null) {
-                    // detached 用原来的值：第三人称时真实相机是 detached 的，
+                    // detached/mirrored 用原来的值：第三人称时真实相机是 detached 的，
                     // 一律传 false 会让这一帧剩下的渲染看到一个"第一人称"的相机。
-                    camera.setup(minecraft.level, player, wasDetached, false, partialTick);
+                    camera.setup(minecraft.level, player, wasDetached, wasMirrored, partialTick);
                     // 同步还原 EntityRenderDispatcher 的主相机朝向，避免后续粒子/轮廓与实体广告牌朝向闪烁
                     minecraft.getEntityRenderDispatcher().prepare(
                             minecraft.level, camera, minecraft.crosshairPickEntity);
@@ -1113,7 +1164,7 @@ public final class PortalRenderHook {
             return projection;
         }
         double dist = Math.abs(destination.signedDistance(cameraEye));
-        double effectiveOffset = ObliqueProjection.safeForwardOffset(OBLIQUE_CLIP_FORWARD_OFFSET, dist);
+        double effectiveOffset = effectiveObliqueForwardOffset(destination, dist);
         Vector4f rawPlane = ObliqueProjection.destinationClipPlane(
                 destination, cameraEye, viewRotation, effectiveOffset);
         Vector4f plane = ObliqueProjection.ensureForwardHalfSpace(rawPlane);
@@ -1136,6 +1187,21 @@ public final class PortalRenderHook {
             lastObliqueApplied = true;
         }
         return validated;
+    }
+
+    /**
+     * 计算当前出口门的斜裁剪平面法向偏移量：
+     * 对于 {@code .500} 居中落面的黑曜石门框（本身无方块表面共面），或相机贴近门面进入半格框体范围内
+     * （{@code dist < 0.65}）时收紧至 {@code 0.0}，避免斜裁剪把出口黑曜石柱体劈出天空裂隙。
+     */
+    static double effectiveObliqueForwardOffset(PortalGeometry destination, double observerDistance) {
+        if (destination == null || !Double.isFinite(observerDistance) || observerDistance < 0.0) {
+            return 0.0;
+        }
+        if (PortalRenderDebug.frameHalfThickness(destination) > 0.0 || observerDistance < 0.65) {
+            return 0.0;
+        }
+        return ObliqueProjection.safeForwardOffset(OBLIQUE_CLIP_FORWARD_OFFSET, observerDistance);
     }
 
     /**
