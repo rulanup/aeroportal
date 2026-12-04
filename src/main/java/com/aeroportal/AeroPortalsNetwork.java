@@ -7,6 +7,9 @@ import com.aeroportal.client.RemoteDimensionStateCache;
 import com.aeroportal.item.PortalConnectorItem;
 import com.aeroportal.item.PortalConnectorState;
 import com.aeroportal.item.PortalPointSelection;
+import com.aeroportal.net.CrossPortalDigPayload;
+import com.aeroportal.net.CrossPortalInteractPayload;
+import com.aeroportal.net.RemoteBlockUpdatePayload;
 import com.aeroportal.net.PortalChunkPayload;
 import com.aeroportal.net.PortalChunkUnloadPayload;
 import com.aeroportal.net.PortalConnectorActionPayload;
@@ -95,6 +98,43 @@ public final class AeroPortalsNetwork {
         registrar.playToClient(PortalDimensionStatePayload.TYPE, PortalDimensionStatePayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() ->
                         RemoteDimensionStateCache.put(RemoteDimensionState.fromPayload(payload))));
+
+        // 跨门交互：客户端把"透过门看到的对侧方块 + 命中点"报给服务端，由服务端用自己的
+        // 门几何再校验一次（不信任客户端坐标）。place 区分"使用方块"与"贴面放置"。
+        registrar.playToServer(CrossPortalInteractPayload.TYPE, CrossPortalInteractPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof ServerPlayer sp) {
+                        com.aeroportal.server.CrossPortalInteractionService.handle(sp, payload);
+                    }
+                }));
+
+        // 跨门挖掘：START/PROGRESS/ABORT/FINISH 四阶段，sequence 用于丢弃乱序的旧进度包。
+        registrar.playToServer(CrossPortalDigPayload.TYPE, CrossPortalDigPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof ServerPlayer sp) {
+                        com.aeroportal.server.CrossPortalDiggingService.handle(sp, payload);
+                    }
+                }));
+
+        // 远端方块更新：只改客户端缓存里"另一个维度"的状态，不碰当前 ClientLevel。
+        registrar.playToClient(RemoteBlockUpdatePayload.TYPE, RemoteBlockUpdatePayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> {
+                    // 维度串来自网络，必须当作不可信输入：null 哨兵会编码成空串，
+                    // 而 ResourceLocation.parse(空串) 抛的是 RuntimeException。
+                    // 让它在 enqueueWork 的任务里冒出去，轻则这一包丢失，重则打断客户端 tick。
+                    // 增量方块更新本来就是「可丢」的（下一包或整区块重发会补上），直接丢弃最安全。
+                    if (payload.dimension() == null || payload.dimension().isEmpty()) {
+                        return;
+                    }
+                    try {
+                        com.aeroportal.client.RemoteBlockUpdates.apply(
+                                dimensionKey(payload.dimension()), payload.x(), payload.y(), payload.z(),
+                                payload.blockStateId());
+                    } catch (RuntimeException malformed) {
+                        AeroPortals.LOGGER.debug("dropping remote block update with bad dimension '{}': {}",
+                                payload.dimension(), malformed.toString());
+                    }
+                }));
 
         registrar.playToServer(PortalViewSubscribePayload.TYPE, PortalViewSubscribePayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() -> {
@@ -416,5 +456,20 @@ public final class AeroPortalsNetwork {
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             PacketDistributor.sendToPlayer(player, payload);
         }
+    }
+
+    /**
+     * 把一次跨门右键交互发给服务端（**只允许在客户端调用**）。
+     *
+     * <p>与 {@link #sendConnectorAction} 同一套做法：客户端那边只依赖本类，
+     * 不必自己引入 {@code PacketDistributor}，也就不会在专用服务端上误加载客户端代码。
+     */
+    public static void sendCrossPortalInteract(CrossPortalInteractPayload payload) {
+        PacketDistributor.sendToServer(payload);
+    }
+
+    /** 把一次跨门挖掘阶段发给服务端（**只允许在客户端调用**）。 */
+    public static void sendCrossPortalDig(CrossPortalDigPayload payload) {
+        PacketDistributor.sendToServer(payload);
     }
 }

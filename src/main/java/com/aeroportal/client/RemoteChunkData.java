@@ -53,6 +53,25 @@ public final class RemoteChunkData {
         this.nonEmpty = new boolean[sectionCount];
     }
 
+    /**
+     * 浅拷贝构造：数组<b>容器</b>各自复制一份，区段数组本体仍与原实例共享。
+     *
+     * <p>为什么只复制容器：一次方块更新只动一个区段，把 24 个 4096 元素的区段全深拷贝等于
+     * 每条方块包都分配 400KB。共享未被修改的区段是安全的——所有区段数组在
+     * {@code decode} 之后都不再被写入，{@link #withBlockState} 也是"先克隆、再改克隆"。
+     */
+    private RemoteChunkData(RemoteChunkData source) {
+        this.chunkX = source.chunkX;
+        this.chunkZ = source.chunkZ;
+        this.minSectionY = source.minSectionY;
+        this.sections = source.sections.clone();
+        this.biomes = source.biomes.clone();
+        this.skyLight = source.skyLight.clone();
+        this.blockLight = source.blockLight.clone();
+        this.present = source.present.clone();
+        this.nonEmpty = source.nonEmpty.clone();
+    }
+
     public int chunkX() {
         return chunkX;
     }
@@ -85,6 +104,62 @@ public final class RemoteChunkData {
                     ? section.getByteArray("BlockLight") : null;
         }
         return data;
+    }
+
+    /**
+     * 返回"只有目标方块不同"的<b>新实例</b>；坐标越界或状态未变时返回 {@code this}（不抛异常）。
+     *
+     * <p><b>为什么必须产出新实例而不是就地改：</b>{@link RemoteMeshCache} 用<b>对象身份</b>
+     * 判断网格是否需要重烘焙（{@code existing.source() == chunk}）。就地改字段等于
+     * "数据变了但身份没变"，门内画面会一直停在改动前那一帧。
+     *
+     * <p><b>为什么必须重算该区段的 nonEmpty：</b>烘焙按 {@link #sectionHasBlocks} 整段跳过空气。
+     * 若只改了方块不刷新标记，往原本全空的区段里放方块（或打掉某个区段里最后一块非空气方块）时，
+     * 该区段会被当成空气整段跳过——表现为"改了方块，但门里什么都没变"，而且极难和
+     * "包没到"区分开。
+     *
+     * @param localX 区块内局部 X（0..15）
+     * @param y      世界坐标 Y（按 {@code minSectionY} 折算区段序号）
+     * @param localZ 区块内局部 Z（0..15）
+     * @param state  新的方块状态
+     */
+    public RemoteChunkData withBlockState(int localX, int y, int localZ, BlockState state) {
+        if (state == null || (localX | localZ) < 0 || localX > 15 || localZ > 15) {
+            return this;
+        }
+        int index = (y >> 4) - minSectionY;
+        if (index < 0 || index >= sectionCount()) {
+            return this;
+        }
+        BlockState[] original = sections[index];
+        int i = ((y & 15) << 8) | (localZ << 4) | localX;
+        BlockState previous = original == null ? null : original[i];
+        // 幂等判据要按「对外可见的状态」算，而不是按数组里的字面值：
+        // 缺 block_states 的区段在 stateAt 里等价于空气，所以往这种区段写空气同样是幂等包。
+        // 只比 previous == state 时这里会 new 一个 4096 元素的空气数组并产出新实例，
+        // 也就是一次约 32KB 的多余分配 + 一次多余网格重烘焙。
+        if (previous == null ? state.isAir() : previous == state) {
+            // 幂等包（网络重排、同状态重复下发）：换实例只会让网格白白重烘焙一次。
+            return this;
+        }
+        BlockState[] updated;
+        if (original == null) {
+            // 该区段没有下发过方块数据（远端 NBT 里缺 block_states）：按"整段空气"补齐。
+            // 不补的话数组里全是 null，虽然 stateAt 会把 null 当空气，但烘焙拿到 null 引用
+            // 与"明确是空气"不是一回事，这里一次填满换来之后的行为确定。
+            updated = new BlockState[BLOCKS_PER_SECTION];
+            java.util.Arrays.fill(updated, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+        } else {
+            updated = original.clone();
+        }
+        updated[i] = state;
+        RemoteChunkData copy = new RemoteChunkData(this);
+        copy.sections[index] = updated;
+        copy.nonEmpty[index] = hasNonAir(updated);
+        // 补齐出来的区段现在是「真的收到过数据」了：不置 present 会让 hasSection(y) 仍报 false，
+        // 而 stateAt 已经能取到方块——同一个区段两个公开判据互相矛盾。
+        copy.present[index] = true;
+        return copy;
     }
 
     public int sectionCount() {

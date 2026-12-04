@@ -429,4 +429,40 @@ public final class PortalViewStreamer {
     public static int trackedRegions() {
         return SENT.size();
     }
+
+    /**
+     * 一条「玩家 × 门」的远端视区订阅快照：谁、正在看哪个维度、以哪个区块为中心、半径多大。
+     *
+     * <p><b>为什么把 {@link ServerPlayer} 也带出来：</b>{@link RemoteViewBlockWatcher} 要用
+     * {@code PacketDistributor.sendToPlayer} 发包；按 UUID 回查 {@code PlayerList} 会丢掉
+     * GameTest 夹具里的玩家（他们只挂在 level 上，不在 PlayerList 中），理由与 {@link Target} 相同。
+     */
+    public record Subscription(UUID playerId, UUID linkId, ResourceKey<Level> dimension,
+                               int centerChunkX, int centerChunkZ, int radiusChunks, ServerPlayer player) {
+    }
+
+    /**
+     * 当前所有订阅的快照（供方块变更监听判断"这个方块该发给谁"）。
+     *
+     * <p>过滤掉已失效的玩家：{@code isRemoved()} 或断线的记录还留在 {@link #SENT} 里时发包会抛异常，
+     * 而它们的清理要等到下一 tick 的差分——中间这一 tick 正好是方块更新可能命中的窗口。
+     *
+     * <p>返回新的不可变列表而不是暴露 {@link #SENT}：调用方每 tick 都会读它，
+     * 不应该拿到可写的内部集合；订阅数是几十条量级，拷贝代价可忽略。
+     *
+     * <p>只能在服务端主线程调用（{@link #SENT} 是普通 {@link HashMap}）。
+     */
+    public static List<Subscription> subscriptions() {
+        List<Subscription> out = new ArrayList<>(SENT.size());
+        for (Map.Entry<Key, Target> entry : SENT.entrySet()) {
+            Target target = entry.getValue();
+            ServerPlayer player = target.player();
+            if (player == null || player.isRemoved() || player.connection == null) {
+                continue;
+            }
+            out.add(new Subscription(entry.getKey().player(), entry.getKey().link(), target.dimension(),
+                    target.centerChunkX(), target.centerChunkZ(), STREAM_RADIUS_CHUNKS, player));
+        }
+        return List.copyOf(out);
+    }
 }

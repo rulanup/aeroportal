@@ -205,8 +205,56 @@ public class AeroPortals {
     public void onServerTick(net.neoforged.neoforge.event.tick.ServerTickEvent.Post event) {
         // 传送侧按 UUID 查子层级姿态，索引过期会让"门跟着船动"变成"门停在上一秒的位置"。
         // Sable 的 plot 网格挂在维度里，这里用主世界——载具绝大多数在主世界。
+        // **优先级必须留在默认（NORMAL）**：它是整个服务端唯一一处子层级姿态刷新，
+        // PortalTeleportService 的传送/区块流式都排在它后面读这份索引。
+        // 曾经把它一起挪到 LOWEST，结果是载具移动时门几何晚一 tick，实机表现为门抖一格。
         com.aeroportal.compat.SableCompat.refresh(
                 event.getServer().overworld(), event.getServer().getTickCount());
+    }
+
+    /**
+     * 远端视区方块增量推送的 flush 点。
+     *
+     * <p><b>必须是 LOWEST</b>：订阅表由 {@code PortalViewStreamer.tick} 在
+     * {@code PortalTeleportService} 的 NORMAL 处理器里每 tick 重算，flush 排在它之后
+     * 才能让「本 tick 刚订阅上来的门」立刻收到方块更新；排在前面会永远晚一 tick。
+     * 与姿态刷新拆成两个处理器，是为了不让「晚一 tick 无所谓」的推送去拖慢姿态刷新。
+     */
+    @SubscribeEvent(priority = net.neoforged.bus.api.EventPriority.LOWEST)
+    public void onServerTickFlushRemoteUpdates(net.neoforged.neoforge.event.tick.ServerTickEvent.Post event) {
+        com.aeroportal.teleport.RemoteViewBlockWatcher.tick(event.getServer());
+    }
+
+    /**
+     * 玩家离开时收掉跨门交互的残留状态。
+     *
+     * <p>三条链路都是"按玩家存的服务端会话"：持续挖掘的裂纹进度、远端容器菜单的放行票据。
+     * 不在这里收掉的话，同一 UUID 重连后会被上一局的状态命中，表现为"刚上线箱子自己关"或
+     * "裂纹停在半截"。
+     */
+    @SubscribeEvent
+    public void onPlayerLoggedOut(net.neoforged.neoforge.event.entity.player.PlayerEvent.PlayerLoggedOutEvent event) {
+        if (event.getEntity() instanceof net.minecraft.server.level.ServerPlayer player) {
+            com.aeroportal.server.CrossPortalDiggingService.onPlayerRemoved(player);
+            com.aeroportal.server.CrossPortalContainerSession.forget(player);
+        }
+    }
+
+    /** 切维度会让"源维度"校验整体失效，旧会话必须丢掉，否则下一 tick 会对着别的维度挖。 */
+    @SubscribeEvent
+    public void onPlayerChangedDimension(net.neoforged.neoforge.event.entity.player.PlayerEvent.PlayerChangedDimensionEvent event) {
+        if (event.getEntity() instanceof net.minecraft.server.level.ServerPlayer player) {
+            com.aeroportal.server.CrossPortalDiggingService.onPlayerRemoved(player);
+            com.aeroportal.server.CrossPortalContainerSession.forget(player);
+        }
+    }
+
+    /** 服务端停止：所有按玩家/按区块的静态表都要清空，否则集成服务器重开世界会带脏数据。 */
+    @SubscribeEvent
+    public void onServerStopping(net.neoforged.neoforge.event.server.ServerStoppingEvent event) {
+        com.aeroportal.teleport.RemoteViewBlockWatcher.reset();
+        com.aeroportal.server.CrossPortalDiggingService.reset();
+        com.aeroportal.server.CrossPortalContainerSession.reset();
     }
 
     @SubscribeEvent

@@ -56,6 +56,25 @@ public final class RemoteChunkStorage {
         revision++;
     }
 
+    /**
+     * 把<b>已解码</b>的区块实例直接放进缓存（方块增量更新的写入口）。
+     *
+     * <p>为什么不复用 {@link #put}：那条入口收的是区块 NBT，每次都要按调色板重解 24 个区段；
+     * 而一条方块更新只有一个方块变了，走 NBT 等于为一个方块重解整片地形。
+     * 这里只换实例并自增 revision，{@link RemoteMeshCache} 的"身份失效"照旧生效。
+     *
+     * <p>为什么 revision 必须自增：它同时是渲染侧的粗粒度失效信号（地形桥、维度状态重算）；
+     * 漏掉这一步会让某些依赖 revision 的路径看不到这次改动。
+     */
+    public static void putDecoded(ResourceKey<Level> dimension, RemoteChunkData data) {
+        if (dimension == null || data == null) {
+            return;
+        }
+        CHUNKS.computeIfAbsent(dimension, ignored -> new ConcurrentHashMap<>())
+                .put(key(data.chunkX(), data.chunkZ()), data);
+        revision++;
+    }
+
     /** 释放一片区域（服务端的卸载通知）：玩家离开门口或门解链时调用。 */
     public static int clearRegion(ResourceKey<Level> dimension, int centerChunkX, int centerChunkZ, int radius) {
         Map<Long, RemoteChunkData> chunks = CHUNKS.get(dimension);

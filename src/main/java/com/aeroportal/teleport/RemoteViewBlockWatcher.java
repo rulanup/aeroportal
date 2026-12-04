@@ -1,0 +1,202 @@
+package com.aeroportal.teleport;
+
+import com.aeroportal.net.RemoteBlockUpdatePayload;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import net.minecraft.core.BlockPos;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import net.neoforged.neoforge.network.PacketDistributor;
+
+/**
+ * 服务端：把远端视区里的方块变更<b>增量</b>推给正在透过门看那片地形的玩家。
+ *
+ * <p><b>为什么需要这条链路：</b>远端区块是一次性快照（{@link PortalViewStreamer} 按 tick 限额
+ * 序列化下发），快照之后那片地形就不再更新。玩家站在门口时，另一侧的活塞、红石、熔炉、爆炸
+ * 全都不会出现在门里——表现为"门内那个世界是冻结的"。整片重发代价太大（一个区块 24 个区段、
+ * 含光照），所以这里只发"变了的那一个方块"。
+ *
+ * <p><b>为什么必须在服务端去抖/合并：</b>一次连锁更新（水流动、爆炸、活塞推拉）会在同一 tick 内
+ * 对同一片区域调用成百上千次 {@code setBlockState}。逐次发包会把带宽打满，而客户端真正需要的
+ * 只是"这一 tick 结束时那片区域长什么样"。因此同一坐标只保留最后一次写入（方块更新是幂等的，
+ * 最后写入者胜），每 tick 统一 flush 一次。
+ *
+ * <p><b>为什么按区块分组暂存：</b>flush 时要把"这个方块该不该发"与每条订阅的半径比对。
+ * 按区块分组后，每 tick 每个有变更的区块只做一次半径判定与一次接收者去重，
+ * 而不是逐方块重算——爆炸场景下这个差别是几十倍。
+ *
+ * <p>线程模型：写入（{@code LevelChunk#setBlockState} 注入点）与 flush 都在服务端主线程，
+ * 因此暂存表不加锁。
+ */
+public final class RemoteViewBlockWatcher {
+
+    /**
+     * 暂存上限（方块条数）。
+     *
+     * <p>为什么需要上限：区块生成/世界编辑（{@code /fill}、大范围爆炸）能在几个 tick 内产生
+     * 几十万条变更，而这些变更大多落在没人看的区块里。上限兜住内存，超出时丢"最久没被更新"的条目，
+     * 而不是整片丢弃——核心视野里刚改的方块必须留下。
+     */
+    static final int MAX_PENDING = 4096;
+
+    /** 暂存分组键：维度 + 区块坐标（flush 的半径判定与接收者去重都以区块为单位）。 */
+    private record ChunkKey(ResourceKey<Level> dimension, int chunkX, int chunkZ) {
+    }
+
+    /**
+     * 待发送的方块变更：{@code ChunkKey → (BlockPos → 最后一次写入的状态)}。
+     *
+     * <p>两层都用 {@code accessOrder=true} 的 {@link LinkedHashMap}：外层按"最近有没有新的变更"
+     * 排序，内层按"最近有没有被改写"排序，于是 {@link #trim()} 直接取迭代器的第一个元素就是最旧的。
+     */
+    private static final Map<ChunkKey, LinkedHashMap<BlockPos, BlockState>> PENDING =
+            new LinkedHashMap<>(64, 0.75F, true);
+
+    /** {@link #PENDING} 里的方块总条数（跨所有分组），用于 O(1) 判上限。 */
+    private static int pendingEntries;
+
+    private RemoteViewBlockWatcher() {
+    }
+
+    /**
+     * 记录一次方块落定（由 {@code LevelChunk#setBlockState} 的 RETURN 注入调用）。
+     *
+     * <p>这里只入暂存、不发包：同一个方块在本 tick 内可能被改好几次，发中间态纯属浪费带宽。
+     *
+     * @param level 发生变更的 Level；非 {@link ServerLevel} 直接忽略（客户端也走同一个 setBlockState）
+     * @param pos   变更坐标（调用方可能传可变 {@code BlockPos}，入表前取不可变副本）
+     * @param state 变更后的实际状态（<b>不是</b> {@code setBlockState} 的返回值——那个是旧状态）
+     */
+    public static void onBlockChanged(Level level, BlockPos pos, BlockState state) {
+        if (!(level instanceof ServerLevel) || pos == null || state == null) {
+            return;
+        }
+        // 没有任何「玩家 × 门」订阅时整条链路都无意义：这里 O(1) 挡掉，
+        // 免得世界生成、区块装饰这类大规模 setBlockState 白填一遍暂存表。
+        if (PortalViewStreamer.trackedRegions() == 0) {
+            return;
+        }
+        ResourceKey<Level> dimension = level.dimension();
+        int chunkX = pos.getX() >> 4;
+        int chunkZ = pos.getZ() >> 4;
+        ChunkKey key = new ChunkKey(dimension, chunkX, chunkZ);
+        LinkedHashMap<BlockPos, BlockState> blocks = PENDING.get(key);
+        if (blocks == null) {
+            blocks = new LinkedHashMap<>(16, 0.75F, true);
+            PENDING.put(key, blocks);
+        }
+        // 同坐标只留最后一次写入：put 覆盖时不会新增条数，所以只有"首次出现"才计数。
+        if (blocks.put(pos.immutable(), state) == null) {
+            pendingEntries++;
+            trim();
+        }
+    }
+
+    /**
+     * 每 tick flush 一次（由 {@code ServerTickEvent.Post} 调用）。
+     *
+     * <p>两件事：① 丢弃已经没有对应订阅的暂存项（玩家走开、门被清除、换侧）；
+     * ② 把剩下的逐方块发给命中的订阅者。
+     */
+    public static void tick(MinecraftServer server) {
+        if (server == null || PENDING.isEmpty()) {
+            return;
+        }
+        // 每 tick 只取一次订阅快照：setBlockState 路径上每次调用都去问一遍会是 O(变更数 × 订阅数)。
+        List<PortalViewStreamer.Subscription> subscriptions = PortalViewStreamer.subscriptions();
+        Map<ResourceKey<Level>, List<PortalViewStreamer.Subscription>> byDimension = new HashMap<>();
+        for (PortalViewStreamer.Subscription subscription : subscriptions) {
+            byDimension.computeIfAbsent(subscription.dimension(), ignored -> new ArrayList<>())
+                    .add(subscription);
+        }
+        Iterator<Map.Entry<ChunkKey, LinkedHashMap<BlockPos, BlockState>>> chunks = PENDING.entrySet().iterator();
+        while (chunks.hasNext()) {
+            Map.Entry<ChunkKey, LinkedHashMap<BlockPos, BlockState>> entry = chunks.next();
+            ChunkKey key = entry.getKey();
+            LinkedHashMap<BlockPos, BlockState> blocks = entry.getValue();
+            List<PortalViewStreamer.Subscription> matched = match(byDimension.get(key.dimension()), key);
+            if (matched.isEmpty()) {
+                // 这片区块已经没人看了（玩家离开门口 / 门被清除 / 换到了另一侧）：直接丢，不发。
+                pendingEntries -= blocks.size();
+                chunks.remove();
+                continue;
+            }
+            String dimensionId = key.dimension().location().toString();
+            for (Map.Entry<BlockPos, BlockState> block : blocks.entrySet()) {
+                int stateId = Block.getId(block.getValue());
+                BlockPos pos = block.getKey();
+                for (PortalViewStreamer.Subscription subscription : matched) {
+                    PacketDistributor.sendToPlayer(subscription.player(), new RemoteBlockUpdatePayload(
+                            dimensionId, pos.getX(), pos.getY(), pos.getZ(), stateId));
+                }
+            }
+            pendingEntries -= blocks.size();
+            chunks.remove();
+        }
+        // 所有分组都已出队；兜底归零，避免任何分支漏减后上限判定永久失真。
+        pendingEntries = 0;
+    }
+
+    /** 该区块落在哪些订阅的推送半径内；同一玩家有多扇门重叠时只保留一条（一包就够）。 */
+    private static List<PortalViewStreamer.Subscription> match(
+            List<PortalViewStreamer.Subscription> candidates, ChunkKey key) {
+        if (candidates == null || candidates.isEmpty()) {
+            return List.of();
+        }
+        List<PortalViewStreamer.Subscription> matched = new ArrayList<>(candidates.size());
+        Set<UUID> players = new HashSet<>(candidates.size());
+        for (PortalViewStreamer.Subscription subscription : candidates) {
+            if (Math.abs(key.chunkX() - subscription.centerChunkX()) > subscription.radiusChunks()
+                    || Math.abs(key.chunkZ() - subscription.centerChunkZ()) > subscription.radiusChunks()) {
+                continue;
+            }
+            if (players.add(subscription.playerId())) {
+                matched.add(subscription);
+            }
+        }
+        return matched;
+    }
+
+    /** 超出上限时按"最久没被更新"的顺序丢单条，而不是整片丢：核心视野里刚改的方块必须留下。 */
+    private static void trim() {
+        while (pendingEntries > MAX_PENDING && !PENDING.isEmpty()) {
+            Iterator<Map.Entry<ChunkKey, LinkedHashMap<BlockPos, BlockState>>> chunks = PENDING.entrySet().iterator();
+            if (!chunks.hasNext()) {
+                return;
+            }
+            Map.Entry<ChunkKey, LinkedHashMap<BlockPos, BlockState>> eldest = chunks.next();
+            LinkedHashMap<BlockPos, BlockState> blocks = eldest.getValue();
+            Iterator<BlockPos> oldest = blocks.keySet().iterator();
+            if (oldest.hasNext()) {
+                oldest.next();
+                oldest.remove();
+                pendingEntries--;
+            }
+            if (blocks.isEmpty()) {
+                chunks.remove();
+            }
+        }
+    }
+
+    /** 诊断/测试：当前暂存（尚未 flush）的方块变更条数。 */
+    public static int pending() {
+        return pendingEntries;
+    }
+
+    /** 服务端停止时清空暂存（与 {@link PortalViewStreamer#reset()} 一起调用）。 */
+    public static void reset() {
+        PENDING.clear();
+        pendingEntries = 0;
+    }
+}

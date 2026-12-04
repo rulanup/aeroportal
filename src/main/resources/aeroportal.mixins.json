@@ -3,6 +3,8 @@
   "package": "com.aeroportal.mixin",
   "compatibilityLevel": "JAVA_21",
   "mixins": [
+    "AbstractContainerMenuMixin",
+    "LevelChunkBlockChangeMixin",
     "ServerGamePacketListenerAccessor"
   ],
   "client": [
@@ -11,7 +13,9 @@
     "client.EntityRenderDispatcherMixin",
     "client.FrustumMixin",
     "client.LevelRendererMixin",
+    "client.MinecraftAttackMixin",
     "client.MinecraftMixin",
+    "client.MinecraftUseItemMixin",
     "client.SectionOcclusionGraphMixin"
   ],
   "injectors": {
