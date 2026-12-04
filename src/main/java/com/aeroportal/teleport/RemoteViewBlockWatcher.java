@@ -67,6 +67,21 @@ public final class RemoteViewBlockWatcher {
     /** {@link #PENDING} 里的方块总条数（跨所有分组），用于 O(1) 判上限。 */
     private static int pendingEntries;
 
+    /**
+     * 需要**整块重发**才能刷新光照的区块 → 最早可发的 gameTime。
+     *
+     * <p>增量通道只带 blockStateId，客户端的光照数组永远停在快照时刻，所以「放火把」
+     * 会出现「火把本体亮、周围地面黑」。这里记下受影响的区块，延迟几 tick 后整块重发。
+     *
+     * <p>为什么延迟：光照引擎的收敛是异步的——{@code LevelChunk#setBlockState} 只是把坐标
+     * {@code checkBlock} 进队列，真正的计算在 light mailbox 上跑，变更当 tick 读到的
+     * {@code DataLayer} 一定是旧值。实测 2 tick 足够（1 tick 常还在 sorterMailbox 里）。
+     */
+    private static final Map<ChunkKey, Long> LIGHT_REFRESH = new LinkedHashMap<>();
+
+    /** 光照收敛的保守等待（tick）。取 2 而不是 1：1 tick 时常还在 sorterMailbox 排队。 */
+    private static final int LIGHT_REFRESH_DELAY_TICKS = 2;
+
     private RemoteViewBlockWatcher() {
     }
 
@@ -79,7 +94,7 @@ public final class RemoteViewBlockWatcher {
      * @param pos   变更坐标（调用方可能传可变 {@code BlockPos}，入表前取不可变副本）
      * @param state 变更后的实际状态（<b>不是</b> {@code setBlockState} 的返回值——那个是旧状态）
      */
-    public static void onBlockChanged(Level level, BlockPos pos, BlockState state) {
+    public static void onBlockChanged(Level level, BlockPos pos, BlockState previous, BlockState state) {
         if (!(level instanceof ServerLevel serverLevel) || pos == null || state == null) {
             return;
         }
@@ -107,6 +122,18 @@ public final class RemoteViewBlockWatcher {
         int chunkX = pos.getX() >> 4;
         int chunkZ = pos.getZ() >> 4;
         ChunkKey key = new ChunkKey(dimension, chunkX, chunkZ);
+        // 这次变更动了「发光量」或「是否遮挡」→ 该区块的光照需要整块刷新。
+        //
+        // 判据必须用**新旧对比**：只看新状态识别不出「把火把挖掉」这种变暗。
+        // `previous == null` 说明原版没给旧状态（理论上不会走到，因为无变化时 mixin 已提前 return），
+        // 保守起见按「可能影响光照」处理。
+        if (previous == null
+                || previous.getLightEmission() != state.getLightEmission()
+                || previous.canOcclude() != state.canOcclude()) {
+            LIGHT_REFRESH.put(key, level.getServer() == null
+                    ? level.getGameTime() + LIGHT_REFRESH_DELAY_TICKS
+                    : level.getServer().getTickCount() + LIGHT_REFRESH_DELAY_TICKS);
+        }
         LinkedHashMap<BlockPos, BlockState> blocks = PENDING.get(key);
         if (blocks == null) {
             blocks = new LinkedHashMap<>(16, 0.75F, true);
@@ -126,7 +153,12 @@ public final class RemoteViewBlockWatcher {
      * ② 把剩下的逐方块发给命中的订阅者。
      */
     public static void tick(MinecraftServer server) {
-        if (server == null || PENDING.isEmpty()) {
+        if (server == null) {
+            return;
+        }
+        // 光照刷新排在增量之前：它可能把整片区块覆盖掉，先发能省掉同一 tick 的逐方块包。
+        flushLightRefresh(server);
+        if (PENDING.isEmpty()) {
             return;
         }
         // 每 tick 只取一次订阅快照：setBlockState 路径上每次调用都去问一遍会是 O(变更数 × 订阅数)。
@@ -162,6 +194,52 @@ public final class RemoteViewBlockWatcher {
         }
         // 所有分组都已出队；兜底归零，避免任何分支漏减后上限判定永久失真。
         pendingEntries = 0;
+    }
+
+    /**
+     * 把到期需要刷新光照的区块整块重发给订阅者。
+     *
+     * <p>只发「真的有人在看」的区块：{@link #match} 已经按推送半径筛过，并顺手按玩家去重
+     * （同一玩家有多扇门重叠时只发一次）。没人看就丢掉，不占带宽也不占表。
+     */
+    private static void flushLightRefresh(MinecraftServer server) {
+        if (LIGHT_REFRESH.isEmpty()) {
+            return;
+        }
+        List<PortalViewStreamer.Subscription> subscriptions = PortalViewStreamer.subscriptions();
+        if (subscriptions.isEmpty()) {
+            // 没有任何订阅：连重发的意义都没有，直接清空（否则表会一直攒到天荒地老）。
+            LIGHT_REFRESH.clear();
+            return;
+        }
+        Map<ResourceKey<Level>, List<PortalViewStreamer.Subscription>> byDimension = new HashMap<>();
+        for (PortalViewStreamer.Subscription subscription : subscriptions) {
+            byDimension.computeIfAbsent(subscription.dimension(), ignored -> new ArrayList<>())
+                    .add(subscription);
+        }
+        long now = server.getTickCount();
+        Iterator<Map.Entry<ChunkKey, Long>> due = LIGHT_REFRESH.entrySet().iterator();
+        while (due.hasNext()) {
+            Map.Entry<ChunkKey, Long> entry = due.next();
+            if (entry.getValue() > now) {
+                continue;
+            }
+            due.remove();
+            ChunkKey key = entry.getKey();
+            List<PortalViewStreamer.Subscription> matched = match(byDimension.get(key.dimension()), key);
+            if (matched.isEmpty()) {
+                continue;
+            }
+            ServerLevel level = server.getLevel(key.dimension());
+            if (level == null) {
+                continue;
+            }
+            net.minecraft.world.level.ChunkPos chunkPos =
+                    new net.minecraft.world.level.ChunkPos(key.chunkX(), key.chunkZ());
+            for (PortalViewStreamer.Subscription subscription : matched) {
+                PortalViewStreamer.resendChunk(subscription.player(), level, chunkPos);
+            }
+        }
     }
 
     /** 该区块落在哪些订阅的推送半径内；同一玩家有多扇门重叠时只保留一条（一包就够）。 */
@@ -212,6 +290,7 @@ public final class RemoteViewBlockWatcher {
 
     /** 服务端停止时清空暂存（与 {@link PortalViewStreamer#reset()} 一起调用）。 */
     public static void reset() {
+        LIGHT_REFRESH.clear();
         PENDING.clear();
         pendingEntries = 0;
     }

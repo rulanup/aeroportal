@@ -395,13 +395,48 @@ public final class CrossPortalInteractionService {
         Vec3 to = from.add(toVec(hit.exitDirection()).scale(Math.max(0.0, hit.remainingReach())));
         BlockHitResult real = level.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE,
                 ClipContext.Fluid.NONE, player));
-        if (real.getType() != HitResult.Type.BLOCK || !real.getBlockPos().equals(pos)) {
+        if (real.getType() != HitResult.Type.BLOCK) {
             return false;
+        }
+        BlockPos realPos = real.getBlockPos();
+        if (!realPos.equals(pos)) {
+            // **多格方块（门）的上下半格宽容。**
+            //
+            // 门有两格高，客户端远端快照与服务端各算一次 clip，可能一个命中下半格、
+            // 一个命中上半格（尤其门刚被打开、远端快照还差一 tick 时，outline 盒子本身都不同）。
+            // 严格相等会把这类交互整条丢掉——而 `DoorBlock#useWithoutItem` 本来就是
+            // 用 `HALF` 反查另一半、对整扇门生效，命中哪一半没有语义差别。
+            // 所以只要「同一方块类型 + 同 X/Z + Y 相差 1」就接受，交给下面继续校验面。
+            var claimed = level.getBlockState(pos);
+            var actual = level.getBlockState(realPos);
+            if (claimed.getBlock() != actual.getBlock()
+                    || !claimed.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.HALF)
+                    || realPos.getX() != pos.getX() || realPos.getZ() != pos.getZ()
+                    || Math.abs(realPos.getY() - pos.getY()) != 1) {
+                return false;
+            }
         }
         // 朝向也要校验，不能只校验坐标。命中面完全由客户端决定，而它决定的是「楼梯朝哪转、
         // 箱子/活塞/拉杆/告示牌朝哪边、火把贴哪一面」——只卡坐标等于把这几件事的裁决权交给客户端，
         // 而它们正是「过门后朝向错」类缺陷的唯一来源。这里用同一条服务端射线复核，代价是每次交互多一次 clip。
-        return real.getDirection() == face;
+        if (real.getDirection() == face) {
+            return true;
+        }
+        // 面不一致时的宽容**只给「useWithoutItem 完全不读命中面」的方块**。
+        //
+        // 门 / 活板门 / 栅栏门被右键时只是切换 OPEN/POWERED，
+        // `DoorBlock#useWithoutItem`、`TrapDoorBlock#useWithoutItem`、
+        // `FenceGateBlock#useWithoutItem` 的实现里都没有读过 hit 的 Direction。
+        // 它们的 outline 又随 OPEN/FACING/HINGE 变化（且门还分上下半格），
+        // 客户端远端快照与服务端各算一次 clip 时最容易在这一类方块上分歧——
+        // 而分歧的代价是整条交互被静默丢弃（实机表现：拉杆按钮有声音、门类完全没有）。
+        //
+        // 反过来说，楼梯/箱子/活塞/拉杆/告示牌/火把这些**朝向由命中面决定**的方块
+        // 仍然必须严格匹配，否则就是把「过门后朝向错」的裁决权交回客户端。
+        var state = level.getBlockState(pos);
+        return state.getBlock() instanceof net.minecraft.world.level.block.DoorBlock
+                || state.getBlock() instanceof net.minecraft.world.level.block.TrapDoorBlock
+                || state.getBlock() instanceof net.minecraft.world.level.block.FenceGateBlock;
     }
 
     /**
@@ -421,7 +456,7 @@ public final class CrossPortalInteractionService {
         InteractionHand hand = payload.offhand() ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
         ItemStack stack = player.getItemInHand(hand);
         int beforeMenu = player.containerMenu.containerId;
-        boolean acted;
+        boolean acted = false;
         try {
             if (payload.place()) {
                 // 上下文必须在这里建：幂等闸要读的 replaceClicked 就是构造期算出来的那一个，
@@ -475,18 +510,36 @@ public final class CrossPortalInteractionService {
         } catch (RuntimeException failure) {
             AeroPortals.LOGGER.warn("{} cross-portal interaction failed at {} in {}: {}",
                     AeroPortals.MODID, pos, target.dimension().location(), failure.toString());
-            return;
-        }
-        boolean menuOpened = player.containerMenu.containerId != beforeMenu;
-        if (menuOpened) {
-            // 400 tick ≈ 20 秒；每次 stillValid 命中都会续期，见 CrossPortalContainerSession
-            CrossPortalContainerSession.remember(player, target.dimension(), pos,
-                    CrossPortalContainerSession.DEFAULT_TICKS);
-        }
-        // 挥手是给<b>其他玩家</b>看的表现：原版只在 consumesAction 时挥，
-        // 这里把"打开了容器"也算上，否则隔门开箱子在别人眼里完全没有动作。
-        if (acted || menuOpened) {
-            player.swing(hand, true);
+        } finally {
+            // **容器会话登记必须在 finally 里，不能放在 try 之后。**
+            //
+            // 原因：`useWithoutItem` 内部 `ServerPlayer#openMenu` 的执行顺序是
+            // `createMenu`（箱子音在这里响）→ 发 `ClientboundOpenScreenPacket` → `initMenu`
+            // → `containerMenu = menu` → 抛 `PlayerContainerEvent.Open`。
+            // 最后那一步是**外部监听器**，加上 `ChestBlock` 自己的 `awardStat` /
+            // `angerNearbyPiglins`，都可能抛 RuntimeException。
+            // 一旦在 `containerMenu` 已经换成新菜单之后抛出，原先的 `catch` 会直接 return、
+            // 跳过登记 → 下一 tick `ServerPlayer#tick` 的 `!containerMenu.stillValid(this)`
+            // 立刻 `closeContainer()`。实机表现就是「箱子打开音效有、界面闪一下就关」，
+            // 而且日志里只有一条 warn —— 极难归因。
+            //
+            // `containerMenu.containerId != beforeMenu` 这个判据本身是可靠的：
+            // `containerCounter` 只在 1..100 循环，而 `inventoryMenu` 的 id 恒为 0。
+            boolean menuOpened = player.containerMenu.containerId != beforeMenu;
+            if (menuOpened) {
+                // 400 tick ≈ 20 秒；每次 stillValid 命中都会续期，见 CrossPortalContainerSession
+                CrossPortalContainerSession.remember(player, target.dimension(), pos,
+                        CrossPortalContainerSession.DEFAULT_TICKS);
+                debug("{} cross-portal container session registered: player={} pos={} dim={} "
+                                + "containerId={} before={} tick={}",
+                        AeroPortals.MODID, player.getUUID(), pos, target.dimension().location(),
+                        player.containerMenu.containerId, beforeMenu, target.getGameTime());
+            }
+            // 挥手是给<b>其他玩家</b>看的表现：原版只在 consumesAction 时挥，
+            // 这里把"打开了容器"也算上，否则隔门开箱子在别人眼里完全没有动作。
+            if (acted || menuOpened) {
+                player.swing(hand, true);
+            }
         }
     }
 

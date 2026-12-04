@@ -233,12 +233,18 @@ public final class CrossPortalSoundForwarder {
                     continue;
                 }
                 ResourceKey<Level> srcDim = link.dimA();
-                if (srcDim.equals(dstDim)) {
-                    continue;
-                }
+                // 同维度**不能整段跳过**。原版 broadcast 会把传入的 player 当 except 排除
+                // （ServerLevel#playSeededSound → PlayerList#broadcast），而隔门交互的方块音
+                // （拉杆/门/活板门/栅栏门/按钮按下）传的 player 就是操作者本人——
+                // 再加上 MinecraftUseItemMixin 在 HEAD 取消了客户端预测，
+                // 操作者在「原版送达」与「客户端预测」两条路上同时被排除，必然静音。
+                //
+                // 所以改成**逐听众**判定：由 forwardThrough 里的距离守卫决定「原版是否已经发给他」，
+                // 保证任意听众恰好被其中一条路径送达（划分，不是叠加）。
+                boolean sameDimension = srcDim.equals(dstDim);
                 try {
                     forwardThrough(links, link, srcDim, targetLevel, soundPos, audibleRadius,
-                            sound, source, volume, pitch);
+                            sound, source, volume, pitch, sameDimension);
                 } catch (RuntimeException broken) {
                     // 单条门的几何解析失败（子层级姿态缺失/坏存档）只跳过这一条：
                     // 一条坏记录不该让同维度其它门的声音一起消失。
@@ -260,7 +266,8 @@ public final class CrossPortalSoundForwarder {
      */
     private static void forwardThrough(PortalLinkManager links, PortalLink link, ResourceKey<Level> srcDim,
                                        ServerLevel targetLevel, Vector3d soundPos, float audibleRadius,
-                                       Holder<SoundEvent> sound, SoundSource source, float volume, float pitch) {
+                                       Holder<SoundEvent> sound, SoundSource source, float volume, float pitch,
+                                       boolean sameDimension) {
         MinecraftServer server = targetLevel.getServer();
         if (server == null) {
             return;
@@ -295,6 +302,18 @@ public final class CrossPortalSoundForwarder {
                 continue;
             }
             if (!withinRange(srcCenter, eyePosition(listener), LISTENER_RANGE)) {
+                continue;
+            }
+            // 同维度时，原版 broadcast 已经把这条声音发给了「除 except 之外、且距离够近」的听众。
+            // 这里按同一把尺子（可听半径 audibleRadius，就是 PlayerList#broadcast 用的 getRange(volume)）
+            // 把人减掉，保证任意听众恰好被一条路径送达：
+            //   · 拉杆/门/活板门/栅栏门（except = 操作者本人）：操作者不在原版集合 → 由我们发，恰好 1 声；
+            //   · 箱子（except = null）且距离 < 半径：原版已发 → 我们跳过，恰好 1 声；
+            //   · 门口其他玩家：同上，二选一。
+            // 跨维度（sameDimension == false）时原版一个都发不到，这个守卫不生效。
+            if (sameDimension
+                    && listener.getEyePosition().distanceToSqr(soundPos.x, soundPos.y, soundPos.z)
+                    < (double) audibleRadius * audibleRadius) {
                 continue;
             }
             // 协商判定必须排在领取限流额度**之前**：额度是 8 条/玩家/tick 的稀缺资源，

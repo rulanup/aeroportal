@@ -399,6 +399,45 @@ public final class PortalViewStreamer {
         }
     }
 
+    /**
+     * 把一片区块**整块**重发给某个玩家（含光照层）。
+     *
+     * <p><b>为什么需要这条路：</b>增量通道（{@code RemoteBlockUpdatePayload}）只带
+     * {@code blockStateId}，客户端的 {@code RemoteChunkData#withBlockState} 也从不触碰
+     * {@code skyLight}/{@code blockLight} 数组。于是「隔门放一支火把」会出现
+     * 「火把本体亮（{@code LevelRenderer} 会把亮度提升到 {@code getLightEmission}）、
+     * 周围地面仍旧黑」——几何变了、亮度停在快照时刻。
+     *
+     * <p>修法刻意选**整块重发**而不是新增光照增量包：
+     * ① 零新协议、零客户端改动（{@code RemoteChunkData.decode} 本来就读 SkyLight/BlockLight，
+     *    而 {@code RemoteChunkStorage.put} 会造新实例，{@code RemoteMeshCache} 按身份失效自动重烘焙）；
+     * ② 手工放置/破坏光源是低频操作，一个区块几十 KB 可接受；
+     * ③ 光照引擎的收敛是**异步**的（{@code checkBlock} 只入队，实际计算在 light mailbox 上），
+     *    增量包还得自己算「受影响区段 + 邻域」，反而更容易错。
+     *
+     * <p><b>硬约束：</b>绝不能在服务端调 {@code runLightUpdates()}——
+     * {@code ThreadedLevelLightEngine#runLightUpdates} 直接抛 {@code UnsupportedOperationException}。
+     * 这里只是「读当前状态并序列化」，光照由引擎自己在后续 tick 收敛；调用方延迟 2 tick 再发即可。
+     */
+    public static void resendChunk(ServerPlayer player, ServerLevel level, ChunkPos pos) {
+        if (player == null || level == null || pos == null) {
+            return;
+        }
+        try {
+            ChunkAccess chunk = level.getChunk(pos.x, pos.z, ChunkStatus.FULL, true);
+            if (chunk == null) {
+                return;
+            }
+            CompoundTag tag = net.minecraft.world.level.chunk.storage.ChunkSerializer.write(level, chunk);
+            PacketDistributor.sendToPlayer(player, new PortalChunkPayload(
+                    level.dimension().location().toString(), pos.x, pos.z, tag));
+        } catch (RuntimeException broken) {
+            // 单块重发失败不该冒回服务端 tick：光照刷新是增强项，丢了只是那一格亮度晚一点。
+            AeroPortals.LOGGER.debug("{} cross-portal chunk resend failed at {} {}: {}",
+                    AeroPortals.MODID, level.dimension().location(), pos, broken.toString());
+        }
+    }
+
     private static void sendTerrain(ServerPlayer player, ServerLevel level, Pending pending) {
         int size = 16;
         int baseX = (pending.centerChunkX() << 4) + 8 - size / 2;

@@ -46,12 +46,22 @@ final class RemoteBlockView implements BlockAndTintGetter {
      *              只是落在主相机 ViewArea 之外画不出来；这种区块直接读真实世界，
      *              方块状态与光照都是最新的，不必干等网络包。
      */
+    // 这个视图所代表的维度有没有天空光（下界/末地没有）。决定 missingLight 的缺省值。
+    //
+    // 原实现只在 dimensionState != null 时才看 hasSkyLight()，而同维度视图的 dimensionState
+    // 恒为 null（见下面第一个构造器），于是「同维度 + 下界 + 中远距离」这一组合会把缺失的
+    // 天空光当成 15 —— 地下房间在门内被画成惨白。
+    private final boolean hasSkyLight;
+
     RemoteBlockView(Map<Long, RemoteChunkData> chunks, net.minecraft.world.level.Level local,
                     int minY, int maxY) {
         this.chunks = chunks;
         this.local = local;
         this.registryAccess = local == null ? null : local.registryAccess();
         this.dimensionState = null;
+        // 同维度视图：直接问本地维度的维度类型。拿不到 Level 时保守按「有天空光」——
+        // 那是主世界的常态，也保留了改造前的行为。
+        this.hasSkyLight = local == null || local.dimensionType().hasSkyLight();
         this.minY = minY;
         this.maxY = maxY;
     }
@@ -63,6 +73,7 @@ final class RemoteBlockView implements BlockAndTintGetter {
         this.local = null;
         this.registryAccess = registryAccess;
         this.dimensionState = dimensionState;
+        this.hasSkyLight = dimensionState == null || dimensionState.hasSkyLight();
         this.minY = dimensionState.minBuildHeight();
         this.maxY = dimensionState.minBuildHeight() + dimensionState.height();
     }
@@ -193,7 +204,9 @@ final class RemoteBlockView implements BlockAndTintGetter {
     }
 
     private int missingLight(LightLayer layer) {
-        return layer == LightLayer.SKY && (dimensionState == null || dimensionState.hasSkyLight()) ? 15 : 0;
+        // 缺省值必须跟着「这个维度有没有天空光」走：
+        // 有 → 15（没下发光照的区段按露天处理）；没有 → 0（下界/末地本来就没有天空光）。
+        return layer == LightLayer.SKY && hasSkyLight ? 15 : 0;
     }
 
     /** 无 Level/群系注册表时也能尊重草、树叶、水各自的 resolver；颜色为原版平原色。 */

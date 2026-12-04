@@ -5,6 +5,7 @@
   "mixins": [
     "AbstractContainerMenuMixin",
     "ContainerStillValidMixin",
+    "CompoundContainerStillValidMixin",
     "LevelChunkBlockChangeMixin",
     "ServerGamePacketListenerAccessor"
   ],

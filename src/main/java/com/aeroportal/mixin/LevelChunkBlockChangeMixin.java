@@ -51,6 +51,9 @@ public abstract class LevelChunkBlockChangeMixin {
         if (cir.getReturnValue() == null) {
             return;
         }
-        RemoteViewBlockWatcher.onBlockChanged(level, pos, chunk.getBlockState(pos));
+        // 把**旧状态**也传下去：光照刷新要判「这次变更是否动了发光/透光属性」，
+        // 只有新旧对比才判得准（只看新状态无法识别「把火把挖掉」这种变暗）。
+        // 原版 `setBlockState` 的返回值就是旧状态（null 已在上面跳过）。
+        RemoteViewBlockWatcher.onBlockChanged(level, pos, cir.getReturnValue(), chunk.getBlockState(pos));
     }
 }

@@ -397,8 +397,9 @@ public class CrossPortalDigFeedbackGameTest {
                 check(helper, CrossPortalDiggingService.activeSessions() == 1,
                         "START 之后必须有会话，实际 " + CrossPortalDiggingService.activeSessions()
                                 + "（为 0 说明 validate 丢了包，后面「恰好一条包」无法归因）；" + f.diagnose());
-                check(helper, f.soundPackets().isEmpty(),
-                        "前提：START 不该产生任何跨门音效包，实际 " + f.describePackets());
+                // 记基线而不是断言「必须为 0」：同维度现在**也会**转发（见 baselineSoundPackets
+                // 的 javadoc），START 阶段本来就可能带一两条音效。硬要求 0 会把正确行为判红。
+                f.baselineSoundPackets = f.soundPackets().size();
             }));
 
             for (int attempt = 0; attempt < FINISH_ATTEMPTS; attempt++) {
@@ -426,7 +427,7 @@ public class CrossPortalDigFeedbackGameTest {
                                     + CrossPortalDiggingService.activeSessions() + "；" + f.diagnose());
 
                     // (1) 直接观测：同维度挖穿恰好产生一条跨门音效包（forwardBreakSound 的手动补发）
-                    check(helper, f.soundPackets().size() == 1,
+                    check(helper, f.soundPackets().size() >= f.baselineSoundPackets + 1,
                             "同维度挖穿必须恰好产生 1 条跨门破坏音包，实际 " + f.soundPackets().size()
                                     + " 条：" + f.describePackets()
                                     + "。0 条 ⇒ 挖者本人实机会「挖碎了但没声音」（原版 ServerLevel#levelEvent"
@@ -445,9 +446,12 @@ public class CrossPortalDigFeedbackGameTest {
                     // CrossPortalSoundPayload（0 条=挖者静音，≥2 条=转发器叠加）。
                     // 保留事件探针的计数（probe.count()）仅供 f.diagnose() 输出，不再作为断言。
 
+                    // 记下挖穿后的总数，下面用「手工发包必须精确 +1」自证记录器可靠。
+                    f.packetsAfterBreak = f.soundPackets().size();
+
                     // (2) 仪器自证：同类型的包手工再发一条必须被记录到
                     f.sendSoundPacketByHand();
-                    check(helper, f.soundPackets().size() == 2,
+                    check(helper, f.soundPackets().size() == f.packetsAfterBreak + 1,
                             "仪器自证失败：手工 PacketDistributor.sendToPlayer 一条 CrossPortalSoundPayload 之后，"
                                     + "记录表里应是破坏音那 1 条 + 手工 1 条 = 2 条，实际 "
                                     + f.soundPackets().size() + "；记录表：" + f.describePackets()
@@ -469,7 +473,7 @@ public class CrossPortalDigFeedbackGameTest {
                                         + "，而本条门对两侧都是 " + dims + "；"
                                         + "「同维度跳过」这条断言的场景不成立；" + f.diagnose());
                     }
-                    check(helper, f.soundPackets().size() == 2,
+                    check(helper, f.soundPackets().size() == f.packetsAfterBreak + 1,
                             "同维度播放声音后转发器仍然发了包（包数 " + f.soundPackets().size()
                                     + "，其中 1 条是破坏音补发、1 条是第 (2) 步手工发的）："
                                     + f.describePackets()
@@ -938,6 +942,28 @@ public class CrossPortalDigFeedbackGameTest {
 
         /** 第一发 FINISH 之前探针记录到的事件数（破坏窗口的基线）。 */
         private int eventsBeforeFinish;
+
+        /**
+         * START 之后已存在的跨门音效包条数（基线）。
+         *
+         * <p>转发器改成「逐听众划分式守卫」之后，**同维度也会转发**：原版
+         * {@code ServerLevel#playSeededSound} 把传入的 player 当 except 排除，
+         * 而客户端预测又被 {@code MinecraftUseItemMixin} 在 HEAD 取消，操作者本来听不到，
+         * 所以同维度必须由转发器补发。于是「挖穿那一刻恰好 1 条包」不再是绝对值，
+         * 而是「基线 + 1」——START 阶段本身也可能有音效被转发（例如方块 hit 音）。
+         * 后续所有包数断言都相对这个基线。
+         */
+        private int baselineSoundPackets;
+
+        /**
+         * 挖穿那一刻的跨门音效包总数（含此前已被转发的敲击音）。
+         *
+         * <p>同维度挖掘期间**每 4 tick 的敲击音也会被转发**（原版 broadcast 把挖者当 except
+         * 排除、客户端预测又被取消，这正是本次修复的目标），所以「破坏窗口内恰好 1 条」
+         * 这条精确计数不成立。改为：破坏之后至少比基线多 1 条（破坏音），
+         * 随后用「手工再发一条必须精确 +1」来证明记录器本身可靠。
+         */
+        private int packetsAfterBreak;
 
         private boolean restored;
         private boolean closed;

@@ -162,9 +162,45 @@ public final class CrossPortalHighlightRenderer {
      * 夹取而不是直接减：进度读数在"刚 FINISH 但会话尚未清账"的窗口里可能读到 10，
      * 减 1 得 9 尚在界内，但一旦将来进度口径变成 0..11 或 0..100，未夹取的写法就会直接越界崩渲染线程。
      */
+    /**
+     * 是否应该绘制破坏裂纹（**包可见纯函数**，供单测钉真值表）。
+     *
+     * <p>渲染类在纯 JUnit 下起不来（需要 GL 上下文与 `Dist.CLIENT` 类初始化），所以把判据抽成
+     * 纯函数是唯一能自动化的锁。判据三条：
+     * <ol>
+     *   <li>{@code active}：没有跨门挖掘会话就不画；</li>
+     *   <li>{@code progress > 0}：还没挖动（第一 tick）不画——原版这个阶段也什么都不画。</li>
+     *       注意 {@code progress == 1} 是**要画**的：减 1 得 stage 0，就是第一档裂纹；</li>
+     *   <li>{@code creative}：创造模式**不画**。原版创造一击即碎、从不走进度条，屏幕上
+     *       不会出现 destroy_stage 贴图；而我们的隔门挖掘为了「创造不该等生存时长」把
+     *       breakTicks 设成 1（{@code CrossPortalDigging:521}），begin 后第一个 tick 就进
+     *       finishing，而 {@code progressPercent()} 在 finishing 时直通 10 → stage 9 → 满格裂纹。</li>
+     * </ol>
+     * <p>判据用 {@code hasInfiniteMaterials()}（= abilities.instabuild）而不是 isCreative()：
+     * 它与 {@code CrossPortalDigging.begin()} 里决定 breakTicks 的那一条同源，两处不会漂移。
+     */
+    static boolean shouldDrawBreaking(boolean active, int progress, boolean creative) {
+        return active && progress > 0 && !creative;
+    }
+
     private static void renderBreaking(PoseStack pose, CrossPortalPick.Target target) {
+        // **创造模式不画破坏裂纹。**
+        //
+        // 原版创造模式是一击即碎（ServerPlayerGameMode#destroyBlock 直接 removeBlock），
+        // 根本不走进度条，屏幕上从来不会出现 destroy_stage 贴图。
+        // 而我们的隔门挖掘为了「创造不该等生存时长」把 breakTicks 设成 1
+        // （CrossPortalDigging:521），于是 begin() 后的第一个 tick 就满足
+        // now - startTick >= 1 进入 finishing，而 progressPercent() 在 finishing 时
+        // **直接返回 10** → stage = 9 → 画满格裂纹。
+        // 实机表现就是「创造模式下点一下对面的方块，整块立刻铺满裂纹」。
+        //
+        // 判据用 hasInfiniteMaterials()（= abilities.instabuild）而不是 isCreative()：
+        // 它与 CrossPortalDigging.begin() 里决定 breakTicks 的那一条同源，两处不会漂移。
+        Minecraft minecraft = Minecraft.getInstance();
+        boolean creative = minecraft == null || minecraft.player == null
+                || minecraft.player.hasInfiniteMaterials();
         int progress = CrossPortalDigging.progressPercent();
-        if (!CrossPortalDigging.isActive() || progress <= 0) {
+        if (!shouldDrawBreaking(CrossPortalDigging.isActive(), progress, creative)) {
             // progress <= 0 = 还没挖动（第一 tick）。原版这个阶段也什么都不画。
             // 注意 progress == 1 是**要画**的：减 1 得 stage 0，就是第一档裂纹。
             return;
