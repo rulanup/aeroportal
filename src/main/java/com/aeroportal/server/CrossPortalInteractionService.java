@@ -73,7 +73,7 @@ import org.joml.Vector3d;
  * {@code ServerPlayer#tick} 会在下一 tick 直接关掉菜单。见
  * {@link CrossPortalContainerSession}。
  *
- * <h2>为什么放置要有一道幂等闸</h2>
+ * <h2>为什么放置要有两道幂等闸</h2>
  * <p>客户端一次短促点击可能在同一个 tick 里连发两个放置包：原版 {@code Minecraft#handleKeybinds}
  * 在按下的那一 tick 会从 {@code while (keyUse.consumeClick())} 与
  * {@code keyUse.isDown() && rightClickDelay == 0} 两条路径各调一次 {@code startUseItem}，
@@ -83,20 +83,35 @@ import org.joml.Vector3d;
  * {@code canPlace()} 为真——<b>它会在相邻格再放一块，看上去就是「一次点击多放一块、还往前一格」</b>。
  * 本类原有的 {@code targetsPos} 只比对坐标与朝向，射线仍然命中同一格同一面，拦不住这种情况。
  *
- * <p>所以放置分支在真正 {@code place} 之前加一道闸：<b>客户端说「往这一格放」，服务端却看到这一格
- * 已不可替换</b>，说明这个包是过期/重复的，直接丢弃。第二道防线是按 tick 去重
- * （{@link #PLACE_DEDUPE_TICKS}）：同一玩家在静默期内对同一 {@code (pos, face)} 的第二个包直接丢。
+ * <p>所以放置分支在真正 {@code place} 之前加两道闸：<b>客户端说「往这一格放」，服务端却看到这一格
+ * 已不可替换</b>（说明这个包是过期/重复的），以及<b>这一格的真实落点在静默期内刚被我们改过</b>
+ * （{@link #PLACE_DEDUPE_TICKS}），两者都直接丢弃。
+ * 去重键必须是<b>真实落点</b>而不是上报的 {@code (pos, face)}：同一次右键的两个包常常因为命中面不同
+ * 而算出不同的 {@code (pos, face)}，落点却相同或只差一格（见 {@link #isDuplicatePlacement}）。
  * 两道闸都只作用于 {@code payload.place() == true}：开箱子/按按钮/拉拉杆走的是交互分支，行为不变。
  *
  * <h2>线程模型</h2>
  * <p>只在服务端主线程调用（网络包处理已 enqueue 到主线程）。任何校验失败都<b>静默返回</b>：
  * 这是玩家每 tick 都可能触发的路径，刷日志既没用又会掩盖真正的问题；
- * 只有执行阶段抛出的异常才会记一条 warn，避免某个方块实现把玩家踢下线。
+ * 要定位「到底是哪一条闸挡住的」，开 {@link #DEBUG}（{@code -Daeroportal.crossPortalDebug=true}）——
+ * 每个 {@code return null} 都带一个短 reason 标识。只有执行阶段抛出的异常才会记一条 warn，
+ * 避免某个方块实现把玩家踢下线。
  */
 public final class CrossPortalInteractionService {
 
     /**
-     * 同一玩家对同一 {@code (pos, face)} 的放置静默期（tick）。
+     * 诊断开关：{@code -Daeroportal.crossPortalDebug=true}。
+     *
+     * <p>隔门右键"毫无反应"至少有三类完全不同的成因：包在 {@link #resolve} 里被某一条校验拒了、
+     * 落点被幂等闸判成重复、或者执行阶段抛了异常。光看代码判断不出是哪一条，而这条链路每 tick
+     * 都可能被调到——常态打开 info 只会淹没日志。所以只在这个开关打开时落 info，且每个拒绝点都带
+     * 一个短 reason 标识（{@code no-links} / {@code chunk-not-loaded} / {@code reach-exceeded} …）。
+     * 开关名与语义和 {@code CrossPortalDiggingService} 完全一致：一次排查只看一条链路。
+     */
+    private static final boolean DEBUG = Boolean.getBoolean("aeroportal.crossPortalDebug");
+
+    /**
+     * 同一玩家对同一<b>真实落点</b>的放置静默期（tick）。
      *
      * <p>取 4 与原版 {@code rightClickDelay} 同节奏，也与客户端节流
      * （{@code CrossPortalInteraction#MIN_SEND_INTERVAL_TICKS}）逐 tick 对齐：
@@ -107,8 +122,13 @@ public final class CrossPortalInteractionService {
     /** {@link #RECENT} 的清理阈值：只有超过它才做一次全表过期扫描，常态下零开销。 */
     private static final int RECENT_PURGE_THRESHOLD = 64;
 
-    /** 最近一次<b>真的放下了方块</b>的放置：落点 + 命中面 + 发生时的游戏刻。 */
-    private record RecentPlacement(BlockPos pos, Direction face, long tick) {
+    /**
+     * 最近一次<b>真的放下了方块</b>的放置：真实落点 + 发生时的游戏刻。
+     *
+     * <p>不记命中面：重复包常常因为命中面不同而算出不同的 {@code (pos, face)}，真实落点却是同一格
+     * （理由见 {@link #isDuplicatePlacement}）。
+     */
+    private record RecentPlacement(BlockPos pos, long tick) {
     }
 
     /**
@@ -129,6 +149,19 @@ public final class CrossPortalInteractionService {
     private CrossPortalInteractionService() {
     }
 
+    /**
+     * 诊断日志的唯一出口：只有 {@link #DEBUG} 打开时才真正写 info。
+     *
+     * <p>用系统属性而不是 {@code LOGGER.debug}：日志级别归玩家的日志配置管，排查时常常被别的模组
+     * 一起淹没；这里要的是"开关一开就只看跨门交互这一条链路"。参数是 {@code Object...} 而非预先
+     * 拼接的字符串——开关关着时不做字符串拼接，只在参数数组上有一点可忽略的分配。
+     */
+    private static void debug(String format, Object... args) {
+        if (DEBUG) {
+            AeroPortals.LOGGER.info(format, args);
+        }
+    }
+
     /** 一次校验通过的目标：目标维度 + 穿门命中结果。 */
     private record Resolved(ServerLevel level, CrossPortalRay.Hit hit) {
     }
@@ -144,11 +177,14 @@ public final class CrossPortalInteractionService {
             return;
         }
         if (player.isRemoved() || player.isSpectator()) {
+            debug("{} cross-portal interact dropped: player-unavailable player={} removed={} spectator={}",
+                    AeroPortals.MODID, player.getUUID(), player.isRemoved(), player.isSpectator());
             return;
         }
         // 第二道防线放在 resolve 之前：去重是纯记忆判断，不必为注定被丢的包再算一遍
         // 穿门射线与两次 clip（这条路径每 tick 都可能被调到）。
-        if (payload.place() && isDuplicatePlacement(player, payload)) {
+        // 这里只能拿上报的命中格粗筛（真实落点要等上下文建出来才知道），精确比对在 execute 里。
+        if (payload.place() && isDuplicatePlacement(player, payload.pos())) {
             return;
         }
         Resolved resolved = resolve(player, payload);
@@ -159,15 +195,23 @@ public final class CrossPortalInteractionService {
     }
 
     /**
-     * 这个放置包是否与「刚刚真的放下去的那一块」重复。
+     * 这一格是否就是「刚刚真的放下去的那一块」。
      *
      * <p>只与<b>成功放下过</b>的那一次比较（见 {@link #RECENT}）：被拒或失败的包必须允许立刻重试。
      * 静默期外的旧记录一律视为过期并顺手删掉——这样过期清理不必挂 tick 钩子。
      *
-     * <p>比较键是 {@code (pos, face)} 而不是只看时间：玩家按住右键连续放置时，每放下一块，
-     * 出口射线命中的就是新放的那一块（另一格、另一个面），键自然不同，不会被误杀。
+     * <p>比较键是<b>真实落点</b>（{@code BlockPlaceContext#getClickedPos()}），既不是上报的命中格，
+     * 也不再包含命中面。理由是「一次右键多放一块」的真实形状：第一个包把方块放进世界后，
+     * 客户端本地预测也改了那一格，于是第二个包重新算出的命中面（甚至命中格）与第一个包不同，
+     * {@code (pos, face)} 键因此被绕过；但两个包真正写进世界的格子相同或只相邻一格——
+     * 按落点比对才拦得住。反过来，玩家按住右键连续放置时每放下一块落点就前移一格，键自然不同，
+     * 不会被误杀。
+     *
+     * <p>调用方有两处，{@code pos} 的含义略有差别：{@link #handle} 在 {@link #resolve} 之前只能拿到
+     * 上报的命中格（真实落点要等上下文建出来才知道），那一处是粗筛；真正的裁决在 {@link #execute}
+     * 里用 {@code context.getClickedPos()} 做的那一次。
      */
-    private static boolean isDuplicatePlacement(ServerPlayer player, CrossPortalInteractPayload payload) {
+    private static boolean isDuplicatePlacement(ServerPlayer player, BlockPos pos) {
         UUID id = player.getUUID();
         RecentPlacement previous = RECENT.get(id);
         if (previous == null) {
@@ -183,27 +227,30 @@ public final class CrossPortalInteractionService {
             RECENT.remove(id);
             return false;
         }
-        if (!previous.pos().equals(payload.pos()) || previous.face() != payload.face()) {
+        if (!previous.pos().equals(pos)) {
             return false;
         }
-        AeroPortals.LOGGER.debug(
-                "{} cross-portal place deduped: player={} pos={} face={} tick={} (previous tick={})",
-                AeroPortals.MODID, id, payload.pos(), payload.face(), now, previous.tick());
+        debug("{} cross-portal place deduped: player={} landing={} tick={} (previous tick={})",
+                AeroPortals.MODID, id, pos, now, previous.tick());
         return true;
     }
 
     /**
      * 记下「刚刚真的放下了一块」，供 {@link #isDuplicatePlacement} 在随后几 tick 内识别重放包。
      *
+     * <p>记的是<b>真实落点</b>（{@code context.getClickedPos()}），不是 payload 里的命中格：
+     * 命中格永远是被点的那一格，而 {@code replaceClicked} 为 {@code false} 时落点是
+     * {@code pos.relative(face)}。拿命中格做键，重复包的真实落点与它永远对不上，闸就形同虚设。
+     *
      * <p>时机是 {@code place} 成功之后，而不是收包那一刻、也不是即将调用的那一刻：
      * 那两种记法都会让一次被拒/失败的点击把接下来 4 tick 的合法重试一起吃掉
      * （{@code CrossPortalInteractionGameTest#rejectsPlacementBeyondReach} 的对照组
      * 就是「同一份 payload 连发两次、第一次超距被拒、第二次必须成功」，记早了它会红）。
      */
-    private static void rememberPlacement(ServerPlayer player, CrossPortalInteractPayload payload) {
+    private static void rememberPlacement(ServerPlayer player, BlockPos landing) {
         long now = player.level().getGameTime();
         purgeExpired(now);
-        RECENT.put(player.getUUID(), new RecentPlacement(payload.pos(), payload.face(), now));
+        RECENT.put(player.getUUID(), new RecentPlacement(landing, now));
     }
 
     /**
@@ -224,15 +271,23 @@ public final class CrossPortalInteractionService {
      *
      * <p>返回一个 record 而不是 {@code boolean}：调用方几乎总要在同一个维度上立刻取方块状态
      * 或执行交互，重复 {@code getLevel} 只会多一处可能不一致的入口。
+     *
+     * <p>每个 {@code return null} 都带一个短 reason 标识，且只在 {@link #DEBUG} 打开时落 info：
+     * 实机排查"隔着门右键没反应"时，第一件事就是分清是"根本没拿到门"还是"拿到了但被某一条校验拒了"。
+     * 判定语义与 reason 无关——加日志不改任何一条分支的通过/拒绝条件。
      */
     private static Resolved resolve(ServerPlayer player, CrossPortalInteractPayload payload) {
         PortalLinkManager links = AeroPortals.links();
         if (links == null || payload.portalId() == null) {
+            debug("{} cross-portal resolve rejected: no-links player={} linkId={}", AeroPortals.MODID,
+                    player.getUUID(), payload.portalId());
             return null;
         }
         Optional<PortalLink> maybe = links.get(payload.portalId());
         if (maybe.isEmpty()) {
             // 门已被拆除/解链：客户端手里的门列表可能还没同步到
+            debug("{} cross-portal resolve rejected: no-link player={} linkId={}", AeroPortals.MODID,
+                    player.getUUID(), payload.portalId());
             return null;
         }
         PortalLink link = maybe.get();
@@ -240,18 +295,42 @@ public final class CrossPortalInteractionService {
         ResourceKey<Level> srcDim = fromSideA ? link.dimA() : link.dimB();
         ResourceKey<Level> dstDim = fromSideA ? link.dimB() : link.dimA();
         if (srcDim == null || dstDim == null) {
+            debug("{} cross-portal resolve rejected: dim-null player={} linkId={} fromSideA={}",
+                    AeroPortals.MODID, player.getUUID(), payload.portalId(), fromSideA);
             return null;
         }
         // 玩家必须站在"上报的那一侧"：否则 A 侧的人可以声称自己在 B 侧，绕开视线与距离
         if (!player.level().dimension().equals(srcDim)) {
+            debug("{} cross-portal resolve rejected: wrong-side player={} here={} expected={}",
+                    AeroPortals.MODID, player.getUUID(), player.level().dimension().location(),
+                    srcDim.location());
             return null;
         }
         ServerLevel target = player.server.getLevel(dstDim);
         if (target == null) {
+            debug("{} cross-portal resolve rejected: target-dim-null player={} dim={}", AeroPortals.MODID,
+                    player.getUUID(), dstDim.location());
             return null;
         }
         BlockPos pos = payload.pos();
+        // 跨维度时目标格是否驻留完全靠 PortalChunkWarmer 的票据（ACTIVATION_RANGE=24 / TICKET_RADIUS=2 /
+        // 60 tick 超时）：票据一过期区块就被卸掉，而 {@code Level#isLoaded} 只判"区块是否驻留"、
+        // <b>不会触发加载</b>。直接判 isLoaded 的后果是「票据空窗期里隔着门点远处那一格 → 客户端准星
+        // 有框、右键全无反应」——这是最难归因的一类失效（服务端什么都不做，客户端也收不到拒绝原因）。
+        // 所以先要一次区块、再判驻留；这与原版交互路径一致（ServerLevel#getBlockState 本身也会触发加载）。
+        // 必须与 CrossPortalDiggingService.validate 一样包 try/catch：区块加载/生成在坏存档或
+        // 生成器异常时会抛，而这个方法由网络包 handler 直接调用——异常穿出去轻则丢包、重则踢人。
+        // 两条链路的行为必须一致（那边早就包了，这里漏了）。
+        try {
+            target.getChunk(pos.getX() >> 4, pos.getZ() >> 4);
+        } catch (RuntimeException broken) {
+            debug("{} cross-portal resolve rejected: chunk-load-failed player={} pos={} dim={} error={}",
+                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location(), broken.toString());
+            return null;
+        }
         if (!target.isLoaded(pos)) {
+            debug("{} cross-portal resolve rejected: chunk-not-loaded player={} pos={} dim={}",
+                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location());
             return null;
         }
         PortalGeometry srcGeometry;
@@ -263,6 +342,8 @@ public final class CrossPortalInteractionService {
             dstGeometry = fromSideA ? b : a;
         } catch (RuntimeException broken) {
             // 子层级姿态缺失/坏存档时 resolve 会抛：这时门几何未知，宁可什么都不做
+            debug("{} cross-portal resolve rejected: geometry-broken player={} linkId={} error={}",
+                    AeroPortals.MODID, player.getUUID(), payload.portalId(), broken.toString());
             return null;
         }
         Vector3d eye = toVector(player.getEyePosition());
@@ -275,18 +356,27 @@ public final class CrossPortalInteractionService {
         Optional<CrossPortalRay.Hit> maybeHit = CrossPortalRay.find(link, fromSideA, srcGeometry, dstGeometry,
                 eye, look, reach);
         if (maybeHit.isEmpty()) {
+            debug("{} cross-portal resolve rejected: ray-miss player={} pos={} reach={} eye={} look={}",
+                    AeroPortals.MODID, player.getUUID(), pos, reach, eye, look);
             return null;
         }
         CrossPortalRay.Hit hit = maybeHit.get();
         if (hit.entryPoint() == null || hit.exitPoint() == null || hit.exitDirection() == null) {
+            debug("{} cross-portal resolve rejected: degenerate player={} pos={} hit={}", AeroPortals.MODID,
+                    player.getUUID(), pos, hit);
             return null;
         }
         CrossPortalReach.Budget budget = CrossPortalReach.evaluate(eye, hit.entryPoint(), hit.exitPoint(),
                 toVector(Vec3.atCenterOf(pos)), reach);
         if (!budget.ok()) {
+            debug("{} cross-portal resolve rejected: reach-exceeded player={} pos={} entry={} exit={} limit={}",
+                    AeroPortals.MODID, player.getUUID(), pos, budget.entryDistance(), budget.exitDistance(),
+                    budget.limit());
             return null;
         }
         if (!targetsPos(target, player, hit, pos, payload.face())) {
+            debug("{} cross-portal resolve rejected: ray-target-mismatch player={} pos={} face={} remaining={}",
+                    AeroPortals.MODID, player.getUUID(), pos, payload.face(), hit.remainingReach());
             return null;
         }
         return new Resolved(target, hit);
@@ -338,7 +428,9 @@ public final class CrossPortalInteractionService {
                 // 而下面 place(...) 用的也正是同一份上下文（真实落点与朝向都取自它）。
                 CrossPortalPlaceContext context = new CrossPortalPlaceContext(target, player, hand, stack,
                         hitResult, resolved.hit().exitDirection());
-                // 幂等闸：客户端以为「往这一格放」，服务端却看到这一格**已经被实心方块占住** ——
+                // 真实落点：replaceClicked 为 false 时它是 pos.relative(face)，与 payload.pos() 不是同一格。
+                BlockPos landing = context.getClickedPos();
+                // 幂等闸 1：客户端以为「往这一格放」，服务端却看到这一格**已经被实心方块占住** ——
                 // 这个包是过期/重复的（第一次放置已经落下去了）。放行会让 BlockItem#place 顺延到
                 // pos.relative(face)，表现为「一次点击多放一块、还往前一格」。
                 //
@@ -349,20 +441,36 @@ public final class CrossPortalInteractionService {
                 // 空手不判：那时 place 本来就什么都不做，记一条「被丢弃」只会污染日志。
                 if (!stack.isEmpty() && !context.replacingClickedOnBlock()
                         && target.getBlockState(pos).canOcclude()) {
-                    AeroPortals.LOGGER.debug(
-                            "{} cross-portal place dropped: player={} pos={} face={} tick={} (target no longer replaceable)",
-                            AeroPortals.MODID, player.getUUID(), pos, payload.face(), target.getGameTime());
+                    debug("{} cross-portal place dropped: player={} pos={} face={} landing={} tick={} "
+                                    + "(target no longer replaceable)",
+                            AeroPortals.MODID, player.getUUID(), pos, payload.face(), landing,
+                            target.getGameTime());
+                    return;
+                }
+                // 幂等闸 2：真实落点这一格刚被我们自己改过 —— 同一个右键的第二个包（或网络重放）
+                // 无论把命中面算成什么，落点都会回到这一格，按落点去重才拦得住。
+                if (!stack.isEmpty() && isDuplicatePlacement(player, landing)) {
+                    debug("{} cross-portal place dropped: player={} landing={} tick={} (duplicate landing)",
+                            AeroPortals.MODID, player.getUUID(), landing, target.getGameTime());
                     return;
                 }
                 boolean placed = place(target, player, stack, context);
                 if (placed) {
                     // 只记「真的放下去了」的那一次：被 canPlace / 碰撞 / 附着条件挡回来的失败点击
                     // （火把贴不住、花种在石头上）必须允许玩家立刻重试同一格同一面。
-                    rememberPlacement(player, payload);
+                    rememberPlacement(player, landing);
+                    debug("{} cross-portal place ok: player={} clicked={} landing={} face={} stack={} dim={} tick={}",
+                            AeroPortals.MODID, player.getUUID(), pos, landing, payload.face(), stack.getItem(),
+                            target.dimension().location(), target.getGameTime());
                 }
                 acted = placed;
             } else {
                 acted = interact(target, player, hand, stack, hitResult, resolved.hit().exitDirection());
+                if (acted) {
+                    debug("{} cross-portal interact ok: player={} pos={} face={} stack={} dim={} tick={}",
+                            AeroPortals.MODID, player.getUUID(), pos, payload.face(), stack.getItem(),
+                            target.dimension().location(), target.getGameTime());
+                }
             }
         } catch (RuntimeException failure) {
             AeroPortals.LOGGER.warn("{} cross-portal interaction failed at {} in {}: {}",

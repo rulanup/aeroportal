@@ -1,5 +1,6 @@
 package com.aeroportal.client;
 
+import com.aeroportal.AeroPortals;
 import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.net.CrossPortalDigPayload;
 import com.aeroportal.net.DigPhase;
@@ -7,11 +8,14 @@ import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import org.joml.Vector3d;
 
 /**
  * 客户端「隔着门按住左键挖对侧方块」的状态机。
@@ -42,6 +46,14 @@ import net.minecraft.world.phys.Vec3;
  * 而是进入"收尾中"，每 {@link #FINISH_RETRY_INTERVAL_TICKS} tick 重发一次
  * （{@link #send} 里序号自增，服务端 {@code accepts} 是 {@code >=}，重发一定被接受），
  * 直到远端那一格真的变空或超时。
+ *
+ * <h2>为什么敲击音与挥手必须自己补</h2>
+ * <p>原版"按住左键"的视听反馈全在 {@code Minecraft#continueAttack} 那条链上：
+ * 每 tick 挥手（{@code :1641}），每 4 tick 播一次 {@code SoundType#getHitSound()}
+ * （{@code MultiPlayerGameMode#continueDestroyBlock:223-236}）。我们在 {@code HEAD} 把
+ * {@code continueAttack} 整个取消，于是裂纹有了、声音和手臂动作却全没了——
+ * 玩家的体感是"左键坏了"。两者都在客户端本地补：挥手直接 {@code player.swing}，
+ * 敲击音走 {@code level.playLocalSound}（原版这条音效本来就只在客户端播，服务端不参与）。
  *
  * <h2>为什么状态机全静态</h2>
  * <p>一个客户端进程只有一个本地玩家，挖掘会话天然是单例；用静态字段可以避免
@@ -101,6 +113,25 @@ public final class CrossPortalDigging {
 
     /** {@code 1/progress} 的进度下限，避免 progress 极小时 {@code ceil} 溢出 int。 */
     private static final float MIN_PROGRESS = 1.0e-4F;
+
+    /**
+     * 敲击音间隔（tick），必须与原版 {@code MultiPlayerGameMode#continueDestroyBlock} 一致。
+     *
+     * <p>原版在 {@code destroyTicks % 4 == 0} 时播一次 {@code SoundType#getHitSound()}，
+     * 这是玩家判断"挖动没挖动"的唯一听觉反馈。我们取消了 {@code continueAttack}，
+     * 这条链路整个消失——隔门挖掘于是变成"只有裂纹、没有声音"的静默挖掘。
+     * 取同一个 4 而不是更密/更疏：间隔一变，手感立刻不像原版。
+     */
+    private static final int HIT_SOUND_INTERVAL_TICKS = 4;
+
+    /**
+     * 诊断开关：{@code -Daeroportal.crossPortalDebug=true}。
+     *
+     * <p>与 {@code CrossPortalDiggingService} 的开关同名同义：排查"隔门挖不动"时必须能同时看到
+     * 客户端这边的会话生命周期（何时开、估了多长、为什么收摊）与服务端那边的各道闸，
+     * 否则只能猜是哪一端的问题。常态关闭——这条链路的进出在真实游玩里极其频繁。
+     */
+    private static final boolean DEBUG = Boolean.getBoolean("aeroportal.crossPortalDebug");
 
     private static boolean active;
     private static UUID portalId;
@@ -230,7 +261,8 @@ public final class CrossPortalDigging {
     /**
      * 每客户端 tick 推进状态机（由 {@code Minecraft#tick()} 尾部注入调用）。
      *
-     * <p>五件事：中断清理、完成判定、收尾重发、进度心跳、以及"按住左键走进门口"的自动重开。
+     * <p>六件事：中断清理、完成判定、收尾重发、进度心跳、每 tick 挥手与敲击音、
+     * 以及"按住左键走进门口"的自动重开。
      * 判定以 {@link CrossPortalPick#current()} 的<b>实时</b>结果为准——准星移开、门被拆掉、
      * 玩家过门换维度，都表现为"目标变了/没了"；但只容忍单 tick 抖动
      * （见 {@link #LOST_TOLERANCE_TICKS}），连续两 tick 才算真换目标。
@@ -287,6 +319,12 @@ public final class CrossPortalDigging {
             }
             lostTicks = 0;
             long now = mc.level.getGameTime();
+            // 每 tick 挥手 + 每 4 tick 敲击音：原版这两件事都长在
+            // Minecraft#continueAttack:1641 / MultiPlayerGameMode#continueDestroyBlock:223-236 里，
+            // 而我们整段取消了 continueAttack。只挥手不出声时，玩家听到的是一片死寂，
+            // 会以为左键根本没生效（服务端那边的破坏其实在正常推进）。
+            swing(mc);
+            playHitSound(mc, target, now);
             if (now - startTick >= breakTicks) {
                 // 到达估算线：**不清账**，转入收尾。清账会让服务端等不到它需要的第二个
                 // FINISH（时间闸只保留会话、不发拒绝），方块于是永远不碎。
@@ -403,23 +441,61 @@ public final class CrossPortalDigging {
      * 按 {@code elapsed * 10 / breakTicks} 算出来的值会一路上涨，让调用方每次都自己夹一次。
      */
     public static int progressPercent() {
-        if (!active || breakTicks <= 0) {
+        if (!active) {
+            return 0;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        long elapsed = 0L;
+        if (mc != null && mc.level != null) {
+            elapsed = mc.level.getGameTime() - startTick;
+        }
+        return percent(elapsed, breakTicks, finishing);
+    }
+
+    /**
+     * 进度读数的纯函数内核：把"已挖多久"折算成 0..10。
+     *
+     * <p>为什么单独抽出来：这段夹取逻辑（0 下界、10 上界、收尾态恒 10）是<b>唯一</b>
+     * 值得断言的部分，但它原先藏在 {@link #progressPercent()} 里，而要拿到
+     * {@code elapsed} 就必须有一个活的 {@code Minecraft} 实例——单测只能整段跳过。
+     * 抽成"时间进、数字出"之后，0..10 的边界与夹取都能直接喂参数覆盖。
+     *
+     * <p>{@code finishing} 时恒返回 10 而不是继续按公式涨：估算线已过，而 {@code breakTicks}
+     * 可能小到 1（创造模式），按公式算出来的值会突破 10，让每个调用方自己夹一次。
+     *
+     * @param elapsed    已持续的游戏刻；{@code <= 0} 视为"刚开始"
+     * @param breakTicks 估算的整段时长；{@code <= 0} 说明没有有效会话
+     * @param finishing  是否处于收尾态
+     */
+    static int percent(long elapsed, int breakTicks, boolean finishing) {
+        if (breakTicks <= 0) {
             return 0;
         }
         if (finishing) {
             return 10;
         }
-        Minecraft mc = Minecraft.getInstance();
-        if (mc == null || mc.level == null) {
-            return 0;
-        }
-        long elapsed = mc.level.getGameTime() - startTick;
         if (elapsed <= 0L) {
             return 0;
         }
         // 先乘 10 再整除：整数运算不会像浮点那样在 0.999 时给出 9.999999 的四舍五入噪声
         long tenths = elapsed * 10L / breakTicks;
         return (int) Math.min(10L, Math.max(0L, tenths));
+    }
+
+    /**
+     * 当前会话已持续的游戏刻，仅供诊断日志使用。
+     *
+     * <p>取 {@code Minecraft.getInstance()} 而不是要求调用方传 {@code mc}：
+     * {@link #abort()} / {@link #finishQuietly()} 的所有调用点都在客户端主线程上，
+     * 但签名里没有 {@code mc}，为了一行日志给整条链路加参数不值得。
+     * 拿不到 {@code level} 时返回 0——日志里出现 {@code elapsed=0} 只表示"读数不可用"。
+     */
+    private static long elapsedTicks() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.level == null) {
+            return 0L;
+        }
+        return mc.level.getGameTime() - startTick;
     }
 
     // ------------------------------------------------------------------
@@ -448,10 +524,15 @@ public final class CrossPortalDigging {
         clearFinished();
         send(DigPhase.START);
         swing(mc);
+        debug("cross-portal dig start: pos={} face={} breakTicks={} creative={}",
+                pos, face, breakTicks, mc.player != null && mc.player.hasInfiniteMaterials());
     }
 
     /** 发 {@code ABORT} 后清账；顺序不能反——清了字段就再也拼不出这个包。 */
     private static void abort() {
+        // 日志放在 send/clear 之前：clear() 会把 pos 抹掉，之后就再也拼不出这行
+        debug("cross-portal dig abort: pos={} elapsed={} breakTicks={} finishing={}",
+                pos, elapsedTicks(), breakTicks, finishing);
         send(DigPhase.ABORT);
         clear();
     }
@@ -463,6 +544,12 @@ public final class CrossPortalDigging {
      * 而 {@link #clear()} 会把它们抹掉。不发 ABORT 的理由见 {@link #finishing} 的注释。
      */
     private static void finishQuietly() {
+        // 同样必须在 rememberFinished/clear 之前打：clear() 之后 pos 与 startTick 都没了。
+        // sinceFinishingStart 是区分「方块已碎（很快退出收尾）」与「等超时放弃（拖满余量）」
+        // 的唯一读数——两者都走这个出口，光看 elapsed 分不出来。
+        long sinceFinishingStart = finishingStartedTick == 0L ? -1L : elapsedTicks() - finishingStartedTick;
+        debug("cross-portal dig finish: pos={} elapsed={} breakTicks={} finishing={} sinceFinishingStart={}",
+                pos, elapsedTicks(), breakTicks, finishing, sinceFinishingStart);
         rememberFinished();
         finishing = false;
         clear();
@@ -548,6 +635,61 @@ public final class CrossPortalDigging {
                     new CrossPortalDigPayload(portalId, fromSideA, pos, face, phase, ++sequence));
         } catch (RuntimeException ignored) {
             // 见方法注释：网络异常在挖掘链路里只该降级，不该崩溃
+        }
+    }
+
+    /**
+     * 每 {@value #HIT_SOUND_INTERVAL_TICKS} tick 播一次目标方块的敲击音。
+     *
+     * <p>为什么必须<b>本地</b>播（{@code playLocalSound}）而不是发个包让服务端播：
+     * 原版这条音效是纯客户端的——{@code MultiPlayerGameMode#continueDestroyBlock} 在客户端
+     * 直接 {@code soundManager.play(...)}，服务端根本不参与。我们取消 {@code continueAttack}
+     * 之后没有任何东西替它播，隔门挖掘就彻底静音了。
+     *
+     * <p>三个参数逐字照抄原版 :225-236：{@code (volume + 1) / 8} 与 {@code pitch * 0.5}。
+     * 这两个缩放不是随手取的——挖掘音比放置音/破坏音轻一半、低一个八度，改掉任何一个，
+     * "挖"和"放"在听感上就分不出来了。
+     *
+     * <p>位置取<b>门面上离玩家最近的点</b>，不用 {@code highlightPos}：那是映射到门后的
+     * 出口坐标（离玩家 {@code exitDistance} 格），声音会明显地飘到门外去，
+     * 而玩家耳朵里"我在敲眼前这扇门"才是对的。
+     *
+     * <p>取 {@code getSoundType()} 的<b>无参</b>重载：NeoForge 把它标了 {@code @Deprecated}
+     * （推荐带位置的 {@code getSoundType(LevelReader, BlockPos, Entity)}），但那一版要一个
+     * {@code LevelReader}——我们手上只有远端视图 {@link RemoteBlockView}（{@code BlockAndTintGetter}），
+     * 拿本地 {@code mc.level} 去问又会问到门后的空气（那是另一个方块）。
+     * 而带位置版对没有覆写它的方块就是返回无参版的值，两者等价，故此处按等价取用。
+     */
+    private static void playHitSound(Minecraft mc, CrossPortalPick.Target target, long now) {
+        if (mc == null || mc.level == null || mc.player == null || target == null
+                || target.srcGeometry() == null) {
+            return;
+        }
+        if ((now - startTick) % HIT_SOUND_INTERVAL_TICKS != 0L) {
+            return;
+        }
+        try {
+            SoundType soundType = target.remoteState().getSoundType();
+            Vec3 eye = mc.player.getEyePosition();
+            Vector3d at = ClientPortalEffects.closestPointOnFace(
+                    target.srcGeometry(), new Vector3d(eye.x, eye.y, eye.z));
+            mc.level.playLocalSound(at.x, at.y, at.z, soundType.getHitSound(), SoundSource.BLOCKS,
+                    (soundType.getVolume() + 1.0F) / 8.0F, soundType.getPitch() * 0.5F, false);
+        } catch (RuntimeException ignored) {
+            // 与 swing 同一条纪律：音效链路上的异常（远端状态没同步、音效表缺项）只该降级，
+            // 绝不能从 Minecraft#tick 冒出去变成崩溃。
+        }
+    }
+
+    /**
+     * 诊断日志的唯一出口：只有 {@link #DEBUG} 打开时才写。
+     *
+     * <p>用 {@code info} 而不是 {@code debug}：日志级别归玩家的日志配置管，排查时常被别的模组
+     * 淹没；这个开关要的是"一开就只剩跨门挖掘这一条链路"。开关关着时不做字符串拼接。
+     */
+    private static void debug(String format, Object... args) {
+        if (DEBUG) {
+            AeroPortals.LOGGER.info(format, args);
         }
     }
 

@@ -255,6 +255,7 @@ public class AeroPortals {
         com.aeroportal.teleport.RemoteViewBlockWatcher.reset();
         com.aeroportal.server.CrossPortalDiggingService.reset();
         com.aeroportal.server.CrossPortalContainerSession.reset();
+        com.aeroportal.server.CrossPortalSoundForwarder.reset();
     }
 
     @SubscribeEvent

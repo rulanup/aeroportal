@@ -1,5 +1,7 @@
 package com.aeroportal.client;
 
+import com.aeroportal.AeroPortals;
+import com.aeroportal.net.PortalViewSubscribePayload;
 import com.aeroportal.portal.CrossPortalRay;
 import com.aeroportal.portal.CrossPortalReach;
 import com.aeroportal.portal.PortalGeometry;
@@ -12,12 +14,14 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.util.Mth;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.neoforged.neoforge.network.PacketDistributor;
 import org.joml.Vector3d;
 
 /**
@@ -34,6 +38,47 @@ import org.joml.Vector3d;
  * 跨门射线照样会穿过门打到门后的方块——玩家会发现自己隔着一堵墙在挖东西。
  * 这里额外跑一次原版 {@code player.pick}：若它命中的方块<b>比门面更近</b>，说明视线先撞上了实体方块，
  * 直接放弃跨门目标，把这一击交还给原版。
+ *
+ * <h2>为什么两侧几何都要按观察者归一化</h2>
+ * <p>{@link PortalGeometry#normal()} 是 {@code axisW × axisH}，符号完全取决于建门时 {@code axisW}
+ * 取的是门框的哪一条边——同一扇门换一条建门路径（{@code ObsidianFrameScanner} 与
+ * {@code PortalFrameBlock#deriveDoor}）就可能整体反过来。渲染侧因此每帧都归一化一次：
+ * {@code PortalRenderHook} 在 {@code signedDistance(camera) < 0} 时把<b>两侧</b>几何一起
+ * {@code flipped()}。本类必须与它用<b>同一套约定</b>：{@link Target} 里的几何会被选框、裂纹、
+ * 命中音三条链路消费，其中几条要读 {@code normal()}/{@code signedDistance()}（
+ * {@code CrossPortalBreakOverlay} 判"镜像点在门的哪一侧"、{@code CrossPortalDigging} 求门面
+ * 最近点）。位置映射本身不受翻转影响（见下段），但"进入侧"的语义必须与屏幕上那幅画一致，
+ * 否则同一扇门在不同消费者眼里会朝相反方向。
+ *
+ * <p>翻转本身是安全的：{@link PortalGeometry#flipped()} 把 {@code origin} 平移到门框另一端、
+ * 并把 {@code axisW} 取反，于是同一个物理点的新局部坐标是 {@code (width - u, v, -d)}；
+ * 而 {@link PortalTransform#mapPosition} 的映射恰好就是 {@code (u, v, d) -> (width - u, v, -d)}，
+ * 两次取反相消，所以 {@code mapPosition} 与 {@code rotationBetween} 对<b>整对</b>翻转前后给出
+ * 同一个结果（两侧等宽时严格相等；不等宽的门对 {@code PortalLinkBuilder} 本来就只警告，
+ * 那种映射也不是双射）。这也是 {@link CrossPortalRay} 用原始几何算出的
+ * {@code exitPoint()}/{@code exitDirection()} 仍然可以直接用的原因——不必重算。
+ *
+ * <p>但翻转<b>必须由同一个判据驱动、同时作用于两侧</b>。{@code dstGeometry.facing(eye)} 看起来
+ * 对称，实际是拿<b>源世界</b>的眼位去问<b>另一个坐标系</b>里的门平面：那个符号与
+ * {@code srcGeometry} 在哪一侧毫无关系，于是经常只翻一侧。只翻一侧时上面那对取反不再相消——
+ * {@code u} 变成 {@code width - u} 却没有配对的 {@code d -> -d}，镜像点会横向翻到门洞的另一半，
+ * 并且落到眼睛与门平面之间（画出来是浮在玩家眼前的框，而不是门洞里的框）。
+ *
+ * <h2>「远端没有方块」与「远端数据还没到」是两件事</h2>
+ * <p>两种情况在调用方眼里长得一模一样：{@code clip} 没命中 → 没有目标 →
+ * {@code CrossPortalInteraction} 把这次右键整条吞掉。但修法完全相反：前者是"那里真的没有方块"
+ * （准星该空），后者只是出口区块还没下发到客户端，等一会儿、或者主动补要一次就会好。
+ * 合用一个 {@code remote-miss} 时，日志里看到的永远是"没打中"，真正的原因（区块缺失）无从判断。
+ * 所以这里额外查一次 {@link RemoteChunkStorage#get}：出口门所在区块根本没有 →
+ * {@code remote-data-pending}。同维度门对不参与这个判定——它们的出口区块本来就该从真实
+ * {@code Level} 读（见 {@link RemoteViewFactory} 的第一优先级），远端缓存里没有它是<b>正常</b>的。
+ *
+ * <h2>数据没到时主动补要</h2>
+ * <p>服务端只在玩家靠近门口时按区块票据推数据（{@code PortalViewStreamer}/{@code PortalChunkWarmer}），
+ * 票据到期或玩家还没走近时，出口区块可能一直不来，准星就一直空着。{@link #requestRemoteData()}
+ * 是这条兜底：在 {@code remote-data-pending} 状态下向服务端要一次半径
+ * {@value #REQUEST_RADIUS_CHUNKS} 区块的订阅。节流到 {@value #REQUEST_INTERVAL_TICKS} 次计数一次，
+ * 因为服务端处理一次订阅要同步生成一整片区块，每 tick 发一次会把主线程打满。
  *
  * <h2>失败即清空</h2>
  * <p>候选门列表来自网络，几何解析可能抛（子层级姿态缺失、坏存档），远端方块视图也可能缺数据。
@@ -52,8 +97,8 @@ public final class CrossPortalPick {
      * @param remoteFace      远端命中面（远端世界坐标系）
      * @param remoteHitLocation 远端射线与方块形状的交点（远端世界坐标）
      * @param remoteState     远端方块状态
-     * @param srcGeometry     玩家这一侧（进入侧）的门几何
-     * @param dstGeometry     出口侧的门几何
+     * @param srcGeometry     玩家这一侧（进入侧）的门几何，<b>已按观察者归一化</b>：{@code normal()} 指向眼睛
+     * @param dstGeometry     出口侧的门几何，与 {@code srcGeometry} 由同一个判据一起翻转（见类注释）
      * @param entryDistance   眼睛到源门面的距离（格）
      * @param exitDistance    出口门面到目标方块中心的距离（格）
      * @param totalDistance   {@code entryDistance + exitDistance}（格）
@@ -70,6 +115,29 @@ public final class CrossPortalPick {
     /** 远端射线长度的退化阈值：短于它就没有"方向"，clip 只会返回起点那一格。 */
     private static final double MIN_RAY_LENGTH = 1.0e-6;
 
+    /**
+     * 出口门所在区块不在本地缓存里时用的失败原因（新增；其余 fail reason 名称全部保持不变）。
+     *
+     * <p>它同时是 {@link #requestRemoteData()} 的唯一触发条件：把"要不要补要数据"写成对原因字符串
+     * 的判断，而不是再加一个布尔开关，是为了让调试行、日志与行为三者永远说同一句话。
+     */
+    private static final String REASON_REMOTE_DATA_PENDING = "remote-data-pending";
+
+    /**
+     * 按需订阅的半径（区块）。4 → 9×9 = 81 块，覆盖出口门周围的可见范围；
+     * 再大就变成"准星扫过门口就把一片地形同步生成出来"，服务端主线程会明显卡顿。
+     */
+    private static final int REQUEST_RADIUS_CHUNKS = 4;
+
+    /**
+     * 两次按需订阅之间的最小间隔（{@link #tickCounter} 的计数差）。
+     *
+     * <p>用内部计数而不是 {@code level.getGameTime()}：{@link #tick(Minecraft)} 每帧可能被
+     * {@code MinecraftMixin}、右键拦截、挖掘状态机各调一次，内部计数天然按"调用次数"走，
+     * 不会因为世界时间停走（单机暂停/时间不推进）而永久卡住节流。
+     */
+    private static final int REQUEST_INTERVAL_TICKS = 20;
+
     /** 每 tick 重算的结果；渲染线程只读。 */
     private static volatile Target cached;
 
@@ -79,6 +147,23 @@ public final class CrossPortalPick {
      * <p>没有它时，"准星没反应"与"根本没进到计算"在日志里长得一样。
      */
     private static volatile String lastReason = "not-ticked";
+
+    /** {@link #tick(Minecraft)} 的调用计数，只服务于 {@link #requestRemoteData()} 的节流。 */
+    private static long tickCounter;
+
+    /** 上一次发出按需订阅时的 {@link #tickCounter}；初值让首次请求无需等待。 */
+    private static long lastRequestTick = -REQUEST_INTERVAL_TICKS;
+
+    /**
+     * 最近一次请求补要数据的门 id。
+     *
+     * <p>节流判据是 tick 差（见 {@link #REQUEST_INTERVAL_TICKS}），这个字段只用来让日志与调试行
+     * 说清"在等哪扇门的数据"——换门<b>不</b>加快请求，否则准星扫过一排门就会连着刷包。
+     */
+    private static volatile UUID lastRequestPortalId;
+
+    /** 最近一次以 {@link #REASON_REMOTE_DATA_PENDING} 失败的门 id；{@code null} 表示没有待补数据。 */
+    private static volatile UUID pendingPortalId;
 
     private CrossPortalPick() {
     }
@@ -93,31 +178,95 @@ public final class CrossPortalPick {
      *
      * <p>刻意把整个计算包在 {@code try/catch (RuntimeException)} 里：这条路径每 tick 都跑，
      * 一次几何解析失败就让异常冒到 tick 里，代价是整局崩溃——而"这一次准星没拾到"完全可以接受。
+     *
+     * <p>重算之后顺手跑一次 {@link #requestRemoteData()}：这条兜底必须挂在每 tick 都会执行的位置上，
+     * 否则"远端数据没来"这个状态可能一直等不到人来补要。该方法是幂等的（非
+     * {@code remote-data-pending} 状态直接返回，且自带节流），外部再调一次也不会多发。
      */
     public static void tick(Minecraft mc) {
+        tickCounter++;
         try {
             cached = compute(mc);
         } catch (RuntimeException broken) {
             cached = null;
             lastReason = "exception:" + broken.getClass().getSimpleName();
         }
+        requestRemoteData();
     }
 
     /** 作废缓存（门被移除、维度切换、玩家重生等"上一帧的结论已经无意义"的时刻调用）。 */
     public static void invalidate() {
         cached = null;
+        pendingPortalId = null;
         lastReason = "invalidated";
     }
 
     /** 与 {@link #invalidate()} 同义，额外清掉诊断原因；供客户端世界卸载/断线时整体重置。 */
     public static void reset() {
         cached = null;
+        pendingPortalId = null;
         lastReason = "reset";
     }
 
     /** 最近一次未产出目标的原因，供 {@code /aeroportal debug} 与冒烟断言读取。 */
     public static String lastReason() {
         return lastReason;
+    }
+
+    /**
+     * 远端数据没到时，向服务端补要一次出口门周围的区块（仅客户端）。
+     *
+     * <p>为什么需要它：出口区块的常规来源是服务端按门口票据的主动推送
+     * （{@code PortalViewStreamer}），而票据只在玩家靠近门口时存在。票据空窗、玩家刚切维度、
+     * 或者推送包在网络上丢了，客户端就会长期停在 {@code remote-data-pending}——表现是
+     * "门内画面正常、准星却始终不出框、右键也全被吞掉"。这里主动要一次，把"等推送"变成
+     * "按需拉取"。
+     *
+     * <p>三重前置条件，缺一不可：<b>确实处于 {@code remote-data-pending}</b>（否则每次 tick 都会
+     * 朝服务端要 81 个区块）、<b>知道是哪扇门</b>（服务端按门 id 反查出口端点，猜不出来）、
+     * <b>还没到下一次节流窗口</b>。连接为空时不发（登出中的一帧里发包会打空，甚至抛异常）。
+     *
+     * <p>服务端侧的处理在 {@code AeroPortalsNetwork#handleSubscribe}：它按门 id 反查出口端点、
+     * 以<b>世界几何</b>取区块中心再逐个序列化下发，所以这里只需要给门 id 与半径。
+     */
+    public static void requestRemoteData() {
+        UUID portalId = pendingPortalId;
+        if (portalId == null || !REASON_REMOTE_DATA_PENDING.equals(lastReason)) {
+            return;
+        }
+        if (tickCounter - lastRequestTick < REQUEST_INTERVAL_TICKS) {
+            return;
+        }
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft == null || minecraft.getConnection() == null) {
+            // 连接已断但 level 字段还没清：这时候发出去的包没有去处。
+            return;
+        }
+        // 先记节流戳再发：发送失败也不该让下一个 tick 立刻重试。
+        UUID previous = lastRequestPortalId;
+        lastRequestTick = tickCounter;
+        lastRequestPortalId = portalId;
+        try {
+            PacketDistributor.sendToServer(new PortalViewSubscribePayload(portalId, REQUEST_RADIUS_CHUNKS));
+            AeroPortals.LOGGER.debug(
+                    "cross-portal remote data pending for {} (previous {}); requested {} chunk radius",
+                    portalId, previous, REQUEST_RADIUS_CHUNKS);
+        } catch (RuntimeException broken) {
+            // 网络层异常（通道未协商、连接正在关闭）只该降级成"这一次没要到"：
+            // 这条路径在 tick 里跑，异常冒出去就是整局崩。
+            AeroPortals.LOGGER.debug("cross-portal remote data request for {} failed: {}",
+                    portalId, broken.toString());
+        }
+    }
+
+    /**
+     * 某维度已缓存的远端区块数，供调试行读取（{@code null} 视为 0）。
+     *
+     * <p>为什么要从本类转一手：调试行已经拿着 {@link Target#remoteDimension()}，
+     * 让它自己去 {@link RemoteChunkStorage} 取数会把"哪一维度是远端"这条知识复制到第二个地方。
+     */
+    public static int remoteChunkCount(ResourceKey<Level> dimension) {
+        return dimension == null ? 0 : RemoteChunkStorage.size(dimension);
     }
 
     private static Target compute(Minecraft mc) {
@@ -184,18 +333,36 @@ public final class CrossPortalPick {
             return fail("missing-geometry");
         }
 
+        // 门面朝向归一化（理由见类注释「为什么两侧几何都要按观察者归一化」）。
+        // 判据只有一个：眼睛在**源门面**的哪一侧——这正是 PortalGeometry#facing(eye) 内部那一步
+        // （signedDistance(eye) < 0 才翻转），这里把它显式取出来，是为了让同一个布尔值也能作用到
+        // dstGeometry：dst 平面在另一个坐标系里，拿源世界的眼位去问它得到的符号没有意义，
+        // 只翻一侧会让 (width-u, v, -d) 的两次取反不相消，镜像点横向错位并落到玩家眼前。
+        if (srcGeometry.signedDistance(eye) < 0.0) {
+            srcGeometry = srcGeometry.flipped();
+            dstGeometry = dstGeometry.flipped();
+        }
+
         double remaining = hit.remainingReach();
         if (!(remaining > MIN_RAY_LENGTH) || !Double.isFinite(remaining)) {
             return fail("no-remaining-reach");
         }
         // 远端射线：从出口门面的映射点出发，沿旋转后的视线走完剩余额度。
         // 这里必须用 view（而不是真实 Level）来 clip：目标区块可能压根没在本地加载。
+        // exitPoint/exitDirection 是 CrossPortalRay 用**原始**几何算出来的，可以照用：
+        // 整对翻转不改变 mapPosition/rotationBetween 的结果（类注释里有推导）。
         RemoteBlockView view = RemoteViewFactory.create(remoteDimension);
         Vec3 from = toVec(hit.exitPoint());
         Vec3 to = from.add(toVec(hit.exitDirection()).scale(remaining));
         BlockHitResult clip = view.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE,
                 ClipContext.Fluid.NONE, player));
         if (clip == null || clip.getType() != HitResult.Type.BLOCK) {
+            // 两种"没打中"必须分开归因（理由见类注释）：出口区块压根没在本地缓存里 → 数据还没到，
+            // 值得等/值得补要；区块在、只是这一格是空气 → 真的没打中。
+            if (remoteDataPending(level, remoteDimension, from)) {
+                pendingPortalId = link.id();
+                return fail(REASON_REMOTE_DATA_PENDING);
+            }
             return fail("remote-miss");
         }
         BlockPos remotePos = clip.getBlockPos();
@@ -220,6 +387,7 @@ public final class CrossPortalPick {
 
         // 镜像坐标/朝向：选框画在源世界，必须用与地形渲染同一条反向映射
         // （出口侧坐标 → 源侧坐标 = mapPosition(dst, src, p)），否则选框会与门内的方块错位。
+        // 这里用的就是上面归一化后的那一对几何，与渲染侧（PortalRenderHook 的候选循环）同一套约定。
         Vector3d mapped = PortalTransform.mapPosition(dstGeometry, srcGeometry,
                 new Vector3d(remoteHitLocation.x, remoteHitLocation.y, remoteHitLocation.z));
         if (mapped == null || !isFinite(mapped)) {
@@ -234,10 +402,31 @@ public final class CrossPortalPick {
         Direction highlightFace = Direction.getNearest(mappedNormal.x, mappedNormal.y, mappedNormal.z);
 
         lastReason = "ok";
+        pendingPortalId = null;
         return new Target(link.id(), fromSideA, remoteDimension, remotePos.immutable(), remoteFace,
                 remoteHitLocation, remoteState, srcGeometry, dstGeometry,
                 budget.entryDistance(), budget.exitDistance(), budget.total(),
                 highlightPos, highlightFace);
+    }
+
+    /**
+     * 出口门所在区块是不是压根没在本地缓存里。
+     *
+     * <p>同维度门对直接返回 {@code false}：那种情况下 {@link RemoteViewFactory} 会走"读真实
+     * {@code Level}"的分支，远端缓存里没有这一块是<b>正常</b>的，把它判成"数据没到"会让每一扇
+     * 同维度的门在瞄空时都去订阅一遍区块。
+     *
+     * <p>区块坐标必须与 {@link RemoteChunkStorage} 的键口径一致：{@code Mth.floor(x) >> 4}
+     * （负数向下取整后再算术右移），照抄 {@code AeroPortalsNetwork#handleSubscribe} 里取门中心
+     * 区块的写法，两处口径不同会让"明明有这个区块"被判成缺失。
+     */
+    private static boolean remoteDataPending(Level level, ResourceKey<Level> remoteDimension, Vec3 exitPoint) {
+        if (level != null && remoteDimension.equals(level.dimension())) {
+            return false;
+        }
+        int chunkX = Mth.floor(exitPoint.x) >> 4;
+        int chunkZ = Mth.floor(exitPoint.z) >> 4;
+        return RemoteChunkStorage.get(remoteDimension, chunkX, chunkZ) == null;
     }
 
     private static Target fail(String reason) {

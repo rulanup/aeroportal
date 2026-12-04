@@ -1,17 +1,28 @@
 package com.aeroportal.client;
 
+import com.aeroportal.AeroPortals;
 import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.net.CrossPortalInteractPayload;
+import com.aeroportal.portal.CrossPortalRay;
+import com.aeroportal.portal.CrossPortalReach;
+import com.aeroportal.portal.PortalLink;
 import java.util.Optional;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import org.joml.Vector3d;
 
 /**
  * 隔门右键：把"透过门看到的对侧方块"变成一次真正的交互 / 放置请求。
@@ -78,12 +89,41 @@ public final class CrossPortalInteraction {
     private static final double DISTANCE_EPS = 1.0e-4;
 
     /**
+     * 诊断开关：{@code -Daeroportal.crossPortalDebug=true}。
+     *
+     * <p>刻意与 {@code CrossPortalDiggingService} 用同一个属性名：一次隔门操作会同时留下
+     * 服务端的 {@code place dropped} / {@code place deduped} 与客户端的"右键为什么被吞"，
+     * 两个开关不同名就得分别开、分别看，排查时最容易漏掉其中一半。
+     *
+     * <p>常态关闭：这些结论在真实游玩里每按一次右键都会产生一条（空手乱点、瞄歪、
+     * 远端区块还没下发），全打出来就是刷屏。
+     */
+    private static final boolean DEBUG = Boolean.getBoolean("aeroportal.crossPortalDebug");
+
+    /**
+     * {@code remote-miss} 诊断的限流间隔（tick）。
+     *
+     * <p>为什么不复用 {@link #MIN_SEND_INTERVAL_TICKS}：{@code remote-miss} 不是"一次点击的结论"，
+     * 而是一<b>整段时间</b>的状态（远端区块还没下发、门后正好是天空），玩家这段时间会一直按右键。
+     * 100 tick ≈ 5 秒一条，足够看出"是不是一直没数据"，又不会把日志刷满。
+     */
+    private static final long DEBUG_LOG_INTERVAL_TICKS = 100L;
+
+    /**
      * 上一次真正发出交互包的游戏刻（{@code mc.level.getGameTime()}）。
      *
      * <p>刻意只记这一个数：一旦把坐标/朝向/放置语义也记下来做比较键，就等于允许
      * "目标变化"绕过节流。{@link Long#MIN_VALUE} 表示本进程还没发过包。
      */
     private static long lastSendTick = Long.MIN_VALUE;
+
+    /**
+     * 上一次 {@code remote-miss} 诊断落盘的游戏刻；语义只有"限流"，不参与任何判定。
+     *
+     * <p>{@link Long#MIN_VALUE} 表示本进程还没打过：首次必然放行，且相减会溢出成负数，
+     * 与 {@link #throttled(long)} 一样由"delta 为负则放行"兜住换世界后的 tick 回退。
+     */
+    private static long lastDebugTick = Long.MIN_VALUE;
 
     private CrossPortalInteraction() {
     }
@@ -144,12 +184,12 @@ public final class CrossPortalInteraction {
             // 射线确实穿过了门、只是远端链路没走通（对侧天空/区块未下发/超距）时，
             // 必须**吞掉**这次右键而不是交还原版：原版拿到的是本维度门后那堵墙的 hitResult，
             // 交出去就会在玩家看不见的地方真放一块。
-            return aimingThroughPortal();
+            return aimingThroughPortal(mc);
         }
         CrossPortalPick.Target target = picked.get();
         if (target == null || target.remotePos() == null || target.remoteFace() == null
                 || target.remoteState() == null || target.remoteHitLocation() == null) {
-            return aimingThroughPortal();
+            return aimingThroughPortal(mc);
         }
         // 门前面就有实体/方块挡着时，原版拾取更近——那说明玩家瞄的不是门里的东西，交还原版。
         if (vanillaPickIsCloser(mc, target)) {
@@ -172,6 +212,22 @@ public final class CrossPortalInteraction {
         // 挥手是纯客户端表现：服务端那边由它自己的 useItemOn 决定要不要再广播，
         // 这里不挥手就会出现"右键门里的方块完全没反馈"的观感缺陷。
         mc.player.swing(hand);
+        // 放置音只在**同维度**门对时本地补（理由见 playPlaceSound 的注释）；交互音由服务端转发。
+        //
+        // 跨维度时绝不能补：服务端 {@code BlockItem#place} 的 playSound 会在目标维度抛
+        // {@code PlayLevelSoundEvent.AtPosition}，由 {@code CrossPortalSoundForwarder} 映射回
+        // 源侧定向发给我们——位置/增益/音高全等，同相叠加会听成「闷响」或「突然大一截」。
+        if (place && (target.remoteDimension() == null || mc.level == null
+                || target.remoteDimension().equals(mc.level.dimension()))) {
+            playPlaceSound(mc, stack, target);
+        } else if (!place) {
+            // 非放置的交互（空手右键、非方块物品）**刻意什么都不播**：
+            // 拉杆/按钮/箱子/门的音效必须由目标维度那一侧发出（服务端转发，另一个子代理负责），
+            // 客户端若在这里乱补一声，实机上就是"两个声音叠在一起"或"音色对不上"。
+            // 这里只留一条 debug：实机"右键门内没反应"时，先要能区分"根本没发包"与"发了但服务端拒了"。
+            debug("cross-portal use (no place) remote={} state={} stack={}",
+                    pos, target.remoteState(), stack.getItem());
+        }
         return true;
     }
 
@@ -231,17 +287,182 @@ public final class CrossPortalInteraction {
      * 本维度门后那堵墙（零厚度门面不参与原版拾取），把右键交还给它等于在玩家看不见的地方放方块。
      * 反过来，{@code no-portal-hit} / {@code occluded-by-block} 这类「根本没瞄门」的原因必须放行，
      * 否则玩家在门旁边的普通右键会全部失效。
+     *
+     * <h2>为什么 {@code remote-miss} 必须吞掉，却又必须留一条日志</h2>
+     * <p>{@code remote-miss} 是"视线确实穿过了门、但远端那条射线什么都没打到"——两种成因在客户端
+     * <b>长得一模一样</b>：门后真的是天空（打空，正确），或者对侧区块还没下发、
+     * {@code RemoteBlockView} 只能返回空气（数据未就绪，玩家的感受是"门里的方块明明就在那，右键却毫无反应"）。
+     * <p>放行原版是绝对错误的：此刻 {@code mc.hitResult} 指向本维度门后那堵墙，交出去就会在玩家
+     * 看不见的地方真放一块。而彻底静默又会让实机排查无从下手——所以这里吞掉，但按
+     * {@link #DEBUG_LOG_INTERVAL_TICKS} 限流打一条带 {@code RemoteChunkStorage.size(exit)} 的 debug：
+     * 缓存数是 0 就说明是数据没到（等 {@code PortalChunkWarmer} 的票据生效），不是逻辑错。
+     *
+     * <h2>为什么"真打空"也不能交还原版</h2>
+     * <p>{@code remote-air}（射线打到了方块但状态是空气）、{@code remote-hit-without-face}、
+     * {@code unmappable-*}（映射失败）都说明玩家<b>确实瞄着门内</b>，只是那一格没法交互。
+     * 这类情况交还原版同样会误伤本维度门后的方块，所以一并吞掉；代价只是"这一次右键没反应"，
+     * 而玩家看到的目标本来也不是本维度的东西。
      */
-    private static boolean aimingThroughPortal() {
+    private static boolean aimingThroughPortal(Minecraft mc) {
         String reason = CrossPortalPick.lastReason();
         if (reason == null) {
             return false;
         }
         return switch (reason) {
+            // 这些原因的共同点是"视线压根没进到门里"：没世界/触及非法/没打中门/命中退化/
+            // 门前方有实心方块遮挡/本 tick 还没算过/缓存被作废。此时原版拾取就是玩家的真实意图。
             case "no-world", "bad-reach", "no-portal-hit", "degenerate-hit",
                     "occluded-by-block", "not-ticked", "invalidated", "reset" -> false;
+            // 唯一需要留痕的分支：吞掉 + 限流 debug（见上方"为什么 remote-miss 必须吞掉"）。
+            case "remote-miss" -> {
+                logRemoteMiss(mc);
+                yield true;
+            }
+            // 其余全部吞掉：out-of-reach / remote-air / remote-hit-without-face / unmappable-* /
+            // missing-remote-dimension / unresolvable-geometry / missing-geometry /
+            // no-remaining-reach / exception:*。
+            // 它们都意味着"门内那条链路走不通"，而不是"玩家没在瞄门"。
             default -> true;
         };
+    }
+
+    /**
+     * 在<b>源世界</b>的镜像位置补一次放置音。
+     *
+     * <h2>为什么必须客户端自己补</h2>
+     * <p>原版放置音走 {@code BlockItem#place} → {@code Level#playSound} → {@code ServerLevel#playSeededSound}
+     * → {@code PlayerList#broadcast}，而那条广播<b>按维度过滤且排除传入的 player</b>——
+     * 声音在目标维度播放，源维度里的玩家永远收不到。原版单人流程里玩家能听到，靠的是
+     * {@code MultiPlayerGameMode#performUseItemOn} 在客户端把 {@code place} 真跑一遍的预测；
+     * 我们在 HEAD 取消了那次预测（它会把方块预测到本维度的墙上），预测音也就一起没了。
+     * 结果是"隔门放置成功但完全没声音"。
+     *
+     * <h2>为什么用物品的方块，而不是 {@code target.remoteState()}</h2>
+     * <p>{@code place == true} 的前提就是那一格是空气/可替换（见 {@link #isPlacement}），
+     * 所以 {@code remoteState} 的 {@code SoundType} 必然是 {@code SoundType.EMPTY}——
+     * 用它播出来是<b>彻底的静音</b>，看起来像"补了但没用"。真正决定音色的是手里那块方块。
+     *
+     * <h2>为什么参数照抄 {@code BlockItem:85-93}</h2>
+     * <p>音量 {@code (volume + 1) / 2}、音高 {@code pitch * 0.8} 是原版的固定配方；自己另编一套
+     * 会让石头、木头、羊毛的音色关系整体偏移，听起来"像 mod 的声音"而不是原版。
+     * {@code distanceDelay = false}：镜像点就在玩家眼前几格，走原版的"远处延迟"分支只会让
+     * 按下与听到错开一帧以上。
+     *
+     * <h2>为什么吞异常</h2>
+     * <p>这是一条纯表现链路：任何异常（音效注册表未就绪、方块被别的模组换成 null 音效）
+     * 都不该让一次已经发出去的交互在客户端炸掉。
+     */
+    private static void playPlaceSound(Minecraft mc, ItemStack stack, CrossPortalPick.Target target) {
+        try {
+            Level level = mc.level;
+            if (level == null || !(stack.getItem() instanceof BlockItem blockItem)) {
+                return;
+            }
+            Block placed = blockItem.getBlock();
+            SoundType st = placed.defaultBlockState().getSoundType();
+            Vec3 at = Vec3.atCenterOf(target.highlightPos());
+            level.playLocalSound(at.x, at.y, at.z, st.getPlaceSound(), SoundSource.BLOCKS,
+                    (st.getVolume() + 1.0F) / 2.0F, st.getPitch() * 0.8F, false);
+        } catch (RuntimeException broken) {
+            debug("place sound failed: {}", broken.toString());
+        }
+    }
+
+    /**
+     * {@code remote-miss} 的限流诊断：一条里同时给出"哪个维度"和"那个维度缓存了几个区块"。
+     *
+     * <p>为什么要带维度：{@code RemoteChunkStorage.size()} 的全量数字会把别的门缓存的区块也算进来，
+     * "别的门有数据"会把"这扇门的出口没数据"掩盖掉，读日志的人就会去查错方向。
+     *
+     * <p>为什么出口维度要重新算一次：{@link CrossPortalPick} 失败时只暴露一个原因字符串，
+     * 不暴露它这一 tick 命中的是哪条门记录（那需要改 {@code CrossPortalPick} 的公开面，
+     * 不在本次改动范围内）。这里只在"确实要打日志"时补一次 {@code CrossPortalRay.nearest}——
+     * 它只做门面求交、不碰远端区块，代价可忽略，且被 {@link #DEBUG_LOG_INTERVAL_TICKS} 限流到
+     * 最多 5 秒一次；拿不到就退化成全量数字，绝不让诊断本身抛异常。
+     */
+    private static void logRemoteMiss(Minecraft mc) {
+        if (!DEBUG) {
+            return;
+        }
+        long tick = mc.level == null ? 0L : mc.level.getGameTime();
+        if (!shouldLog(tick)) {
+            return;
+        }
+        ResourceKey<Level> exit = aimExitDimension(mc);
+        if (exit != null) {
+            debug("cross-portal remote-miss swallowed: exit={} remoteChunks={}",
+                    exit.location(), RemoteChunkStorage.size(exit));
+        } else {
+            debug("cross-portal remote-miss swallowed: exit=unknown remoteChunks={}",
+                    RemoteChunkStorage.size());
+        }
+    }
+
+    /**
+     * 本 tick 视线穿过的那扇门，其出口维度（诊断用；拿不到就返回 {@code null}）。
+     *
+     * <p>与 {@link CrossPortalPick} 用同一套输入（同一个 {@code clampLimit}、同一份门列表、
+     * 同一个 {@code frameProvider}）：两边算出的门若不一致，日志里的维度就会指向错误的出口，
+     * 比没有日志更误导。
+     */
+    private static ResourceKey<Level> aimExitDimension(Minecraft mc) {
+        try {
+            Level level = mc.level;
+            LocalPlayer player = mc.player;
+            if (level == null || player == null) {
+                return null;
+            }
+            double reach = CrossPortalReach.clampLimit(player.blockInteractionRange());
+            if (!(reach > 0.0) || !Double.isFinite(reach)) {
+                return null;
+            }
+            Vec3 eye = player.getEyePosition(1.0F);
+            Vec3 look = player.getLookAngle();
+            Optional<CrossPortalRay.Hit> hit = CrossPortalRay.nearest(
+                    ClientPortalCache.links(), PortalRenderHook.frameProvider(), level.dimension(),
+                    new Vector3d(eye.x, eye.y, eye.z), new Vector3d(look.x, look.y, look.z), reach);
+            if (hit.isEmpty()) {
+                return null;
+            }
+            PortalLink link = hit.get().link();
+            if (link == null) {
+                return null;
+            }
+            return hit.get().fromSideA() ? link.dimB() : link.dimA();
+        } catch (RuntimeException broken) {
+            return null;
+        }
+    }
+
+    /**
+     * 诊断日志的唯一出口：只有 {@link #DEBUG} 打开时才真正写 info。
+     *
+     * <p>与 {@code CrossPortalDiggingService#debug} 同一套做法：用系统属性而不是 {@code LOGGER.debug}，
+     * 因为日志级别归玩家的日志配置管，排查时常常被别的模组一起淹没；
+     * 参数是 {@code Object...} 而非预拼字符串——开关关着时不做任何字符串拼接。
+     */
+    private static void debug(String format, Object... args) {
+        if (DEBUG) {
+            AeroPortals.LOGGER.info(format, args);
+        }
+    }
+
+    /**
+     * 限流闸：距上次落盘不足 {@link #DEBUG_LOG_INTERVAL_TICKS} tick 就闭嘴。
+     *
+     * <p>{@code delta < 0} 单独放行，理由与 {@link #throttled(long)} 完全一致：换世界/换维度后
+     * {@code gameTime} 从头计时，上一个世界留下的较大 tick 不该让新世界的第一条诊断被永久吞掉。
+     * {@link Long#MIN_VALUE} 表示还没打过，首次必然放行。
+     */
+    private static boolean shouldLog(long tick) {
+        if (lastDebugTick != Long.MIN_VALUE) {
+            long delta = tick - lastDebugTick;
+            if (delta >= 0L && delta < DEBUG_LOG_INTERVAL_TICKS) {
+                return false;
+            }
+        }
+        lastDebugTick = tick;
+        return true;
     }
 
     private static boolean vanillaPickIsCloser(Minecraft mc, CrossPortalPick.Target target) {

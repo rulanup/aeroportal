@@ -37,7 +37,8 @@ import net.neoforged.neoforge.network.PacketDistributor;
  * 而不是逐方块重算——爆炸场景下这个差别是几十倍。
  *
  * <p>线程模型：写入（{@code LevelChunk#setBlockState} 注入点）与 flush 都在服务端主线程，
- * 因此暂存表不加锁。
+ * 因此暂存表不加锁——这一点由 {@link #onBlockChanged} 开头的主线程断言强制，
+ * 而不是靠"调用方都是主线程"这个口头约定（世界生成在 worker 线程上也会走同一个注入点）。
  */
 public final class RemoteViewBlockWatcher {
 
@@ -79,11 +80,26 @@ public final class RemoteViewBlockWatcher {
      * @param state 变更后的实际状态（<b>不是</b> {@code setBlockState} 的返回值——那个是旧状态）
      */
     public static void onBlockChanged(Level level, BlockPos pos, BlockState state) {
-        if (!(level instanceof ServerLevel) || pos == null || state == null) {
+        if (!(level instanceof ServerLevel serverLevel) || pos == null || state == null) {
             return;
         }
-        // 没有任何「玩家 × 门」订阅时整条链路都无意义：这里 O(1) 挡掉，
-        // 免得世界生成、区块装饰这类大规模 setBlockState 白填一遍暂存表。
+        // 主线程断言：下面现在会**无条件**入表，而暂存表是普通 LinkedHashMap（不加锁）。
+        // 世界生成/区块装饰/结构放置都在 worker 线程上跑 setBlockState，那里产生的变更
+        // 不可能命中订阅（订阅只在主线程的 tick 里建立），却会和主线程的 trim/flush
+        // 抢同一个迭代器。丢弃这些变更不丢功能：对应区域若真有人在看，
+        // 那片区块本来就是整块下发的快照，而不是靠增量更新拼出来的。
+        if (!serverLevel.getServer().isSameThread()) {
+            return;
+        }
+        // 没有任何「玩家 × 门」订阅时直接早退：这条链路每次方块变更都要建 ChunkKey + immutable()
+        // 入表，而无人观看时它没有任何产出。曾尝试去掉这个早退（担心「玩家走到门口与订阅建立
+        // 之间那一 tick 的变更被永久丢掉」），实测代价不可接受：整台服务器的每一次 setBlockState
+        // 都要走一遍暂存表，GameTest 里方块churn 极大的用例（如 180 tick 窗口内的实体传送）
+        // 会被拖慢到超时——僵尸双向传送用例因此 4/4 稳定失败。
+        //
+        // 早退是**安全**的，因为窗口期的变更本来就不需要增量补：订阅建立时下发的是
+        // 整块 chunk 的 NBT 全量快照（PortalViewStreamer#drain → ChunkSerializer.write），
+        // 快照里已经包含那一 tick 的改动，不靠增量拼出来。
         if (PortalViewStreamer.trackedRegions() == 0) {
             return;
         }

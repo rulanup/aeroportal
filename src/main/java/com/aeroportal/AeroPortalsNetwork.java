@@ -9,6 +9,7 @@ import com.aeroportal.item.PortalConnectorState;
 import com.aeroportal.item.PortalPointSelection;
 import com.aeroportal.net.CrossPortalDigPayload;
 import com.aeroportal.net.CrossPortalInteractPayload;
+import com.aeroportal.net.CrossPortalSoundPayload;
 import com.aeroportal.net.RemoteBlockUpdatePayload;
 import com.aeroportal.net.PortalChunkPayload;
 import com.aeroportal.net.PortalChunkUnloadPayload;
@@ -85,8 +86,14 @@ public final class AeroPortalsNetwork {
 
         registrar.playToClient(PortalChunkPayload.TYPE, PortalChunkPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() -> {
-                    RemoteChunkStorage.put(dimensionKey(payload.dimension()), payload.chunkX(),
-                            payload.chunkZ(), payload.data());
+                    ResourceKey<Level> dimension = dimensionKey(payload.dimension());
+                    RemoteChunkStorage.put(dimension, payload.chunkX(), payload.chunkZ(), payload.data());
+                    // 区块一落缓存就把"比区块先到"的方块更新补上。两条包走同一条连接，
+                    // 但方块更新是一个 5 字段的小包、区块是几十 KB 的 NBT，后者要过压缩与分片，
+                    // 客户端完全可能先拿到更新。旧实现遇到"区块不在缓存里"直接丢弃，那块方块
+                    // 就会一直停在改动前，直到整区块重发（可能几分钟）。理由见 RemoteBlockUpdates 的类注释。
+                    com.aeroportal.client.RemoteBlockUpdates.onChunkArrived(
+                            dimension, payload.chunkX(), payload.chunkZ());
                 }));
 
         registrar.playToClient(PortalChunkUnloadPayload.TYPE, PortalChunkUnloadPayload.STREAM_CODEC,
@@ -98,6 +105,19 @@ public final class AeroPortalsNetwork {
         registrar.playToClient(PortalDimensionStatePayload.TYPE, PortalDimensionStatePayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() ->
                         RemoteDimensionStateCache.put(RemoteDimensionState.fromPayload(payload))));
+
+        // 跨门音效：服务端在**目标维度**播的声音（挖掘敲击、放置、拉杆/按钮/箱子/门）由
+        // PlayerList#broadcast 按维度过滤且排除施放者本人，源维度玩家永远收不到；
+        // 原版靠客户端预测自己播一遍，而我们把预测取消了。这里由服务端把"该在源侧听到什么"
+        // 显式下发，播放逻辑全在客户端（见 CrossPortalSoundClient）。
+        //
+        // 这个包是本仓第一个用 RegistryFriendlyByteBuf 编解码的包，与同组其它裸 ByteBuf 包混用是合法的：
+        // PayloadRegistrar 收的是 StreamCodec<? super RegistryFriendlyByteBuf, T>，
+        // 而 StreamCodec<ByteBuf, T> 里的 ByteBuf 正是 RegistryFriendlyByteBuf 的父类型，
+        // 因此两种编解码器都能填进同一个类型参数。
+        registrar.playToClient(CrossPortalSoundPayload.TYPE, CrossPortalSoundPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(
+                        () -> com.aeroportal.client.CrossPortalSoundClient.play(payload)));
 
         // 跨门交互：客户端把"透过门看到的对侧方块 + 命中点"报给服务端，由服务端用自己的
         // 门几何再校验一次（不信任客户端坐标）。place 区分"使用方块"与"贴面放置"。
@@ -320,7 +340,14 @@ public final class AeroPortalsNetwork {
         }
     }
 
-    /** 客户端订阅某扇门的目标侧区块：把目标维度半径内的区块序列化发过去。 */
+    /**
+     * 客户端订阅某扇门的目标侧区块：把目标维度半径内的区块序列化发过去。
+     *
+     * <p><b>跨维度同样生效</b>（此前对跨维度直接 return）：订阅发生在"准星刚对上门口"那一刻，
+     * 早于 {@link com.aeroportal.teleport.PortalViewStreamer} 的定时路径；
+     * 而 {@code CrossPortalInteraction} 在远端命中数据未就绪时会把右键整个吞掉，
+     * 早退的实机表现就是"准星无框 + 右键全废"直到票据与区块都就位。
+     */
     private static void handleSubscribe(PortalViewSubscribePayload payload, net.minecraft.server.level.ServerPlayer player) {
         var links = AeroPortals.links();
         if (links == null) {
@@ -331,7 +358,17 @@ public final class AeroPortalsNetwork {
             return;
         }
         var link = maybeLink.get();
-        ServerLevel target = player.server.getLevel(link.dimB());
+        // **远端必须按玩家自己所在的维度反推，不能写死 dimB。**
+        //
+        // 一对门有两条有向记录（A→B 与 B→A），玩家可能站在任一侧。写死 dimB 时：
+        // 站在 B 侧的玩家一订阅，target 就是他自己所在的维度 → sameDimension=true →
+        // 把本维度区块塞进远端缓存、真正需要的 dimA 一个都不加载 → CrossPortalPick 永远
+        // remote-data-pending → 准星无框、右键全被吞。这与 PortalViewStreamer#collectSide
+        // 的口径必须一致（那边就是按 nearDim 反推 farDim）。
+        boolean fromSideA = link.dimA().equals(player.level().dimension());
+        net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> farDim =
+                fromSideA ? link.dimB() : link.dimA();
+        ServerLevel target = player.server.getLevel(farDim);
         if (target == null) {
             return;
         }
@@ -339,29 +376,57 @@ public final class AeroPortalsNetwork {
         // 必须 resolve 成**世界几何**再取区块：localOrigin 是端点自己坐标系里的值，
         // 对世界门恰好等价，但对船载门（SubLevel）它是船体局部坐标——
         // 直接拿它算 ChunkPos 会去几百万格外找区块，高度场也会全 0。
-        var endpoint = link.b();
+        var endpoint = fromSideA ? link.b() : link.a();
         var origin = endpoint.resolve(links.frameProvider()).origin();
         ChunkPos center = new ChunkPos(
                 net.minecraft.util.Mth.floor(origin.x) >> 4,
                 net.minecraft.util.Mth.floor(origin.z) >> 4);
-        int radius = Math.max(1, Math.min(16, payload.radiusChunks()));
-        boolean sameDimension = link.dimB().equals(player.level().dimension());
+        // 半径一律夹到 STREAM_RADIUS_CHUNKS，**两个分支都夹**：
+        // 这段代码在服务端主线程同步 getChunk(FULL,true) + ChunkSerializer.write，
+        // 客户端给的 16 会变成 33×33=1089 个区块在同一 tick 内生成并序列化，足以把主线程钉住。
+        // 跨维度没有原版同步兜底更危险，同维度也没有理由放大——streamer 本来就按这个半径推。
+        int radius = Math.max(1, Math.min(
+                com.aeroportal.teleport.PortalViewStreamer.STREAM_RADIUS_CHUNKS,
+                Math.min(16, payload.radiusChunks())));
+        boolean sameDimension = farDim.equals(player.level().dimension());
         if (!sameDimension) {
-            // 跨维度完整区块按门口激活状态分批推送；客户端主动订阅不再触发大范围同步生成。
-            return;
+            // 跨维度**不再早退**。客户端是在"准星刚对上门口"那一刻发订阅的，而
+            // PortalViewStreamer 要等下一 tick 才建立订阅、还要几 tick 才把区块发完；
+            // 这段窗口里 CrossPortalInteraction 拿不到远端命中，会把右键整个吞掉。
+            //
+            // 这里同步强加载并直接下发，走的是与 streamer 完全相同的 PortalChunkPayload 通道，
+            // 客户端侧天然幂等（RemoteChunkStorage 按区块键覆写，RemoteMeshCache 按身份失效）。
+            // 维度状态包（PortalDimensionStatePayload）仍只由 streamer 的定时路径发：
+            // 它自带 20 tick 去抖，这里再发一次只会白占带宽，而没有它客户端也能按默认高度范围解码。
+            //
+            // 半径收紧到 STREAM_RADIUS_CHUNKS：跨维度没有原版同步兜底，每个区块都是
+            // 冷生成 + ChunkSerializer.write；按上面的 16 会变成 33×33=1089 个区块同步生成，
+            // 足以把主线程钉住（配置项 VIEW_RADIUS_CHUNKS 默认 8 也有 17×17）。
         }
         int sent = 0;
         for (int dx = -radius; dx <= radius; dx++) {
             for (int dz = -radius; dz <= radius; dz++) {
+                // getChunk(..., true) 就是"强制加载"：跨维度的目标格平时只靠 PortalChunkWarmer
+                // 的票据撑着，票据空窗时 !target.isLoaded(pos) 会让下游的落点/命中校验直接拒绝，
+                // 所以订阅这条路径不能依赖"区块已经在内存里"。
                 ChunkAccess chunk = target.getChunk(center.x + dx, center.z + dz, ChunkStatus.FULL, true);
                 if (chunk == null) {
                     continue;
                 }
                 CompoundTag tag = ChunkSerializer.write(target, chunk);
                 PacketDistributor.sendToPlayer(player, new PortalChunkPayload(
-                        link.dimB().location().toString(), center.x + dx, center.z + dz, tag));
+                        farDim.location().toString(), center.x + dx, center.z + dz, tag));
                 sent++;
             }
+        }
+        if (!sameDimension) {
+            // 跨维度到此为止：不发高度场。
+            // heights 的语义是"相对门 B 的 Y 偏移"，只有同维度的地形桥（PortalTerrainBridge）会用它；
+            // 跨维度客户端画的是远端区块网格（RemoteTerrainRenderer），没有 ClientLevel 也用不上这张表。
+            // 而 surfaceYAt 会为 16×16 列各强加载一次区块——跨维度下那是纯白烧主线程。
+            com.aeroportal.AeroPortals.LOGGER.info("sent {} chunks for cross-dimension portal {} in {}",
+                    sent, link.id(), farDim.location());
+            return;
         }
         // 高度场：客户端用它把对侧地形画成网格（没有 ClientLevel 也能出画面）
         int size = 16;
@@ -389,10 +454,10 @@ public final class AeroPortalsNetwork {
         }
         // baseY 用门 B 的 Y：heights 已经是相对它的偏移，客户端还原时不会再错位
         PacketDistributor.sendToPlayer(player, new PortalTerrainPayload(
-                link.dimB().location().toString(), baseX, (int) Math.floor(origin.y), baseZ, size, heights));
+                farDim.location().toString(), baseX, (int) Math.floor(origin.y), baseZ, size, heights));
 
         com.aeroportal.AeroPortals.LOGGER.info("sent {} chunks + terrain for portal {} in {}",
-                sent, link.id(), link.dimB().location());
+                sent, link.id(), farDim.location());
     }
 
 

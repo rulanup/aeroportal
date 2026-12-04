@@ -22,6 +22,7 @@ import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import org.joml.Matrix4f;
 import org.joml.Vector3d;
+import org.lwjgl.opengl.GL11;
 
 /**
  * 穿门准星指向远端方块时，在<b>源世界</b>对应位置画一圈原版风格的黑色选框，
@@ -34,19 +35,30 @@ import org.joml.Vector3d;
  * <b>反向映射回源世界</b>（与跨维度地形渲染 {@code RemoteTerrainMath} 同一条数学），
  * 于是选框就是一个普通的世界空间线框，跟着门一起动。裂纹覆层同理。
  *
- * <h2>为什么必须临时关深度测试</h2>
- * <p>门面（或门面后绘制的半透明层）已经写了深度缓冲，而镜像回来的方块轮廓按定义落在门面
- * <b>之后</b>——深度测试一开，这些线段会被门面片元整条丢弃，表现为"准星对了但没有框"。
- * 关掉深度后轮廓恒可见；代价是它不会被门框正确遮挡，而这是原版选框本身就不做的取舍。
+ * <h2>为什么两段都必须临时关深度测试</h2>
+ * <p>门面由 {@code PortalRenderHook}（{@code @SubscribeEvent} 默认 NORMAL 优先级）在
+ * {@code PortalSurfaceRenderer#renderFramebufferQuad} 里绘制，那里连着做了
+ * {@code _enableDepthTest()} + {@code depthFunc(GL_LESS)} + {@code _depthMask(true)}——
+ * <b>门平面被写进了深度缓冲</b>。而这里两段画的都是经 {@link PortalTransform#mapPosition}
+ * 反向映射回源世界的几何，映射是刚体变换、保距：门内看到的东西在出口侧门面<b>之后</b>，
+ * 镜像回来就必然在源门面<b>之后</b>。于是只要深度测试开着，这些片元对着门平面那份更近的深度
+ * 一律 {@code GL_LEQUAL} 必败、整片被丢弃：选框表现为"准星对了但没有框"，裂纹表现为
+ * "挖了半天方块一点没变"。关掉深度后两者恒可见；代价是不会被门框/挡在前面的方块正确遮挡，
+ * 而这是原版选框本身就不做的取舍。
  *
  * <h2>为什么裂纹<b>先</b>画、选框<b>后</b>画</h2>
- * <p>两者对深度测试的要求正好相反：裂纹是<b>带纹理的方块面片</b>，必须参与深度测试，否则它会
- * 穿透门框、穿透挡在前面的方块，看上去像贴在屏幕上的贴纸；选框是<b>线框</b>，必须关掉深度测试
- * （理由见上一节）。把裂纹放在前面，{@code disableDepthTest()} 就只需要包住选框那一小段，
- * 且"关-恢复"成对出现在同一个方法里，不会出现"某条提前 return 把深度测试留在关闭状态"
- * 的隐患——那会让同一帧之后的所有渲染（包括别的模组的 HUD/世界层）都不做深度判定。
- * 这个顺序也与原版一致：原版的裂纹是区块渲染阶段画在方块上的，选框在其后由
- * {@code LevelRenderer#renderHitOutline} 补上。
+ * <p>这个顺序现在不再由"两段对深度的要求相反"决定（两段都要关），而是保留成
+ * "先画带纹理的面片、再画线框"的稳定次序：线框最后落笔，不会被同帧的面片盖住。
+ * 两段各自把 {@code disableDepthTest()} / {@code enableDepthTest()} 关在自己的
+ * {@code try/finally} 里，任何一段提前 return 或抛异常都不会把"深度测试关闭"漏给同一帧
+ * 之后的渲染——那会让别的模组的 HUD/世界层全部不做深度判定。顺序也与原版一致：
+ * 原版的裂纹是区块渲染阶段画在方块上的，选框在其后由 {@code LevelRenderer#renderHitOutline} 补上。
+ *
+ * <h2>为什么收尾要顺手复位 {@code depthFunc}</h2>
+ * <p>{@code PortalSurfaceRenderer#renderFramebufferQuad} 把 {@code depthFunc} 改成
+ * {@code GL_LESS} 之后<b>没有</b>在它的 finally 里还原（那边只还了 blend/cull/depthMask），
+ * 而原版默认是 {@code GL_LEQUAL}——这份脏状态会一直留到本帧结束。我们既然已经在动深度状态，
+ * 就顺手把比较函数复位成原版默认值，别让后续渲染层继承一个非默认的 {@code depthFunc}。
  *
  * <h2>两段各自 try/catch</h2>
  * <p>裂纹是纯视觉层，选框则是"准星到底指着哪一格"的反馈，任何一段抛异常都不该把另一段吞掉。
@@ -70,6 +82,21 @@ public final class CrossPortalHighlightRenderer {
      * 读数区间是 0..10（10 = 已到 FINISH 判定线）。两者差 1，且 10 会溢出成 10 项列表的第 11 项。
      */
     private static final int MAX_BREAK_STAGE = 9;
+
+    /**
+     * 裂纹段异常诊断的限流窗口（tick）。
+     *
+     * <p>裂纹失败通常是"每帧都失败"，不限流会把日志刷成一片并拖慢渲染线程；100 tick（约 5 秒）
+     * 一条既足够让实机排查看到变化，又不会污染日志。
+     */
+    private static final long BREAK_FAILURE_LOG_INTERVAL_TICKS = 100L;
+
+    /**
+     * 上次打印裂纹失败诊断的 tick，{@link Long#MIN_VALUE} 表示"还没打过"。
+     *
+     * <p>只在渲染线程读写（{@code RenderLevelStageEvent} 只在渲染线程触发），因此不需要 volatile。
+     */
+    private static long lastBreakFailureLogTick = Long.MIN_VALUE;
 
     /** 盒子的 12 条边；角点索引按位解释（bit0 = x，bit1 = y，bit2 = z）。 */
     private static final int[][] EDGES = {
@@ -110,7 +137,8 @@ public final class CrossPortalHighlightRenderer {
         pose.pushPose();
         try {
             pose.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
-            // 顺序不可交换：裂纹要深度测试，选框要关深度测试（见类注释）。
+            // 顺序固定：先裂纹（面片）、后选框（线框），线框最后落笔不会被面片盖住；
+            // 两段都关深度测试，各自成对恢复（见类注释）。
             renderBreaking(pose, target);
             renderOutline(pose, target, buffers);
         } finally {
@@ -119,33 +147,90 @@ public final class CrossPortalHighlightRenderer {
     }
 
     /**
-     * 画挖掘裂纹覆层（{@link CrossPortalBreakOverlay} 负责实际的贴图面片）。
+     * 画挖掘裂纹覆层（{@code CrossPortalBreakOverlay} 负责实际的贴图面片）。
+     *
+     * <p><b>深度测试必须关掉。</b>门面（{@code PortalRenderHook}，NORMAL 优先级）以
+     * {@code depthFunc(GL_LESS)} + {@code depthMask(true)} 在门平面写了深度，而裂纹面片按
+     * {@link PortalTransform#mapPosition} 保距映射回来必然落在门面<b>之后</b>：{@code GL_LEQUAL}
+     * 对着门平面那份更近的深度必败，整片片元被丢弃——这就是"生存模式挖了半天一点裂纹都没有"
+     * 的根因。选框一直看得见，恰恰是因为它关掉了深度测试；裂纹此前漏了同一条，于是只有它消失。
      *
      * <p>阶段换算：{@link CrossPortalDigging#progressPercent()} 是 0..10，裂纹纹理是 0..9，
-     * 所以先减 1 再显式夹到 {@code [0, 9]}。夹取而不是直接减：进度读数在"刚 FINISH 但
-     * 会话尚未清账"的窗口里可能读到 10，减 1 得 9 尚在界内，但一旦将来进度口径变成
-     * 0..11 或 0..100，未夹取的写法就会直接越界崩渲染线程。
+     * 所以先减 1 再显式夹到 {@code [0, 9]}。{@code progress == 1} <b>要</b>画（减 1 得 stage 0，
+     * 即第一档裂纹，overlay 侧明确支持 stage 0）：跳过它会让挖掘的前 1/10 完全没有视觉反馈，
+     * 看上去像"按下去没反应"。只有 {@code progress <= 0}（还没挖动）才不画。
+     * 夹取而不是直接减：进度读数在"刚 FINISH 但会话尚未清账"的窗口里可能读到 10，
+     * 减 1 得 9 尚在界内，但一旦将来进度口径变成 0..11 或 0..100，未夹取的写法就会直接越界崩渲染线程。
      */
     private static void renderBreaking(PoseStack pose, CrossPortalPick.Target target) {
         int progress = CrossPortalDigging.progressPercent();
         if (!CrossPortalDigging.isActive() || progress <= 0) {
-            // progress <= 0 = 还没挖动（第一 tick）。原版这个阶段也什么都不画，
-            // 画 stage 0 会凭空给方块贴一层"已经挖了一下"的裂纹。
+            // progress <= 0 = 还没挖动（第一 tick）。原版这个阶段也什么都不画。
+            // 注意 progress == 1 是**要画**的：减 1 得 stage 0，就是第一档裂纹。
             return;
         }
         int stage = Math.min(MAX_BREAK_STAGE, Math.max(0, progress - 1));
         try {
-            // 裂纹是面片，必须在深度测试开启的默认状态下画；上一帧若有人留下关闭状态，
-            // 这里先纠正回来（与下面的 finally 成对，保证退出时仍是"开启"）。
-            RenderSystem.enableDepthTest();
+            // 与选框一致地关掉深度测试：裂纹面片必然落在门面之后（见方法注释）。
+            // 与下面的 finally 成对，保证无论中途是否抛异常，退出时深度测试都是"开启"。
+            RenderSystem.disableDepthTest();
+            // 只 disableDepthTest 是**不够**的：crumbling 用的 RenderType 自带 depthTestState
+            // （CompositeState 默认 LEQUAL_DEPTH_TEST），而 RenderType#draw 会在 flush 时
+            // setupRenderState() 把深度测试重新打开、并把 depthFunc 设成 LEQUAL——
+            // 我们在批处理外面关掉的开关会被这一下覆盖掉。
+            //
+            // 把窗口深度范围压成 [0,0] 才是真正管用的：所有裂纹片元的窗口深度都被钉到 0.0，
+            // 对任何已存深度都满足 LEQUAL，无论 RenderType 怎么设置深度状态。
+            // crumbling 的写掩码是 COLOR_WRITE（不写深度），所以这次压缩不会污染深度缓冲。
+            // 代价与选框一致：裂纹不再被门框遮挡——这是「能看见」的必要取舍。
+            GL11.glDepthRange(0.0, 0.0);
             CrossPortalBreakOverlay.render(pose, target, stage);
         } catch (RuntimeException broken) {
             // 渲染期异常绝不能冒回 LevelRenderer：一帧抛出去就是整块画面黑掉。
             // 这里刻意**不**作废拾取缓存：裂纹只是视觉层，而 invalidate 会让下一 tick
             // 目标变空、正在进行的挖掘会话被 ABORT 掉，代价远大于少画一层裂纹。
+            // 但"裂纹还是不出现"在实机上没有任何别的观测入口，所以留一条限流 debug：
+            // overlay 的吞异常计数 + 准星拾取的最近判定原因，一起打在同一行里。
+            logBreakFailure(target, stage, broken);
         } finally {
+            // 恢复深度测试，并把 depthFunc 复位成原版默认的 GL_LEQUAL：
+            // PortalSurfaceRenderer#renderFramebufferQuad 把比较函数改成 GL_LESS 之后没有还原，
+            // 不顺手复位就会把这份脏状态漏给同一帧后面的渲染层。
+            GL11.glDepthRange(0.0, 1.0);
             RenderSystem.enableDepthTest();
+            RenderSystem.depthFunc(GL11.GL_LEQUAL);
         }
+    }
+
+    /**
+     * 裂纹段异常的一次限流诊断输出（每 {@value #BREAK_FAILURE_LOG_INTERVAL_TICKS} tick 最多一条）。
+     *
+     * <p>裂纹是"画不出来也不报错"的视觉层：异常被吞掉、几何被深度丢弃、远端区块没就绪，
+     * 三种原因在屏幕上完全一样——都是没有裂纹。实机排查只能靠这一行日志区分，所以它把
+     * {@code CrossPortalBreakOverlay.suppressedFailures()}（被吞掉的渲染异常计数）与
+     * {@code CrossPortalPick.lastReason()}（准星拾取的最近判定原因）绑在一起打出来，
+     * 再补上阶段、远端坐标与维度、异常本身。
+     */
+    private static void logBreakFailure(CrossPortalPick.Target target, int stage, RuntimeException broken) {
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft == null || minecraft.level == null) {
+            return;
+        }
+        long now = minecraft.level.getGameTime();
+        if (lastBreakFailureLogTick != Long.MIN_VALUE
+                && now - lastBreakFailureLogTick < BREAK_FAILURE_LOG_INTERVAL_TICKS) {
+            return;
+        }
+        lastBreakFailureLogTick = now;
+        String remotePos = target.remotePos() == null ? "?" : target.remotePos().toShortString();
+        String remoteDim = target.remoteDimension() == null
+                ? "?" : target.remoteDimension().location().toString();
+        AeroPortals.LOGGER.debug(
+                "cross-portal break overlay failed at tick {} (stage={}, remote={} in {}, "
+                        + "suppressed={}, pick={}): {}",
+                now, stage, remotePos, remoteDim,
+                CrossPortalBreakOverlay.suppressedFailures(), CrossPortalPick.lastReason(),
+                broken.toString());
     }
 
     /**
@@ -175,8 +260,15 @@ public final class CrossPortalHighlightRenderer {
             // 顺手作废拾取缓存，下一 tick 重新判定，避免每帧都踩同一个坏数据。
             CrossPortalPick.invalidate();
         } finally {
-            RenderSystem.enableDepthTest();
+            // 顺序不能反：{@code RenderType.lines()} 的 CompositeState 用的是默认
+            // {@code LEQUAL_DEPTH_TEST}，{@code draw()} 时先 setupRenderState()（enable + LEQUAL），
+            // 收尾再 clearRenderState()（**disable**DepthTest + depthFunc(LEQUAL)）。
+            // 所以 endBatch 必须在**前**：先 flush，再把深度测试恢复成开启。
+            // 反过来的话（先 enable 后 endBatch），本帧后续所有绘制层——destroyProgress 裂纹、
+            // renderHitOutline、云、天气、其它模组的世界层——都会失去深度判定，出现「隔墙全可见」。
             buffers.endBatch(RenderType.lines());
+            RenderSystem.enableDepthTest();
+            RenderSystem.depthFunc(GL11.GL_LEQUAL);
         }
     }
 

@@ -45,7 +45,7 @@ public class LivingEntityTeleportGameTest {
     /** 穿门速度：沿 -Z（门的法向反方向）。 */
     private static final double CROSSING_SPEED = 0.5;
 
-    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living")
+    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living1")
     public static void testLivingEntityCrossesAndKeepsRelativeVelocity(GameTestHelper helper) {
         PortalLinkManager links = AeroPortals.links();
         helper.assertTrue(links != null, "portal link manager not initialised");
@@ -94,7 +94,7 @@ public class LivingEntityTeleportGameTest {
         });
     }
 
-    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living")
+    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living2")
     public static void testLivingEntityDoesNotCrossWithoutVelocity(GameTestHelper helper) {
         PortalLinkManager links = AeroPortals.links();
         helper.assertTrue(links != null, "portal link manager not initialised");
@@ -165,7 +165,7 @@ public class LivingEntityTeleportGameTest {
      * 乘客先被处理 → 它自己走一遍；载具先被处理 → 乘客被 MC 带走。结果取决于遍历顺序。
      * 现在循环开头会跳过"载具也在范围内"的乘客，只由载具带它走，顺序不再影响结果。
      */
-    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living")
+    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living3")
     public static void testRidingPassengerFollowsItsVehicle(GameTestHelper helper) {
         PortalLinkManager links = AeroPortals.links();
         helper.assertTrue(links != null, "portal link manager not initialised");
@@ -216,7 +216,7 @@ public class LivingEntityTeleportGameTest {
      * P4 双向返回门：僵尸依次穿过正向门（A → B）和反向门（B → A），
      * 验证两次传送各自触发冷却、不发生乒乓回弹，且返回 A 侧时出口朝向正确。
      */
-    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living")
+    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living4")
     public static void testZombieCrossesBidirectionalPairWithoutPingPong(GameTestHelper helper) {
         PortalLinkManager links = AeroPortals.links();
         helper.assertTrue(links != null, "portal link manager not initialised");

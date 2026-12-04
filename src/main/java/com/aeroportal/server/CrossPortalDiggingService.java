@@ -2,25 +2,33 @@ package com.aeroportal.server;
 
 import com.aeroportal.AeroPortals;
 import com.aeroportal.net.CrossPortalDigPayload;
+import com.aeroportal.net.CrossPortalSoundPayload;
 import com.aeroportal.portal.CrossPortalRay;
 import com.aeroportal.portal.CrossPortalReach;
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalLinkManager;
+import com.aeroportal.portal.PortalTransform;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.neoforged.neoforge.network.PacketDistributor;
 import org.joml.Vector3d;
 
 /**
@@ -98,6 +106,24 @@ public final class CrossPortalDiggingService {
         boolean accepts(BlockPos candidate, int candidateSequence) {
             return pos.equals(candidate) && candidateSequence >= sequence;
         }
+    }
+
+    /**
+     * 一次完整校验的结果：目标维度 + 两侧门几何 + 「这次挖掘是否真的跨维度」。
+     *
+     * <p><b>几何必须和「校验通过」一起返回，不能在 {@link #finish} 里再 resolve 一遍。</b>
+     * {@code resolve} 要读门框方块、Sable 子层级还要查姿态，是一次实打实的几何推导；
+     * 两次调用之间门可能刚好被拆掉或重新配对，于是第二次 resolve 抛异常、或者给出另一对几何，
+     * 破坏音的映射位置就会落到一个跟这次挖掘毫无关系的地方。一次校验只解一次几何，
+     * 校验通过时用的那一对就是结算时用的那一对。
+     *
+     * <p>{@code crossDimension} 在这里就定死（{@code srcDim != dstDim}），而不是结算时拿
+     * {@code player.level()} 现比：{@code destroyBlock} 内部可能让玩家换维度（原版
+     * {@code ServerPlayer#setServerLevel} 会同时改 {@code player.level} 与 {@code gameMode.level}），
+     * 那时再比就会把一次跨维度挖掘误判成同维度，破坏音被整条漏掉。
+     */
+    private record Resolved(ServerLevel target, PortalGeometry srcGeometry, PortalGeometry dstGeometry,
+                            boolean crossDimension) {
     }
 
     /** 每个玩家最多一条未完成会话（按 UUID 索引：跨维度后实体 id 会变，UUID 不会）。 */
@@ -182,10 +208,11 @@ public final class CrossPortalDiggingService {
      * 只有收到 {@code -1} 才会消失，漏一次就永久留在那个方块上。
      */
     private static void start(ServerPlayer player, CrossPortalDigPayload payload) {
-        ServerLevel target = validate(player, payload);
-        if (target == null) {
+        Resolved resolved = validate(player, payload);
+        if (resolved == null) {
             return;
         }
+        ServerLevel target = resolved.target();
         Session previous = SESSIONS.remove(player.getUUID());
         if (previous != null) {
             clearCracks(player, previous);
@@ -298,12 +325,13 @@ public final class CrossPortalDiggingService {
         // 只能重新起手——这跟"时间闸把会话删掉"是同一类故障，只是换了道门。
         // 校验失败时保留会话，让重发在下一 tick 自然重试；真正出表的时机是
         // 「重校验通过」或「方块已经是空气（别人挖了/被顶替）」。
-        ServerLevel target = validate(player, payload);
-        if (target == null) {
+        Resolved resolved = validate(player, payload);
+        if (resolved == null) {
             debug("{} cross-portal FINISH deferred by validate-null: player={} pos={}",
                     AeroPortals.MODID, player.getUUID(), session.pos());
             return;
         }
+        ServerLevel target = resolved.target();
         BlockPos pos = session.pos();
         if (target.getBlockState(pos).isAir()) {
             SESSIONS.remove(player.getUUID());
@@ -321,6 +349,12 @@ public final class CrossPortalDiggingService {
                     AeroPortals.MODID, player.getUUID(), pos);
             return;
         }
+        // **破坏前先把方块状态抓下来**：destroyBlock 之后这一格已经是空气，
+        // 而破坏音的全部参数（SoundType 的音量/音高/音效 id）只能从破坏前的状态取。
+        // 在 validate 里取的那份没有带出来，因为 validate 的返回值已被几何与维度占满，
+        // 多一个字段只会让「哪一份状态才是被破坏的那一份」变得含糊；这里紧贴破坏点取，
+        // 语义上就是「马上要被拆掉的这个状态」。
+        BlockState broken = target.getBlockState(pos);
         boolean destroyed = false;
         try {
             // **必须临时把 gameMode 的 level 切到目标维度**：
@@ -353,6 +387,11 @@ public final class CrossPortalDiggingService {
             debug("{} cross-portal destroy ok: player={} pos={} dim={} elapsed={} breakTicks={}",
                     AeroPortals.MODID, player.getUUID(), pos, target.dimension().location(),
                     elapsed, session.breakTicks());
+            // 破坏音不在 playSound 链上（走 levelEvent(2001)），PlayLevelSoundEvent 抓不到，只能手动补。
+            forwardBreakSound(player, resolved, pos, broken);
+            debug("{} cross-portal break-sound: player={} pos={} dim={} elapsed={} breakTicks={} forwarded={}",
+                    AeroPortals.MODID, player.getUUID(), pos, target.dimension().location(), elapsed,
+                    session.breakTicks(), resolved.crossDimension());
         } else {
             // **不做强制兜底**。`destroyBlock` 返回 false 的真实来源几乎只有
             // `CommonHooks.fireBlockBreak` 被取消（领地/保护模组明确拒绝），
@@ -369,16 +408,82 @@ public final class CrossPortalDiggingService {
     }
 
     /**
-     * 全部服务端校验，通过则返回目标维度，否则 {@code null}。
+     * 把「这一格真的碎了」的音效补发给挖穿门的那名玩家（只在跨维度时做）。
      *
-     * <p>返回 {@link ServerLevel} 而不是 {@code boolean}：调用方几乎总要在同一个维度上
-     * 立刻取方块状态或执行破坏，重复 {@code getLevel} 只会多一处可能不一致的入口。
+     * <h2>为什么必须手动转发</h2>
+     * <p>1.21.1 的方块破坏音<b>不走 {@code playSound}</b>，走的是 {@code levelEvent(2001)}：
+     * {@code Block#playerWillDestroy} → {@code spawnDestroyParticles} → {@code Level#levelEvent(2001, pos, id)}，
+     * 客户端 {@code LevelRenderer} 收到包后自己 {@code playLocalSound}（音效与音高都在客户端定）。
+     * 服务端这一段是 {@code ServerLevel#levelEvent} → {@code PlayerList#broadcast(..., this.dimension(), ...)}：
+     * <b>按维度过滤、并且排除传入的 player</b>。跨维度挖掘时破坏发生在目标维度，源维度一个包都收不到，
+     * 而目标维度里没有别人——于是全程静音，客户端还以为是"没挖穿"。
+     * 它也不经过 {@code ServerLevel#playSeededSound}，所以 {@code PlayLevelSoundEvent} 同样抓不到，
+     * 只能在结算成功的这一刻手动补一发。
+     *
+     * <h2>参数为什么是这个值</h2>
+     * <p>{@code (volume + 1) / 2} 与 {@code pitch * 0.8} 是原版 {@code LevelRenderer} 处理 2001 事件时的
+     * 原样取值（{@code LevelRenderer#levelEvent} 的 {@code case 2001}），照抄才能让"隔门挖石头"
+     * 听起来和"直接挖石头"一模一样；自己另取一组数就会变成另一种声音。
+     * 随机种子现取自 {@link Level#getRandom()}：客户端用它做音高微抖动，
+     * 连续挖同一排方块时才不会变成一串完全相同的采样。
+     *
+     * <h2>位置为什么是 {@code mapPosition(dst → src)}</h2>
+     * <p>音源在目标维度的那一格，听的人在源维度。{@link PortalTransform#mapPosition} 的参数顺序是
+     * 「起点门 → 终点门」，所以这里传 {@code (dstGeometry, srcGeometry)}，得到的是源维度门洞里
+     * 与那一格对应的点。玩家站在源维度门边，声音就从门里传出来，而不是在身后几十格外响。
+     */
+    private static void forwardBreakSound(ServerPlayer player, Resolved resolved, BlockPos pos, BlockState broken) {
+        // **两种维度都要转发**，不能按 crossDimension 跳过。
+        //
+        // 破坏音走 {@code Block#playerWillDestroy → spawnDestroyParticles → Level#levelEvent(2001)}，
+        // 而 {@code ServerLevel#levelEvent} 的 broadcast 把挖者本人当 except 排除。同维度玩家之所以
+        // 本来听得到，靠的是客户端 {@code MultiPlayerGameMode#destroyBlock} 本地跑一遍
+        // playerWillDestroy 由 LevelRenderer 自己播——而跨门挖掘把 startAttack/continueAttack
+        // 全取消了，这条预测根本不执行。所以同维度也必须补这一发，且不会双播（原版排除了本人）。
+        //
+        // {@code resolved.crossDimension()} 因此降级为纯诊断字段，不再参与是否转发的判断。
+        if (player == null || player.connection == null
+                || !player.connection.hasChannel(com.aeroportal.net.CrossPortalSoundPayload.TYPE)) {
+            // 与 CrossPortalSoundForwarder 保持一致：未协商该包的连接直接跳过。
+            // 否则 {@code ServerGamePacketListenerImpl#send} 首行会抛 UnsupportedOperationException，
+            // 被下面的 catch 兜住只丢音效，但会打一条误导性的 warn。
+            return;
+        }
+        try {
+            // 用带位置与实体的重载（原版 {@code LevelRenderer#levelEvent} 的 case 2001 也是这个）：
+            // 无参的 {@code BlockState#getSoundType()} 在 1.21.1 已标记 {@code @Deprecated}，
+            // 而且它拿不到「在哪一格、被谁挖」，某些方块/模组会按位置或状态给出不同的音效。
+            SoundType st = broken.getSoundType(resolved.target(), pos, player);
+            // 包里带的是 {@code Holder<SoundEvent>}（编码走 {@code SoundEvent.STREAM_CODEC}，按注册表 id 写）。
+            // {@code wrapAsHolder} 对已注册的音效给出 {@code Reference}（线上只写 id，1~2 字节），
+            // 对模组临时构造、未注册的 {@code SoundEvent} 自动退回 {@code Holder.direct}（内联写出）——
+            // 两条路客户端都解得出来，所以这里既不必假设"一定是原版音效"，也不会因为没注册而丢音。
+            Holder<SoundEvent> sound = BuiltInRegistries.SOUND_EVENT.wrapAsHolder(st.getBreakSound());
+            Vector3d mapped = PortalTransform.mapPosition(resolved.dstGeometry(), resolved.srcGeometry(),
+                    new Vector3d(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5));
+            PacketDistributor.sendToPlayer(player, new CrossPortalSoundPayload(mapped.x, mapped.y, mapped.z,
+                    sound, SoundSource.BLOCKS, (st.getVolume() + 1.0F) / 2.0F, st.getPitch() * 0.8F,
+                    player.level().getRandom().nextLong()));
+        } catch (RuntimeException failure) {
+            // 发包失败只该丢音效：绝不能让异常冒回网络处理线程，把这次破坏的收尾一起吞掉。
+            AeroPortals.LOGGER.warn("{} cross-portal break sound failed at {} in {}: {}",
+                    AeroPortals.MODID, pos, resolved.target().dimension().location(), failure.toString());
+        }
+    }
+
+    /**
+     * 全部服务端校验，通过则返回 {@link Resolved}（目标维度 + 两侧门几何 + 是否跨维度），否则 {@code null}。
+     *
+     * <p>返回 {@link Resolved} 而不是 {@code boolean}：调用方几乎总要在同一个维度上
+     * 立刻取方块状态或执行破坏，重复 {@code getLevel} 只会多一处可能不一致的入口；
+     * 而破坏音的映射位置还要那一对几何，一次校验把它们一起交出去，
+     * 就不必在 {@link #finish} 里再 resolve 一遍（理由见 {@link Resolved}）。
      *
      * <p>每个 {@code return null} 都带一个短 reason 标识，且只在 {@link #DEBUG} 打开时落 info：
      * 实机排查"隔门挖不动"时，第一件事就是分清是"会话根本没登记"还是"登记了但重校验挂了"。
      * 判定语义与 reason 无关——加日志不改任何一条分支的通过/拒绝条件。
      */
-    private static ServerLevel validate(ServerPlayer player, CrossPortalDigPayload payload) {
+    private static Resolved validate(ServerPlayer player, CrossPortalDigPayload payload) {
         PortalLinkManager links = AeroPortals.links();
         if (links == null || payload.portalId() == null) {
             debug("{} cross-portal validate rejected: no-link-manager player={} linkId={}",
@@ -400,6 +505,9 @@ public final class CrossPortalDiggingService {
                     AeroPortals.MODID, player.getUUID(), payload.portalId(), fromSideA);
             return null;
         }
+        // 同一对门的两端也可能落在同一个维度里（传送门配对不强制跨维度），
+        // 那时原版链路本来就能把破坏音送到玩家，转发一次会变成双重音。
+        boolean crossDimension = !srcDim.equals(dstDim);
         // 玩家必须站在"上报的那一侧"：否则 A 侧的人可以声称自己在 B 侧，绕开视线与距离
         if (!player.level().dimension().equals(srcDim)) {
             debug("{} cross-portal validate rejected: wrong-side player={} here={} expected={}",
@@ -414,6 +522,21 @@ public final class CrossPortalDiggingService {
             return null;
         }
         BlockPos pos = payload.pos();
+        // **先请求加载，再判驻留。** {@code Level#isLoaded(BlockPos)} 只回答「这一格所在区块此刻
+        // 是否驻留在内存里」，它**不触发加载**。跨维度时目标区块能不能驻留，全看
+        // {@code PortalChunkWarmer} 的票据（激活半径 24、票据半径 2、60 tick 超时）；
+        // 票据一旦空窗——玩家刚转身进门的那几 tick、刚打开的门、票据刚过期——一次完全合法的挖掘
+        // 就会在这里被判成 chunk-not-loaded 而整段作废，客户端看到的是「准星有框、按下去没反应」。
+        // {@code Level#getChunk(int,int)} 会走原版 FULL 状态加载/生成，让这次挖掘把区块自己要回来。
+        try {
+            target.getChunk(pos.getX() >> 4, pos.getZ() >> 4);
+        } catch (RuntimeException failure) {
+            // 加载/生成抛异常时，后面的 getBlockState 同样不可信：宁可拒绝这一次（会话保留、
+            // 客户端 4 tick 后重发会再试），也不要把异常抛回网络处理线程。
+            debug("{} cross-portal validate rejected: chunk-load-failed player={} pos={} dim={} error={}",
+                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location(), failure.toString());
+            return null;
+        }
         if (!target.isLoaded(pos)) {
             debug("{} cross-portal validate rejected: chunk-not-loaded player={} pos={} dim={}",
                     AeroPortals.MODID, player.getUUID(), pos, dstDim.location());
@@ -482,7 +605,7 @@ public final class CrossPortalDiggingService {
                     AeroPortals.MODID, player.getUUID(), pos, clip.getBlockPos());
             return null;
         }
-        return target;
+        return new Resolved(target, srcGeometry, dstGeometry, crossDimension);
     }
 
     /** 按经过的 tick 数换算裂纹阶段：{@code min(9, elapsed * 10 / breakTicks)}。 */
