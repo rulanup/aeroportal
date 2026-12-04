@@ -163,6 +163,7 @@ public final class ClientPortalTeleportPrediction {
         predictedUntilTick = Long.MIN_VALUE;
         pendingConfirmation = null;
         PortalVisibilityGrace.GLOBAL.reset();
+        PortalTerrainBridge.reset();
     }
 
     /** 检查刚过门后在出口门附近是否仍处于防反弹滞回锁定中（脱离 {@value TeleportCooldown#EXIT_HYSTERESIS_DISTANCE} 格或超时即放行）。 */
@@ -368,8 +369,7 @@ public final class ClientPortalTeleportPrediction {
                 new Vector3d(look.x, look.y, look.z));
 
         apply(player, newFeet, newPreviousFeet, newEntityPreviousFeet, velocity, newLook, src, dst);
-        PortalVisibilityGrace.GLOBAL.begin(Minecraft.getInstance().level,
-                Minecraft.getInstance().level.getGameTime(), System.nanoTime());
+        PortalTerrainBridge.begin(Minecraft.getInstance(), src, dst, newFeet);
 
         // 本 tick 的 LocalPlayer#tick 已先于 RenderFrameEvent.Pre 发出了旧位置移动包；
         // 当帧直发确认包（连接未就绪时排队到下一次 ClientTickEvent.Pre 先于移动包补发），

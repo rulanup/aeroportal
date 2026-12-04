@@ -150,6 +150,25 @@ final class RemoteMeshCache {
         return total;
     }
 
+    /** Pin already baked exit meshes before retarget/unload or another portal prunes the live cache. */
+    static Map<Long, RemoteChunkMesh> snapshotNear(String dimension, int centerX, int centerZ, int radius, long tick) {
+        Map<Long, RemoteChunkMesh> snapshot = new java.util.LinkedHashMap<>();
+        Map<Long, Entry> streamed = CACHE.getOrDefault(dimension, Map.of());
+        Map<Long, LocalEntry> local = LOCAL_CACHE.getOrDefault(dimension, Map.of());
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                long key = key(centerX + dx, centerZ + dz);
+                Entry remote = streamed.get(key);
+                LocalEntry nearby = local.get(key);
+                RemoteChunkMesh mesh = remote != null ? remote.mesh()
+                        : nearby != null && tick >= nearby.builtTick() && tick - nearby.builtTick() < LOCAL_REFRESH_TICKS
+                        ? nearby.mesh() : null;
+                if (mesh != null && !mesh.isEmpty()) snapshot.put(key, mesh);
+            }
+        }
+        return Map.copyOf(snapshot);
+    }
+
     static void clear() {
         CACHE.clear();
         LOCAL_CACHE.clear();

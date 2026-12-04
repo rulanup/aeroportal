@@ -287,6 +287,7 @@ final class RemoteTerrainRenderer {
         lastVertexSample = "none";
         lastCandidateSample = "unsampled";
         RemoteMeshCache.clear();
+        PortalTerrainBridge.reset();
     }
 
     /**

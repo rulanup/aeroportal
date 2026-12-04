@@ -65,4 +65,7 @@ public interface PortalLevelRendererState {
      * 是为了让"门内孤岛"能被一句读数直接归因，而不是又一轮猜测。
      */
     boolean aeroportal$isInsideViewArea(double x, double z);
+
+    /** Read-only main-grid lookup; callers must check exact origins, since ViewArea is a ring. */
+    SectionRenderDispatcher.RenderSection[] aeroportal$terrainSections();
 }

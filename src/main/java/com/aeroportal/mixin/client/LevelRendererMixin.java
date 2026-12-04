@@ -5,6 +5,7 @@ import com.aeroportal.client.PortalRenderContext;
 import com.aeroportal.client.PortalRenderHook;
 import com.aeroportal.client.PortalSectionProbe;
 import com.aeroportal.client.SectionListLock;
+import com.aeroportal.client.PortalTerrainBridge;
 import com.mojang.blaze3d.vertex.PoseStack;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.util.ArrayList;
@@ -209,6 +210,12 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
     }
 
     @Override
+    public SectionRenderDispatcher.RenderSection[] aeroportal$terrainSections() {
+        return this.viewArea == null || this.viewArea.sections == null
+                ? new SectionRenderDispatcher.RenderSection[0] : this.viewArea.sections;
+    }
+
+    @Override
     public boolean aeroportal$isInsideViewArea(double x, double z) {
         if (this.viewArea == null || this.viewArea.sections == null || this.viewArea.sections.length == 0) {
             return false;
@@ -296,9 +303,10 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
      */
     @Inject(method = "renderSectionLayer", at = @At("HEAD"))
     private void aeroportal$restoreVisibleSectionsBeforeDraw(RenderType type, double camX, double camY, double camZ,
-                                                            Matrix4f frustumMatrix, Matrix4f projectionMatrix,
-                                                            CallbackInfo ci) {
+                                                             Matrix4f frustumMatrix, Matrix4f projectionMatrix,
+                                                             CallbackInfo ci) {
         if (!PortalRenderHook.isRenderingPortalView()) {
+            PortalTerrainBridge.beforeLayer(this, type, camX, camY, camZ, frustumMatrix, projectionMatrix);
             return;
         }
         int depth = PortalRenderHook.currentRenderDepth();
@@ -307,6 +315,14 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
             return;
         }
         SectionListLock.restoreSnapshot(true, depth, this.visibleSections);
+    }
+
+    // Before dispatching AFTER_*_BLOCKS: translucent's event composes portals, so RETURN is too late.
+    @Inject(method = "renderSectionLayer", at = @At(value = "INVOKE", target =
+            "Lnet/neoforged/neoforge/client/ClientHooks;dispatchRenderStage(Lnet/minecraft/client/renderer/RenderType;Lnet/minecraft/client/renderer/LevelRenderer;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;ILnet/minecraft/client/Camera;Lnet/minecraft/client/renderer/culling/Frustum;)V"))
+    private void aeroportal$bridgeMainTerrainLayer(RenderType type, double camX, double camY, double camZ,
+                                                  Matrix4f frustumMatrix, Matrix4f projectionMatrix, CallbackInfo ci) {
+        PortalTerrainBridge.afterLayer(type, camX, camY, camZ, frustumMatrix, projectionMatrix);
     }
 
     /**
@@ -327,7 +343,10 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
     private void aeroportal$probeSectionLayerDraw(RenderType type, double camX, double camY, double camZ,
                                                   Matrix4f frustumMatrix, Matrix4f projectionMatrix,
                                                   CallbackInfo ci) {
-        if (!PortalRenderHook.isRenderingPortalView() || type != RenderType.solid()) {
+        if (!PortalRenderHook.isRenderingPortalView()) {
+            return;
+        }
+        if (type != RenderType.solid()) {
             return;
         }
         int depth = PortalRenderHook.currentRenderDepth();

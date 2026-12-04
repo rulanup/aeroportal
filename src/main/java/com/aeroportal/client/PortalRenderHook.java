@@ -620,6 +620,7 @@ public final class PortalRenderHook {
                         + " " + playerDiag
                         + " " + lpFilterDiag
                         + " remote(" + RemoteTerrainRenderer.probe() + ")"
+                        + " " + PortalTerrainBridge.probe()
                         + (lastFailure == null ? "" : " lastFailure=" + lastFailure));
         PortalRenderDebugLogger.publish(snapshot);
     }

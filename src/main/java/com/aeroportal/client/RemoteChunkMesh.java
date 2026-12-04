@@ -27,19 +27,20 @@ import net.minecraft.world.level.block.state.BlockState;
  * 的判定一致，回放时整组提交，避免逐块切换状态。
  */
 final class RemoteChunkMesh {
+    record Batch(RenderType layer, int sectionY) { }
 
     /** x,y,z,u,v,lightU,lightV,r,g,b,a,nx,ny,nz。 */
     static final int FLOATS_PER_VERTEX = 14;
     static final int VERTICES_PER_QUAD = 4;
 
-    private final Map<RenderType, float[]> groups;
+    private final Map<Batch, float[]> groups;
     private final int quads;
     /** 烘焙时减掉的锚点（世界坐标）。顶点存的是「相对锚点」的坐标，避免大世界坐标在 float 里抖。 */
     private final double anchorX;
     private final double anchorY;
     private final double anchorZ;
 
-    private RemoteChunkMesh(Map<RenderType, float[]> groups, int quads,
+    private RemoteChunkMesh(Map<Batch, float[]> groups, int quads,
                             double anchorX, double anchorY, double anchorZ) {
         this.groups = groups;
         this.quads = quads;
@@ -91,22 +92,23 @@ final class RemoteChunkMesh {
         }
         StringBuilder sb = new StringBuilder();
         boolean first = true;
-        for (Map.Entry<RenderType, float[]> entry : groups.entrySet()) {
+        for (Map.Entry<Batch, float[]> entry : groups.entrySet()) {
             float[] data = entry.getValue();
             int vertexCount = data.length / FLOATS_PER_VERTEX;
             if (!first) {
                 sb.append(' ');
             }
             first = false;
-            sb.append(renderTypeShortName(entry.getKey())).append("=").append(vertexCount);
+            sb.append(renderTypeShortName(entry.getKey().layer())).append("@y=")
+                    .append(entry.getKey().sectionY()).append("=").append(vertexCount);
         }
         // 取第一个非空分组的第一个顶点，原始烘焙值（相对锚点的坐标，不做相机相对化）。
-        for (Map.Entry<RenderType, float[]> entry : groups.entrySet()) {
+        for (Map.Entry<Batch, float[]> entry : groups.entrySet()) {
             float[] data = entry.getValue();
             if (data.length < FLOATS_PER_VERTEX) {
                 continue;
             }
-            sb.append(" first(").append(renderTypeShortName(entry.getKey())).append(")=")
+            sb.append(" first(").append(renderTypeShortName(entry.getKey().layer())).append(")=")
                     .append(String.format(java.util.Locale.ROOT,
                             "pos=(%.2f,%.2f,%.2f) uv=(%.3f,%.3f) uv2=(%d,%d) color=(%d,%d,%d,%d) normal=(%.2f,%.2f,%.2f)",
                             data[0], data[1], data[2], data[3], data[4],
@@ -154,7 +156,7 @@ final class RemoteChunkMesh {
                                              RemoteBlockView view, int minY, int maxY,
                                              BlockRenderDispatcher dispatcher,
                                              double anchorX, double anchorY, double anchorZ) {
-        Map<RenderType, Capture> captures = new LinkedHashMap<>();
+        Map<Batch, Capture> captures = new LinkedHashMap<>();
         PoseStack poseStack = new PoseStack();
         // 顶点存成「相对锚点」：renderBatched 走 poseStack.last().pose()，平移一次即可。
         poseStack.translate(-anchorX, -anchorY, -anchorZ);
@@ -182,7 +184,8 @@ final class RemoteChunkMesh {
                             continue;
                         }
                         RenderType type = ItemBlockRenderTypes.getChunkRenderType(state);
-                        Capture capture = captures.computeIfAbsent(type, ignored -> new Capture());
+                        Batch batch = new Batch(type, sectionBaseY >> 4);
+                        Capture capture = captures.computeIfAbsent(batch, ignored -> new Capture());
                         // 每个方块必须先平移到自己在世界坐标里的位置（与顶层 -anchor 平移叠加后
                         // 得到「世界坐标 - 锚点」），再烘焙，结束后立刻弹栈还原到区块基准姿态；
                         // 之前这里漏了逐方块的 pushPose/translate/popPose，导致整区块方块全部
@@ -199,9 +202,9 @@ final class RemoteChunkMesh {
             return new RemoteChunkMesh(Map.of(), 0, anchorX, anchorY, anchorZ);
         }
         // 本地烘焙没有区段级空判据，整段空气会白扫，但不影响正确性
-        Map<RenderType, float[]> groups = new LinkedHashMap<>();
+        Map<Batch, float[]> groups = new LinkedHashMap<>();
         int quads = 0;
-        for (Map.Entry<RenderType, Capture> entry : captures.entrySet()) {
+        for (Map.Entry<Batch, Capture> entry : captures.entrySet()) {
             float[] data = entry.getValue().toArray();
             if (data.length == 0) {
                 continue;
@@ -230,9 +233,25 @@ final class RemoteChunkMesh {
      * 远端门对就是"隔着大片超平坦"或干脆被视锥裁成空气。
      */
     void draw(MultiBufferSource.BufferSource buffers, double cameraX, double cameraY, double cameraZ) {
-        for (Map.Entry<RenderType, float[]> entry : groups.entrySet()) {
+        // Keep each layer consecutive even though the mesh now retains section ownership.
+        for (RenderType layer : RenderType.chunkBufferLayers()) {
+            if (groups.keySet().stream().anyMatch(batch -> batch.layer() == layer)) {
+                drawLayer(layer, sectionY -> true, buffers.getBuffer(layer), cameraX, cameraY, cameraZ);
+            }
+        }
+    }
+
+    java.util.Set<Batch> batches() {
+        return java.util.Collections.unmodifiableSet(groups.keySet());
+    }
+
+    /** Reuse the exact cached vertices; selection is by source section, never by a face's Y. */
+    int drawLayer(RenderType layer, java.util.function.IntPredicate missingSection, VertexConsumer consumer,
+                  double cameraX, double cameraY, double cameraZ) {
+        int drawnQuads = 0;
+        for (Map.Entry<Batch, float[]> entry : groups.entrySet()) {
+            if (entry.getKey().layer() != layer || !missingSection.test(entry.getKey().sectionY())) continue;
             float[] data = entry.getValue();
-            VertexConsumer consumer = buffers.getBuffer(entry.getKey());
             for (int i = 0; i + FLOATS_PER_VERTEX <= data.length; i += FLOATS_PER_VERTEX) {
                 consumer.addVertex(
                                 cameraRelative(data[i], cameraX, anchorX),
@@ -243,7 +262,9 @@ final class RemoteChunkMesh {
                         .setColor((int) data[i + 7], (int) data[i + 8], (int) data[i + 9], (int) data[i + 10])
                         .setNormal(data[i + 11], data[i + 12], data[i + 13]);
             }
+            drawnQuads += data.length / FLOATS_PER_VERTEX / VERTICES_PER_QUAD;
         }
+        return drawnQuads;
     }
 
     /**

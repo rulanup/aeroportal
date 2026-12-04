@@ -48,6 +48,7 @@ final class ClientPortalPredictionV3 {
     }
     static void reset() {
         tracks.clear();SESSION.clear();COOLDOWN.clear();queued=null;owner=null;world=null;pausedAt=0;observedLevelTick=Long.MIN_VALUE;
+        PortalTerrainBridge.reset();
     }
     private static boolean bind() {
         Minecraft mc=Minecraft.getInstance();
@@ -187,7 +188,7 @@ final class ClientPortalPredictionV3 {
                 "dimension",packet.dimension(),"sampleTimes",packet.previousTime(),packet.currentTime(),
                 "pose",now,"source",current,"intersection",hit.get().local(),"claim",exit.get(),
                 "xo",xo,"xOld",xOld,"partialTick",alpha,"clearance",collisionShift);
-        PortalVisibilityGrace.GLOBAL.begin(mc.level,mc.level.getGameTime(),System.nanoTime());
+        PortalTerrainBridge.begin(mc,src,dst,exit.get());
         // Send on the same frame/Pre-tick before any exit movement packet. TCP keeps each direction ordered.
         AeroPortalsNetwork.sendSweep(packet);
         COOLDOWN.record(p.getUUID(),tick);COOLDOWN.recordExit(p.getUUID(),dst,sign,tick);
