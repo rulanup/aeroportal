@@ -2,6 +2,7 @@ package com.aeroportal.client;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
@@ -77,6 +78,42 @@ public final class RemoteChunkStorage {
             CHUNKS.remove(dimension);
         }
         return removed;
+    }
+
+    /**
+     * 只保留 {@code keep} 里的区块，其余全部释放；返回释放数量。
+     *
+     * <p><b>为什么需要"保留集合"而不是 {@link #clearRegion}：</b>客户端缓存是按区块共享的，
+     * 两扇门的出口区域可以重叠。门被清除时若按半径整片清，会把另一扇仍在使用的门挖掉一块，
+     * 表现为"删了一扇门，旁边那扇门里出现一条虚空裂缝"。保留集合由
+     * {@link PortalRemovalCleanup} 按<b>剩余门</b>重算，等价于一次引用计数回收。
+     */
+    public static int clearExcept(ResourceKey<Level> dimension, Set<Long> keep) {
+        Map<Long, RemoteChunkData> chunks = CHUNKS.get(dimension);
+        if (chunks == null) {
+            return 0;
+        }
+        int removed = 0;
+        for (Long key : new java.util.ArrayList<>(chunks.keySet())) {
+            if (keep != null && keep.contains(key)) {
+                continue;
+            }
+            if (chunks.remove(key) != null) {
+                removed++;
+            }
+        }
+        if (removed > 0) {
+            revision++;
+        }
+        if (chunks.isEmpty()) {
+            CHUNKS.remove(dimension, chunks);
+        }
+        return removed;
+    }
+
+    /** 区块键：与内部 {@code key} 同一公式，供清除链路构造"保留集合"（两处公式必须一致）。 */
+    public static long chunkKey(int chunkX, int chunkZ) {
+        return key(chunkX, chunkZ);
     }
 
     /** 当前缓存的区块数（全部维度合计），供冒烟 harness 与诊断使用。 */

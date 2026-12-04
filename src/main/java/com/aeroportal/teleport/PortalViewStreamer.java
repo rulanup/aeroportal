@@ -180,6 +180,56 @@ public final class PortalViewStreamer {
         drain(server);
     }
 
+    /**
+     * 门被清除时立刻停掉它的推送，并归还它独占的远端区块。
+     *
+     * <p><b>为什么不能只等下一 tick 的差分：</b>{@link #tick} 是按"门列表里还有没有它"重算的，
+     * 记录删掉后它确实会在下一 tick 被回收，但那一步只会发<b>区块卸载包</b>；
+     * 客户端此时已经拿到了"门被移除"的通知，需要的是"哪些远端区块该留、哪些该丢"的确定答案。
+     * 早一步把服务端的发送状态清干净，客户端那边的引用计数才不会和仍在排队的包打架
+     * （排队中的区块包会让刚被清掉的区域又长回来）。
+     *
+     * <p>仍然共享给同一玩家其它门的区域<b>不会</b>被卸载：回收走 {@link #unloadUnused}，
+     * 它按剩余目标求差集，只发真正的差集。
+     *
+     * @return 被停掉的「玩家 × 门」目标数量
+     */
+    public static int releasePortal(UUID linkId) {
+        if (linkId == null) {
+            return 0;
+        }
+        // 先清排队与状态戳：否则排队中的区块包会在卸载之后又把同一片区域推回来
+        QUEUE.removeIf(pending -> linkId.equals(pending.key().link()));
+        LAST_STATE_SENT.keySet().removeIf(key -> linkId.equals(key.link()));
+        List<Key> keys = new ArrayList<>();
+        for (Key key : SENT.keySet()) {
+            if (linkId.equals(key.link())) {
+                keys.add(key);
+            }
+        }
+        if (keys.isEmpty()) {
+            return 0;
+        }
+        // 剩余目标必须在移除之前快照：unloadUnused 的差集判定要看"还有谁需要这片区块"
+        Map<Key, Target> remaining = new HashMap<>(SENT);
+        List<Target> released = new ArrayList<>();
+        for (Key key : keys) {
+            Target target = SENT.remove(key);
+            remaining.remove(key);
+            if (target != null) {
+                released.add(target);
+            }
+        }
+        for (Target target : released) {
+            ServerPlayer player = target.player();
+            if (player == null || player.isRemoved() || player.connection == null) {
+                continue;
+            }
+            unloadUnused(target, remaining.values());
+        }
+        return keys.size();
+    }
+
     /** 客户端缓存按区块共享；一个门退休时不能清掉其它门（或新目标）仍持有的区域。 */
     private static void unloadUnused(Target old, Collection<Target> desired) {
         if (!old.streamChunks()) {

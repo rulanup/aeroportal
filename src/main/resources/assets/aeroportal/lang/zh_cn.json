@@ -54,6 +54,10 @@
   "tooltip.aeroportal.connector.hint.sneak_right_click": "潜行右键：确认配对或切换同维模式",
   "tooltip.aeroportal.connector.hint.left_click": "左键：撤销上一步",
   "tooltip.aeroportal.connector.hint.sneak_left_click": "潜行左键：清空全部选点",
+  "tooltip.aeroportal.connector.hint.remove": "空手潜行右键：拆掉准星指向（或脚下最近）的传送门",
   "tooltip.aeroportal.connector.hint.frame_block": "对着门框方块右键：走门框角点旧路径",
+  "message.aeroportal.remove.removed": "已移除 %s 条传送门记录。",
+  "message.aeroportal.remove.unbound": "已解绑这扇门；对侧门保留为单向出口。",
+  "message.aeroportal.remove.none": "准星与脚下附近都没有传送门。",
   "itemGroup.aeroportal.main": "传送门"
 }

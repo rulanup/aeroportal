@@ -24,7 +24,15 @@ public record PortalConnectorActionPayload(
         COMMIT_DRAG,
         ACTIVATE_OBSIDIAN,
         UNDO,
-        CLEAR
+        CLEAR,
+        /**
+         * 拆掉准星/脚下那扇门。
+         *
+         * <p><b>必须追加在末尾：</b>线上格式是 {@code ordinal()} 单字节，插在中间会让旧客户端
+         * 的 START_DRAG 被新服务端读成别的动作（同一条通道上按 ordinal 解释）。
+         * 解码端对越界 ordinal 回落到 UNDO，所以新旧混装只会退化成"撤销一步"，不会误删门。
+         */
+        REMOVE_TARGET
     }
 
     public static final Type<PortalConnectorActionPayload> TYPE =
@@ -73,6 +81,12 @@ public record PortalConnectorActionPayload(
     public static PortalConnectorActionPayload activateObsidian(boolean offhand, BlockPos pos, Direction face) {
         return new PortalConnectorActionPayload(
                 Action.ACTIVATE_OBSIDIAN, offhand, 0, 0, 0, 0, 0, 1, pos.immutable(), face);
+    }
+
+    /** 拆门请求：不带坐标——服务端用自己的眼位/视线重新瞄准，客户端上报的点不参与判定。 */
+    public static PortalConnectorActionPayload removeTarget(boolean offhand) {
+        return new PortalConnectorActionPayload(
+                Action.REMOVE_TARGET, offhand, 0, 0, 0, 0, 0, 1, BlockPos.ZERO, Direction.NORTH);
     }
 
     public static PortalConnectorActionPayload undo(boolean offhand, boolean clearAll) {

@@ -3,7 +3,10 @@ package com.aeroportal.client;
 import com.aeroportal.portal.PortalLink;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -35,6 +38,26 @@ public final class ClientPortalCache {
     public static void setSynced(Collection<PortalLink> links) {
         SYNCED.clear();
         SYNCED.addAll(links);
+    }
+
+    /**
+     * 从权威列表里摘掉指定 id（服务端移除通知的即时生效路径）。
+     *
+     * <p>为什么不能只依赖随后的全量 {@code setSynced}：两个包走同一条通道但语义不同——
+     * 全量列表是"现在的真相"，移除包是"这些门已经没了"。若移除包先到、全量包还在路上，
+     * 中间这段时间渲染器仍会去画一扇已经不存在的门（读到的远端区块刚被清空，画面是黑的）。
+     * 两边都做，顺序就无关紧要了。
+     *
+     * @return 实际摘掉的条数
+     */
+    public static int removeSynced(Collection<UUID> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return 0;
+        }
+        Set<UUID> removed = new HashSet<>(ids);
+        int before = SYNCED.size();
+        SYNCED.removeIf(link -> link != null && removed.contains(link.id()));
+        return before - SYNCED.size();
     }
 
     public static int syncedCount() {

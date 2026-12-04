@@ -6,6 +6,7 @@ import com.aeroportal.portal.PortalDoorGeometry;
 import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.PortalLinkBuilder;
 import com.aeroportal.portal.PortalLinkManager;
+import com.aeroportal.portal.PortalRemovalService;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
@@ -98,6 +99,32 @@ public class PortalFrameBlock extends Block {
 
     public PortalFrameBlock(BlockBehaviour.Properties properties) {
         super(properties);
+    }
+
+    /**
+     * 门框方块被破坏时联动注销传送门。
+     *
+     * <p><b>为什么挂在 {@code playerWillDestroy} 而不是 {@code onRemove}：</b>后者会在区块卸载、
+     * 结构覆盖、世界编辑等所有"方块消失"的路径上触发，而那些路径并不意味着玩家拆了这扇门；
+     * 前者只在玩家（含创造模式）真正破坏方块时调用，语义正好是"这扇门被拆了"。
+     *
+     * <p><b>为什么删整组而不是单侧：</b>方块没了，这扇门的实体门框就不存在了。
+     * 只删一侧会留下一条"能进去、但对面没有门"的单向通道，玩家会以为门没拆干净。
+     *
+     * <p>判定口径见 {@link PortalRemovalService#removeTouching}：门面矩形（外扩半格）覆盖到这一格即算命中，
+     * 因此门框上的任意一块都算"核心方块"——门框本身就是由这些方块围出来的，拆掉任何一块都不再闭合。
+     */
+    @Override
+    public BlockState playerWillDestroy(Level level, BlockPos pos, BlockState state, Player player) {
+        BlockState result = super.playerWillDestroy(level, pos, state, player);
+        if (!level.isClientSide) {
+            int removed = PortalRemovalService.removeTouching(level, pos);
+            if (removed > 0) {
+                com.aeroportal.AeroPortals.LOGGER.info(
+                        "portal frame block broken at {}: deregistered {} portal(s)", pos, removed);
+            }
+        }
+        return result;
     }
 
     @Override

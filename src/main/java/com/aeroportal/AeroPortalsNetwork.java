@@ -16,6 +16,9 @@ import com.aeroportal.net.PortalDimensionStatePayload;
 import com.aeroportal.net.PortalTerrainPayload;
 import com.aeroportal.client.RemoteTerrainCache;
 import com.aeroportal.net.PortalLinkSyncPayload;
+import com.aeroportal.net.PortalRemovalPayload;
+import com.aeroportal.client.PortalRemovalCleanup;
+import com.aeroportal.portal.PortalRemovalService;
 import com.aeroportal.net.PortalPredictTeleportPayload;
 import com.aeroportal.net.PortalPredictSweepPayload;
 import com.aeroportal.net.PortalPredictionResultPayload;
@@ -66,6 +69,12 @@ public final class AeroPortalsNetwork {
         registrar.playToClient(PortalLinkSyncPayload.TYPE, PortalLinkSyncPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(
                         () -> ClientPortalCache.setSynced(payload.links())));
+
+        // 门被移除：客户端摘列表 + 按引用计数释放远端区块/网格/维度状态 + 作废渲染宽限期。
+        // 与全量列表同步包并存，理由见 PortalRemovalPayload 的类注释。
+        registrar.playToClient(PortalRemovalPayload.TYPE, PortalRemovalPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(
+                        () -> PortalRemovalCleanup.apply(payload.linkIds())));
 
         registrar.playToClient(PortalSuppressLoadingPayload.TYPE, PortalSuppressLoadingPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(
@@ -249,6 +258,25 @@ public final class AeroPortalsNetwork {
                             "message.aeroportal.connector.cleared");
                 }
             }
+            case REMOVE_TARGET -> {
+                // 有选点时这个手势仍然是"确认配对"：客户端只在状态为空时才发 REMOVE_TARGET，
+                // 这里再判一次是为了防旧客户端/手改包把一次确认变成一次删门。
+                if (!PortalConnectorItem.stateOf(stack).isEmpty()) {
+                    return;
+                }
+                PortalRemovalService.removeTargeted(serverPlayer, false).ifPresentOrElse(
+                        outcome -> {
+                            if (outcome.unboundCounterpart()) {
+                                PortalLinkBuilder.tellActionBar(serverPlayer, ChatFormatting.YELLOW,
+                                        "message.aeroportal.remove.unbound");
+                            } else {
+                                PortalLinkBuilder.tellActionBar(serverPlayer, ChatFormatting.GREEN,
+                                        "message.aeroportal.remove.removed", outcome.removedCount());
+                            }
+                        },
+                        () -> PortalLinkBuilder.tellActionBar(serverPlayer, ChatFormatting.GRAY,
+                                "message.aeroportal.remove.none"));
+            }
         }
     }
 
@@ -359,6 +387,23 @@ public final class AeroPortalsNetwork {
             return;
         }
         PacketDistributor.sendToPlayer(player, new PortalLinkSyncPayload(java.util.List.copyOf(links.all())));
+    }
+
+    /**
+     * 广播"这些门已经没了"。
+     *
+     * <p>顺序是先全量列表、后移除通知（{@link com.aeroportal.portal.PortalLinkManager#removeLinks}
+     * 已经广播过列表）。客户端两侧都做幂等处理，所以就算两条包在网络层重排也不会出现
+     * "门还在列表里但远端数据已释放"的持久状态。
+     */
+    public static void broadcastRemoval(MinecraftServer server, java.util.Collection<UUID> linkIds) {
+        if (server == null || linkIds == null || linkIds.isEmpty()) {
+            return;
+        }
+        PortalRemovalPayload payload = new PortalRemovalPayload(java.util.List.copyOf(linkIds));
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            PacketDistributor.sendToPlayer(player, payload);
+        }
     }
 
     /** 把当前所有门广播给全部玩家。 */

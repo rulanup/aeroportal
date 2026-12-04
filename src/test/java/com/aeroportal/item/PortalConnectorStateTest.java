@@ -551,10 +551,13 @@ class PortalConnectorStateTest {
     }
 
     @Test
-    void tooltipShowsStatusAndFiveGesturesAcrossAllStates() {
+    void tooltipShowsStatusAndEveryGestureAcrossAllStates() {
+        // 顺序即玩家看到的顺序：拆门手势紧跟"潜行右键"（同一按键的两个语义），
+        // 放在这里而不是列表末尾，是为了让"同一个键做两件事"在 tooltip 上相邻可读。
         List<String> expectedGestures = List.of(
                 "tooltip.aeroportal.connector.hint.right_click",
                 "tooltip.aeroportal.connector.hint.sneak_right_click",
+                "tooltip.aeroportal.connector.hint.remove",
                 "tooltip.aeroportal.connector.hint.left_click",
                 "tooltip.aeroportal.connector.hint.sneak_left_click",
                 "tooltip.aeroportal.connector.hint.frame_block"

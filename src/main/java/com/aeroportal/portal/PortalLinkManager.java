@@ -71,6 +71,31 @@ public final class PortalLinkManager {
         return removePair(id) > 0;
     }
 
+    /**
+     * 删除一批指定 id 的记录（不做成对展开，展开由 {@link PortalRemovalService} 决定）。
+     *
+     * <p>为什么单独一个入口而不是让调用方循环 {@code data().remove(id)}：
+     * 删完必须<b>一次性</b>释放预热票据并广播一次门列表。逐条删会广播 N 次全量列表，
+     * 多人服务器上一次 {@code clear} 能把每个客户端刷屏几百个包。
+     */
+    public int removeLinks(Collection<UUID> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return 0;
+        }
+        PortalSavedData store = data();
+        int removed = 0;
+        for (UUID id : ids) {
+            if (id != null && store.remove(id)) {
+                removed++;
+            }
+        }
+        if (removed > 0) {
+            PortalChunkWarmer.releaseAll(server);
+            syncClients();
+        }
+        return removed;
+    }
+
     /** 按 Link ID 或 {@code pairId} 成对移除整组双向门；返回移除的 Link 数量。 */
     public int removePair(UUID linkOrPairId) {
         int removed = data().removePairByLinkOrPairId(linkOrPairId);

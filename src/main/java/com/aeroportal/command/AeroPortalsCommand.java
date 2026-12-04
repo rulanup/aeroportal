@@ -4,9 +4,13 @@ import com.aeroportal.AeroPortals;
 import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalLinkManager;
+import com.aeroportal.portal.PortalRemovalService;
+import com.aeroportal.portal.PortalTargeting;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.DoubleArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
@@ -22,6 +26,7 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
 import org.joml.Vector3d;
 
@@ -319,9 +324,28 @@ public final class AeroPortalsCommand {
                         .then(Commands.argument("coords", StringArgumentType.greedyString())
                                 .executes(AeroPortalsCommand::create)))
                 .then(Commands.literal("list").executes(AeroPortalsCommand::list))
+                // remove 三种用法：
+                //   remove             → 拆准星指向（其次脚下最近）的那扇门，只解绑，对侧留作单向通道
+                //   remove cascade     → 同上，但把对侧那条记录一起删掉
+                //   remove <id> [...]  → 按短码删；不带后缀时保持旧行为（整组双向门一起删）
+                // 字面量 "cascade" 排在 <id> 之前：brigadier 优先匹配字面量，而 id 只接受十六进制前缀，
+                // 所以 "cascade" 永远不会被当成一个 id。
                 .then(Commands.literal("remove")
+                        .executes(ctx -> removeTargeted(ctx, false))
+                        .then(Commands.literal("cascade")
+                                .executes(ctx -> removeTargeted(ctx, true)))
                         .then(Commands.argument("id", StringArgumentType.word())
-                                .executes(AeroPortalsCommand::remove)))
+                                .executes(ctx -> removeById(ctx, true))
+                                .then(Commands.literal("cascade")
+                                        .executes(ctx -> removeById(ctx, true)))
+                                .then(Commands.literal("unbind")
+                                        .executes(ctx -> removeById(ctx, false)))))
+                // clear 按半径清场；不给半径就是整个当前维度。批量清场一律级联：
+                // 玩家要的是"这片区域没有门了"，留下半组单向通道只会变成新的排障负担。
+                .then(Commands.literal("clear")
+                        .executes(ctx -> clear(ctx, -1.0))
+                        .then(Commands.argument("radius", DoubleArgumentType.doubleArg(0.0, 1024.0))
+                                .executes(ctx -> clear(ctx, DoubleArgumentType.getDouble(ctx, "radius")))))
                 // 维度与坐标都塞进 greedyString 再自己切：settarget 的参数个数是 1 或 4，
                 // brigadier 里声明成可选组会导致 "给一半" 在语法层就被判为不完整，拿不到我们想要的 usage 文案
                 .then(Commands.literal("settarget")
@@ -424,7 +448,45 @@ public final class AeroPortalsCommand {
         return false;
     }
 
-    private static int remove(CommandContext<CommandSourceStack> ctx) {
+    /**
+     * 拆准星指向（其次脚下最近）的那扇门。
+     *
+     * <p>目标由<b>服务端</b>重新瞄准（{@link PortalRemovalService#resolveTarget}）：
+     * 指令执行点与玩家眼位可能差一 tick，客户端上报的命中点只会引入不一致。
+     */
+    private static int removeTargeted(CommandContext<CommandSourceStack> ctx, boolean cascade) {
+        PortalLinkManager links = AeroPortals.links();
+        if (links == null) {
+            ctx.getSource().sendFailure(Component.literal("no server"));
+            return 0;
+        }
+        ServerPlayer player;
+        try {
+            player = ctx.getSource().getPlayerOrException();
+        } catch (CommandSyntaxException noPlayer) {
+            // 准星/脚位是玩家概念：命令方块与控制台没有"指向"，不能拿执行位置猜一扇门删掉
+            ctx.getSource().sendFailure(
+                    Component.literal("this form needs a player (crosshair / feet targeting)"));
+            return 0;
+        }
+        Optional<PortalRemovalService.Outcome> outcome = PortalRemovalService.removeTargeted(player, cascade);
+        if (outcome.isEmpty()) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "no portal in your crosshair or within "
+                            + (int) PortalTargeting.DEFAULT_NEAREST_RADIUS + " blocks of your feet"));
+            return 0;
+        }
+        PortalRemovalService.Outcome result = outcome.get();
+        String suffix = result.unboundCounterpart()
+                ? " (unbound: the opposite gate stays as a one-way exit; add 'cascade' to delete it too)"
+                : " (both directions removed)";
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "removed " + result.removedCount() + " link(s)" + suffix), false);
+        return 1;
+    }
+
+    /** 按短码/前缀删门；{@code cascade=false} 只解绑，{@code true} 删整组双向门。 */
+    private static int removeById(CommandContext<CommandSourceStack> ctx, boolean cascade) {
         PortalLinkManager links = AeroPortals.links();
         if (links == null) {
             return 0;
@@ -446,13 +508,47 @@ public final class AeroPortalsCommand {
         }
         // resolveLookupOrReport 只在 MATCHED 时放行，所以这里的 id 必然非空
         UUID id = lookup.id();
-        int removedCount = links.removePair(id);
+        PortalRemovalService.Outcome outcome = PortalRemovalService.remove(
+                ctx.getSource().getServer(), links, id, cascade);
+        if (outcome.removedCount() == 0) {
+            ctx.getSource().sendFailure(Component.literal("not found"));
+            return 0;
+        }
         ctx.getSource().sendSuccess(
-                () -> Component.literal(removedCount > 0
-                        ? "removed " + removedCount + " link(s) for " + shortId(id) + " (" + id + ")"
-                        : "not found"),
+                () -> Component.literal("removed " + outcome.removedCount() + " link(s) for "
+                        + shortId(id) + " (" + id + ")"
+                        + (outcome.unboundCounterpart() ? " — opposite gate left as a one-way exit" : "")),
                 false);
-        return removedCount > 0 ? 1 : 0;
+        return 1;
+    }
+
+    /**
+     * 按半径清场；{@code radius < 0} 表示整个当前维度。
+     *
+     * <p>计数口径是"清掉了几扇门"，不是"删了几条记录"：双向门删两条记录但只算一扇门。
+     */
+    private static int clear(CommandContext<CommandSourceStack> ctx, double radius) {
+        PortalLinkManager links = AeroPortals.links();
+        if (links == null) {
+            ctx.getSource().sendFailure(Component.literal("no server"));
+            return 0;
+        }
+        ServerPlayer player;
+        try {
+            player = ctx.getSource().getPlayerOrException();
+        } catch (CommandSyntaxException noPlayer) {
+            ctx.getSource().sendFailure(
+                    Component.literal("this form needs a player (radius is measured from you)"));
+            return 0;
+        }
+        int cleared = PortalRemovalService.clear(player, radius);
+        String scope = radius < 0.0
+                ? player.level().dimension().location().toString()
+                : String.format(Locale.ROOT, "%.1f blocks around you in %s", radius,
+                        player.level().dimension().location());
+        ctx.getSource().sendSuccess(
+                () -> Component.literal("cleared " + cleared + " portal(s) in " + scope), false);
+        return cleared;
     }
 
     /**

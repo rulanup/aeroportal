@@ -54,6 +54,10 @@
   "tooltip.aeroportal.connector.hint.sneak_right_click": "Sneak + Right-click: Pair or toggle same-dim mode",
   "tooltip.aeroportal.connector.hint.left_click": "Left-click: Undo last step",
   "tooltip.aeroportal.connector.hint.sneak_left_click": "Sneak + Left-click: Clear all selections",
+  "tooltip.aeroportal.connector.hint.remove": "Sneak + Right-click with no selection: remove the portal you aim at",
   "tooltip.aeroportal.connector.hint.frame_block": "Right-click Portal Frame: Classic corner-pair path",
+  "message.aeroportal.remove.removed": "Removed %s portal link(s).",
+  "message.aeroportal.remove.unbound": "Unbound this portal; the opposite gate stays as a one-way exit.",
+  "message.aeroportal.remove.none": "No portal in your crosshair or underfoot.",
   "itemGroup.aeroportal.main": "Aero Portals"
 }

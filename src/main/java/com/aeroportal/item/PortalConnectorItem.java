@@ -42,6 +42,7 @@ import org.joml.Vector3d;
  * <pre>
  * 右键（方块或空气）    → 放一个点
  * 潜行 + 右键           → 确认配对建门（缺一半则提示缺什么）
+ * 潜行 + 右键（空手）   → 拆掉准星指向或脚下最近的那扇门（见 PortalRemovalService）
  * 左键                  → 撤销上一个点（不挖方块）
  * 潜行 + 左键           → 清空全部选点
  * </pre>
@@ -87,7 +88,15 @@ public class PortalConnectorItem extends Item {
         ItemStack stack = player.getItemInHand(hand);
         if (level.isClientSide) {
             if (player.isShiftKeyDown()) {
-                AeroPortalsNetwork.sendSelection(player, hand, new Vector3d(), true);
+                // 潜行右键的语义按"手里有没有选点"分流：有选点是确认配对，空手是拆门。
+                // 不新增手势的理由：右键/左键/潜行组合已经被选点、撤销、清空占满，
+                // 而"空手时潜行右键"原本只弹一句"还没选点"，是唯一没有实际作用的一格。
+                if (stateOf(stack).isEmpty()) {
+                    AeroPortalsNetwork.sendConnectorAction(PortalConnectorActionPayload.removeTarget(
+                            hand == InteractionHand.OFF_HAND));
+                } else {
+                    AeroPortalsNetwork.sendSelection(player, hand, new Vector3d(), true);
+                }
             } else {
                 sendDragClick(player, hand, stack);
             }
@@ -110,7 +119,13 @@ public class PortalConnectorItem extends Item {
             InteractionHand hand = context.getHand();
             ItemStack stack = context.getItemInHand();
             if (player.isShiftKeyDown()) {
-                AeroPortalsNetwork.sendSelection(player, hand, new Vector3d(), true);
+                // 与 use() 同一套分流：空手潜行右键 = 拆准星/脚下那扇门
+                if (stateOf(stack).isEmpty()) {
+                    AeroPortalsNetwork.sendConnectorAction(PortalConnectorActionPayload.removeTarget(
+                            hand == InteractionHand.OFF_HAND));
+                } else {
+                    AeroPortalsNetwork.sendSelection(player, hand, new Vector3d(), true);
+                }
             } else {
                 PortalConnectorState state = stateOf(stack);
                 PortalConnectorState.PendingSide pending = state.pending();
@@ -239,6 +254,8 @@ public class PortalConnectorItem extends Item {
         tooltipComponents.add(Component.translatable("tooltip.aeroportal.connector.hint.right_click")
                 .withStyle(ChatFormatting.DARK_GRAY));
         tooltipComponents.add(Component.translatable("tooltip.aeroportal.connector.hint.sneak_right_click")
+                .withStyle(ChatFormatting.DARK_GRAY));
+        tooltipComponents.add(Component.translatable("tooltip.aeroportal.connector.hint.remove")
                 .withStyle(ChatFormatting.DARK_GRAY));
         tooltipComponents.add(Component.translatable("tooltip.aeroportal.connector.hint.left_click")
                 .withStyle(ChatFormatting.DARK_GRAY));

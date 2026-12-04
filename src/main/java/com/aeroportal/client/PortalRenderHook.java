@@ -17,8 +17,10 @@ import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.blaze3d.vertex.VertexSorting;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL30;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import net.minecraft.client.Camera;
 import net.minecraft.client.CameraType;
 import net.minecraft.client.DeltaTracker;
@@ -819,6 +821,30 @@ public final class PortalRenderHook {
             buffers.endBatch(RenderType.lines());
             poseStack.popPose();
         });
+    }
+
+    /**
+     * 门被移除后作废本帧的渲染/宽限期状态。
+     *
+     * <p><b>为什么必须显式作废：</b>本类与 {@link PortalLevelRendererState} 里没有任何按门 id
+     * 建立的长期缓存——{@code PortalLevelRendererState} 只是"重入 renderLevel 前后保存/恢复外层共享状态"
+     * 的接口，快照的生命周期是一帧。真正会跨帧残留的是三处：
+     * <ul>
+     *   <li>{@link PortalSectionProbe} 与 {@link SectionListLock}：上一帧为某扇门强行改过的
+     *       区段列表与探针槽位；</li>
+     *   <li>{@link PortalVisibilityGrace#GLOBAL}：预测穿门后的 2 tick 可见性宽限，
+     *       它会让 {@code SectionOcclusionGraph} 绕过旧图；门没了之后这段宽限只会让画面闪一下；</li>
+     *   <li>{@link PortalTerrainBridge}：穿门后把远端网格"桥"回主网格的那段窗口，
+     *       它持有对远端网格的引用，不重置就等于替被删的门继续占着网格内存。</li>
+     * </ul>
+     * 三处都是"全局唯一、与具体门无关"的状态，所以这里不需要按 id 精确匹配——
+     * 保守地整体作废，最坏代价是下一帧重建一次。
+     */
+    public static void invalidatePortalRenderState(Collection<UUID> removedIds) {
+        resetFrameProbes();
+        PortalVisibilityGrace.GLOBAL.reset();
+        PortalTerrainBridge.reset();
+        LOGGER.debug("invalidated portal frame state after removing {}", removedIds);
     }
 
     static void resetFrameProbes() {
