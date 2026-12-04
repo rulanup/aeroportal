@@ -170,6 +170,8 @@ public final class ClientSmokeHarness {
                     + " remoteLevel=" + RemoteLevelCache.lastResult
                     + " terrain=" + RemoteTerrainCache.size()
                     + " crossDimFrames=" + PortalRenderHook.crossDimensionFrames
+                    + " crossDimTarget=" + crossDimensionTargetId(minecraft)
+                    + " crossDimDrawnChunks=" + PortalRenderHook.crossDimensionDrawnChunks
                     + " terrainBox=" + PortalRenderHook.lastTerrainBox
                     // provider=real 表示 harness 拿到的是链接管理器的真 provider；
                     // 出现 identity-fallback 说明 links() 还是 null，三处解析会退化成恒等姿态
@@ -591,5 +593,45 @@ public final class ClientSmokeHarness {
         if (outside > 0) {
             throw new IllegalStateException("magenta leaked outside portal rect: outside=" + outside);
         }
+        if ("true".equals(System.getProperty("aeroportal.crossDimDemo"))) {
+            verifyCrossDimensionRendering(minecraft);
+        }
+    }
+
+    private static void verifyCrossDimensionRendering(Minecraft minecraft) {
+        PortalLink link = ClientPortalCache.links().stream()
+                .filter(candidate -> !candidate.dimA().equals(candidate.dimB()))
+                .filter(candidate -> candidate.dimA().equals(minecraft.level.dimension()))
+                .findFirst()
+                .orElseThrow(() -> new IllegalStateException("cross-dimension smoke portal was not synced"));
+        var targetDimension = link.dimB();
+        int targetChunks = RemoteChunkStorage.size(targetDimension);
+        if (RemoteDimensionStateCache.get(targetDimension) == null) {
+            throw new IllegalStateException("no dimension state received for " + targetDimension.location());
+        }
+        if (targetChunks <= 0) {
+            throw new IllegalStateException("no remote chunks received for " + targetDimension.location());
+        }
+        if (PortalRenderHook.crossDimensionFrames <= 0) {
+            throw new IllegalStateException("cross-dimension portal FBO path never rendered");
+        }
+        if (PortalRenderHook.crossDimensionDrawnChunks <= 0) {
+            throw new IllegalStateException("cross-dimension portal drew no target chunks: "
+                    + RemoteTerrainRenderer.probe());
+        }
+        LOGGER.info("cross-dimension smoke passed: target={} chunks={} drawnChunks={}",
+                targetDimension.location(), targetChunks, PortalRenderHook.crossDimensionDrawnChunks);
+    }
+
+    private static String crossDimensionTargetId(Minecraft minecraft) {
+        if (!"true".equals(System.getProperty("aeroportal.crossDimDemo")) || minecraft.level == null) {
+            return "disabled";
+        }
+        return ClientPortalCache.links().stream()
+                .filter(link -> link.dimA().equals(minecraft.level.dimension())
+                        && !link.dimA().equals(link.dimB()))
+                .map(link -> link.dimB().location().toString())
+                .findFirst()
+                .orElse("missing");
     }
 }

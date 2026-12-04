@@ -31,17 +31,26 @@ public final class RemoteChunkData {
 
     private final int chunkX;
     private final int chunkZ;
-    private final BlockState[][] sections = new BlockState[SECTION_COUNT][];
-    private final ResourceLocation[][] biomes = new ResourceLocation[SECTION_COUNT][];
-    private final byte[][] skyLight = new byte[SECTION_COUNT][];
-    private final byte[][] blockLight = new byte[SECTION_COUNT][];
-    private final boolean[] present = new boolean[SECTION_COUNT];
+    private final int minSectionY;
+    private final BlockState[][] sections;
+    private final ResourceLocation[][] biomes;
+    private final byte[][] skyLight;
+    private final byte[][] blockLight;
+    private final boolean[] present;
     /** 该区段是否含非空气方块：烘焙时用它跳过整段空气，避免逐方块扫空气。 */
-    private final boolean[] nonEmpty = new boolean[SECTION_COUNT];
+    private final boolean[] nonEmpty;
 
-    private RemoteChunkData(int chunkX, int chunkZ) {
+    private RemoteChunkData(int chunkX, int chunkZ, int minBuildHeight, int height) {
         this.chunkX = chunkX;
         this.chunkZ = chunkZ;
+        this.minSectionY = Math.floorDiv(minBuildHeight, 16);
+        int sectionCount = Math.max(0, Math.floorDiv(height + 15, 16));
+        this.sections = new BlockState[sectionCount][];
+        this.biomes = new ResourceLocation[sectionCount][];
+        this.skyLight = new byte[sectionCount][];
+        this.blockLight = new byte[sectionCount][];
+        this.present = new boolean[sectionCount];
+        this.nonEmpty = new boolean[sectionCount];
     }
 
     public int chunkX() {
@@ -53,12 +62,17 @@ public final class RemoteChunkData {
     }
 
     public static RemoteChunkData decode(int chunkX, int chunkZ, CompoundTag tag) {
-        RemoteChunkData data = new RemoteChunkData(chunkX, chunkZ);
+        return decode(chunkX, chunkZ, tag, MIN_SECTION_Y << 4, SECTION_COUNT << 4);
+    }
+
+    public static RemoteChunkData decode(int chunkX, int chunkZ, CompoundTag tag,
+                                         int minBuildHeight, int height) {
+        RemoteChunkData data = new RemoteChunkData(chunkX, chunkZ, minBuildHeight, height);
         ListTag sectionsTag = tag.getList("sections", Tag.TAG_COMPOUND);
         for (int i = 0; i < sectionsTag.size(); i++) {
             CompoundTag section = sectionsTag.getCompound(i);
-            int index = section.getByte("Y") - MIN_SECTION_Y;
-            if (index < 0 || index >= SECTION_COUNT) {
+            int index = section.getByte("Y") - data.minSectionY;
+            if (index < 0 || index >= data.sectionCount()) {
                 continue;
             }
             data.present[index] = true;
@@ -71,6 +85,10 @@ public final class RemoteChunkData {
                     ? section.getByteArray("BlockLight") : null;
         }
         return data;
+    }
+
+    public int sectionCount() {
+        return sections.length;
     }
 
     /** 原版群系为 4×4×4 quart cells，位宽下限是 1，不能沿用方块调色板的 4。 */
@@ -99,8 +117,8 @@ public final class RemoteChunkData {
 
     /** 目标方块所属 quart cell 的群系 ID；缺失/损坏时由视图回退到平原。 */
     public ResourceLocation biomeAt(int localX, int y, int localZ) {
-        int section = (y >> 4) - MIN_SECTION_Y;
-        if (section < 0 || section >= SECTION_COUNT || biomes[section] == null
+        int section = (y >> 4) - minSectionY;
+        if (section < 0 || section >= sectionCount() || biomes[section] == null
                 || (localX | localZ) < 0 || localX > 15 || localZ > 15) {
             return null;
         }
@@ -199,8 +217,8 @@ public final class RemoteChunkData {
 
     /** 局部坐标（0..15）取方块；区块外或区段缺失返回空气。 */
     public BlockState stateAt(int localX, int y, int localZ) {
-        int index = (y >> 4) - MIN_SECTION_Y;
-        if (index < 0 || index >= SECTION_COUNT || sections[index] == null) {
+        int index = (y >> 4) - minSectionY;
+        if (index < 0 || index >= sectionCount() || sections[index] == null) {
             return net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
         }
         if ((localX | localZ) < 0 || localX > 15 || localZ > 15) {
@@ -213,18 +231,18 @@ public final class RemoteChunkData {
 
     /** 该区段是否真的收到过（用来区分"空区块"和"没数据"）。 */
     public boolean hasSection(int y) {
-        int index = (y >> 4) - MIN_SECTION_Y;
-        return index >= 0 && index < SECTION_COUNT && present[index];
+        int index = (y >> 4) - minSectionY;
+        return index >= 0 && index < sectionCount() && present[index];
     }
 
-    /** 区段序号 → 该区段的起始世界 Y（-4 → -64、-1 → -16、0 → 0、19 → 304）。 */
-    public static int sectionBaseY(int sectionIndex) {
-        return (sectionIndex + MIN_SECTION_Y) << 4;
+    /** 该区段序号 → 目标维度中的起始世界 Y。 */
+    public int sectionBaseY(int sectionIndex) {
+        return (sectionIndex + minSectionY) << 4;
     }
 
     /** 该区段是否含非空气方块（整段空气的区段不需要烘焙）。 */
     public boolean sectionHasBlocks(int sectionIndex) {
-        return sectionIndex >= 0 && sectionIndex < SECTION_COUNT && nonEmpty[sectionIndex];
+        return sectionIndex >= 0 && sectionIndex < sectionCount() && nonEmpty[sectionIndex];
     }
 
     private static boolean hasNonAir(BlockState[] states) {
@@ -248,8 +266,8 @@ public final class RemoteChunkData {
     }
 
     private int nibble(byte[][] arrays, int localX, int y, int localZ) {
-        int index = (y >> 4) - MIN_SECTION_Y;
-        if (index < 0 || index >= SECTION_COUNT || arrays[index] == null || arrays[index].length < LIGHT_VALUES) {
+        int index = (y >> 4) - minSectionY;
+        if (index < 0 || index >= sectionCount() || arrays[index] == null || arrays[index].length < LIGHT_VALUES) {
             return -1;
         }
         if ((localX | localZ) < 0 || localX > 15 || localZ > 15) {

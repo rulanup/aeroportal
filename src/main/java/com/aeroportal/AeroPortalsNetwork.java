@@ -2,6 +2,8 @@ package com.aeroportal;
 
 import com.aeroportal.client.ClientPortalCache;
 import com.aeroportal.client.LoadingScreenSuppression;
+import com.aeroportal.client.RemoteDimensionState;
+import com.aeroportal.client.RemoteDimensionStateCache;
 import com.aeroportal.item.PortalConnectorItem;
 import com.aeroportal.item.PortalConnectorState;
 import com.aeroportal.item.PortalPointSelection;
@@ -10,6 +12,7 @@ import com.aeroportal.net.PortalChunkUnloadPayload;
 import com.aeroportal.net.PortalConnectorActionPayload;
 import com.aeroportal.net.PortalSelectPointPayload;
 import com.aeroportal.net.PortalSuppressLoadingPayload;
+import com.aeroportal.net.PortalDimensionStatePayload;
 import com.aeroportal.net.PortalTerrainPayload;
 import com.aeroportal.client.RemoteTerrainCache;
 import com.aeroportal.net.PortalLinkSyncPayload;
@@ -23,13 +26,17 @@ import com.aeroportal.client.RemoteChunkStorage;
 import com.aeroportal.portal.ObsidianFrameScanner;
 import com.aeroportal.portal.PortalLinkBuilder;
 import net.minecraft.ChatFormatting;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import org.joml.Vector3d;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.chunk.storage.ChunkSerializer;
@@ -49,6 +56,10 @@ public final class AeroPortalsNetwork {
     private AeroPortalsNetwork() {
     }
 
+    private static ResourceKey<Level> dimensionKey(String dimension) {
+        return ResourceKey.create(Registries.DIMENSION, ResourceLocation.parse(dimension));
+    }
+
     @SubscribeEvent
     public static void register(RegisterPayloadHandlersEvent event) {
         PayloadRegistrar registrar = event.registrar("1").optional();
@@ -62,15 +73,19 @@ public final class AeroPortalsNetwork {
 
         registrar.playToClient(PortalChunkPayload.TYPE, PortalChunkPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() -> {
-                    RemoteChunkStorage.put(payload.dimension(), payload.chunkX(), payload.chunkZ(), payload.data());
+                    RemoteChunkStorage.put(dimensionKey(payload.dimension()), payload.chunkX(),
+                            payload.chunkZ(), payload.data());
                 }));
 
         registrar.playToClient(PortalChunkUnloadPayload.TYPE, PortalChunkUnloadPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() ->
-                        RemoteChunkStorage.clearRegion(payload.dimension(), payload.centerChunkX(),
+                        RemoteChunkStorage.clearRegion(dimensionKey(payload.dimension()), payload.centerChunkX(),
                                 payload.centerChunkZ(), payload.radiusChunks())));
         registrar.playToClient(PortalTerrainPayload.TYPE, PortalTerrainPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() -> RemoteTerrainCache.put(payload)));
+        registrar.playToClient(PortalDimensionStatePayload.TYPE, PortalDimensionStatePayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() ->
+                        RemoteDimensionStateCache.put(RemoteDimensionState.fromPayload(payload))));
 
         registrar.playToServer(PortalViewSubscribePayload.TYPE, PortalViewSubscribePayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() -> {
@@ -262,11 +277,13 @@ public final class AeroPortalsNetwork {
                 net.minecraft.util.Mth.floor(origin.x) >> 4,
                 net.minecraft.util.Mth.floor(origin.z) >> 4);
         int radius = Math.max(1, Math.min(16, payload.radiusChunks()));
-        // 跨维度时客户端没有对应的 ClientLevel，区块 NBT 收下来也用不上；
-        // 而且生成目标维度区块是同步的、很慢，只会拖长整条链路。跨维度只发地形。
         boolean sameDimension = link.dimB().equals(player.level().dimension());
+        if (!sameDimension) {
+            // 跨维度完整区块按门口激活状态分批推送；客户端主动订阅不再触发大范围同步生成。
+            return;
+        }
         int sent = 0;
-        for (int dx = -radius; dx <= radius && sameDimension; dx++) {
+        for (int dx = -radius; dx <= radius; dx++) {
             for (int dz = -radius; dz <= radius; dz++) {
                 ChunkAccess chunk = target.getChunk(center.x + dx, center.z + dz, ChunkStatus.FULL, true);
                 if (chunk == null) {

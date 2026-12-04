@@ -3,6 +3,7 @@ package com.aeroportal.teleport;
 import com.aeroportal.AeroPortals;
 import com.aeroportal.net.PortalChunkPayload;
 import com.aeroportal.net.PortalChunkUnloadPayload;
+import com.aeroportal.net.PortalDimensionStatePayload;
 import com.aeroportal.net.PortalTerrainPayload;
 import com.aeroportal.portal.FrameSpace;
 import com.aeroportal.portal.PortalEndpoint;
@@ -74,16 +75,20 @@ public final class PortalViewStreamer {
      * 集成服务器与测试夹具里的玩家不一定在 PlayerList 中（GameTest 的玩家只挂在 level 上），
      * 回查会静默丢掉这些玩家。
      */
-    private record Target(ServerPlayer player, String dimension, int centerChunkX, int centerChunkZ,
-                          boolean streamChunks) {
+    private record Target(ServerPlayer player, ResourceKey<Level> dimension, int centerChunkX, int centerChunkZ,
+                          boolean streamChunks, boolean crossDimension) {
     }
 
-    private record Pending(ServerPlayer player, Key key, String dimension, int centerChunkX, int centerChunkZ,
-                           List<ChunkPos> remaining) {
+    private record Pending(ServerPlayer player, Key key, ResourceKey<Level> dimension, int centerChunkX,
+                           int centerChunkZ, boolean crossDimension, List<ChunkPos> remaining) {
+    }
+
+    private record StateStamp(ResourceKey<Level> dimension, long gameTime) {
     }
 
     private static final Map<Key, Target> SENT = new HashMap<>();
     private static final ArrayDeque<Pending> QUEUE = new ArrayDeque<>();
+    private static final Map<Key, StateStamp> LAST_STATE_SENT = new HashMap<>();
 
     private PortalViewStreamer() {
     }
@@ -102,8 +107,17 @@ public final class PortalViewStreamer {
      */
     public static boolean needsRemoteStreaming(double playerX, double playerZ, int clientViewDistance,
                                                int exitChunkX, int exitChunkZ) {
+        return needsRemoteStreaming(playerX, playerZ, clientViewDistance, exitChunkX, exitChunkZ, false);
+    }
+
+    /** 跨维度两侧坐标不共享空间，远端流式仅由门口激活距离决定。 */
+    public static boolean needsRemoteStreaming(double playerX, double playerZ, int clientViewDistance,
+                                               int exitChunkX, int exitChunkZ, boolean crossDimension) {
         if (!Double.isFinite(playerX) || !Double.isFinite(playerZ)) {
             return false;
+        }
+        if (crossDimension) {
+            return true;
         }
         // 原版只保证"视距内"的区块会进客户端，但**进得了 ClientChunkCache 不等于画得出来**：
         // 离屏通道复用主相机的 ViewArea 网格，出口落在网格外时原版一个区段都取不到（中远距离盲区）。
@@ -157,11 +171,12 @@ public final class PortalViewStreamer {
             }
             SENT.put(key, target);
             QUEUE.add(new Pending(target.player(), key, target.dimension(),
-                    target.centerChunkX(), target.centerChunkZ(),
+                    target.centerChunkX(), target.centerChunkZ(), target.crossDimension(),
                     target.streamChunks()
                             ? orderedChunks(target.centerChunkX(), target.centerChunkZ(), STREAM_RADIUS_CHUNKS)
                             : List.of()));
         }
+        LAST_STATE_SENT.keySet().removeIf(key -> !desired.containsKey(key));
         drain(server);
     }
 
@@ -178,7 +193,7 @@ public final class PortalViewStreamer {
                 && Math.abs(target.centerChunkZ() - old.centerChunkZ()) <= radius * 2).toList();
         if (overlapping.isEmpty()) {
             PacketDistributor.sendToPlayer(old.player(), new PortalChunkUnloadPayload(
-                    old.dimension(), old.centerChunkX(), old.centerChunkZ(), radius));
+                    old.dimension().location().toString(), old.centerChunkX(), old.centerChunkZ(), radius));
             return;
         }
         // 协议支持 radius=0：只释放差集，无需重传未变化门的整片区块，也不会留下永久空洞。
@@ -188,7 +203,7 @@ public final class PortalViewStreamer {
                             && Math.abs(chunk.z - target.centerChunkZ()) <= radius);
             if (!retained) {
                 PacketDistributor.sendToPlayer(old.player(), new PortalChunkUnloadPayload(
-                        old.dimension(), chunk.x, chunk.z, 0));
+                        old.dimension().location().toString(), chunk.x, chunk.z, 0));
             }
         }
     }
@@ -201,7 +216,8 @@ public final class PortalViewStreamer {
         ResourceKey<Level> nearDim = sideA ? link.dimA() : link.dimB();
         ResourceKey<Level> farDim = sideA ? link.dimB() : link.dimA();
         ServerLevel nearLevel = server.getLevel(nearDim);
-        if (nearLevel == null || server.getLevel(farDim) == null) {
+        ServerLevel farLevel = server.getLevel(farDim);
+        if (nearLevel == null || farLevel == null) {
             return;
         }
         if (!(near.space() instanceof FrameSpace.World) && frames.poseOf(near.space()).isEmpty()) {
@@ -222,15 +238,46 @@ public final class PortalViewStreamer {
                     nearGeometry.origin().z) > ACTIVATION_RANGE * ACTIVATION_RANGE) {
                 continue;
             }
+            boolean crossDimension = !farDim.equals(nearDim);
             if (!needsRemoteStreaming(player.getX(), player.getZ(), player.requestedViewDistance(),
-                    exitChunk.x, exitChunk.z)) {
+                    exitChunk.x, exitChunk.z, crossDimension)) {
                 continue;
             }
-            // 跨维度的区块 NBT 客户端也用不上（离屏通道渲染的是当前维度），只发地形高度场。
-            boolean sameDimension = farDim.equals(nearDim);
+            if (crossDimension) {
+                sendDimensionStateIfDue(server, player, link, farLevel);
+            }
             desired.put(new Key(player.getUUID(), link.id()),
-                    new Target(player, farDim.location().toString(), exitChunk.x, exitChunk.z, sameDimension));
+                    new Target(player, farDim, exitChunk.x, exitChunk.z, true, crossDimension));
         }
+    }
+
+    private static void sendDimensionStateIfDue(MinecraftServer server, ServerPlayer player, PortalLink link,
+                                                ServerLevel target) {
+        Key key = new Key(player.getUUID(), link.id());
+        long gameTime = target.getGameTime();
+        StateStamp previous = LAST_STATE_SENT.get(key);
+        if (previous != null && previous.dimension().equals(target.dimension())
+                && gameTime - previous.gameTime() < 20L) {
+            return;
+        }
+        var dimensionType = target.dimensionType();
+        String dimensionTypeId = target.dimensionTypeRegistration().unwrapKey()
+                .map(typeKey -> typeKey.location().toString()).orElse("");
+        PacketDistributor.sendToPlayer(player, new PortalDimensionStatePayload(
+                target.dimension().location().toString(),
+                target.getMinBuildHeight(),
+                target.getHeight(),
+                dimensionTypeId,
+                dimensionType.effectsLocation().toString(),
+                dimensionType.hasSkyLight(),
+                dimensionType.hasCeiling(),
+                dimensionType.ultraWarm(),
+                dimensionType.ambientLight(),
+                gameTime,
+                target.getDayTime(),
+                target.getRainLevel(1.0F),
+                target.getThunderLevel(1.0F)));
+        LAST_STATE_SENT.put(key, new StateStamp(target.dimension(), gameTime));
     }
 
     /**
@@ -276,9 +323,7 @@ public final class PortalViewStreamer {
                 continue;
             }
             perPlayer.put(player.getUUID(), used + 1);
-            ServerLevel level = server.getLevel(ResourceKey.create(
-                    net.minecraft.core.registries.Registries.DIMENSION,
-                    net.minecraft.resources.ResourceLocation.parse(pending.dimension())));
+            ServerLevel level = server.getLevel(pending.dimension());
             if (level == null) {
                 continue;
             }
@@ -288,13 +333,15 @@ public final class PortalViewStreamer {
                 if (chunk != null) {
                     CompoundTag tag = net.minecraft.world.level.chunk.storage.ChunkSerializer.write(level, chunk);
                     PacketDistributor.sendToPlayer(player, new PortalChunkPayload(
-                            pending.dimension(), pos.x, pos.z, tag));
+                            pending.dimension().location().toString(), pos.x, pos.z, tag));
                 }
                 budget--;
                 if (!pending.remaining().isEmpty()) {
                     QUEUE.addLast(pending);
                 } else {
-                    sendTerrain(player, level, pending);
+                    if (!pending.crossDimension()) {
+                        sendTerrain(player, level, pending);
+                    }
                 }
                 continue;
             }
@@ -316,7 +363,7 @@ public final class PortalViewStreamer {
             }
         }
         PacketDistributor.sendToPlayer(player, new PortalTerrainPayload(
-                pending.dimension(), baseX, baseY, baseZ, size, heights));
+                pending.dimension().location().toString(), baseX, baseY, baseZ, size, heights));
         AeroPortals.LOGGER.debug("streamed remote chunks around {} to {}",
                 new ChunkPos(pending.centerChunkX(), pending.centerChunkZ()), player.getGameProfile().getName());
     }
@@ -325,6 +372,7 @@ public final class PortalViewStreamer {
     public static void reset() {
         SENT.clear();
         QUEUE.clear();
+        LAST_STATE_SENT.clear();
     }
 
     /** 诊断/测试：当前有多少个「已推送」的区域。 */

@@ -12,6 +12,18 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class PortalViewStreamerTest {
 
+    /** 跨维度入口与出口坐标重合时，目标区块仍须走隔离流式通道。 */
+    @Test
+    void crossDimensionCoordinatesDoNotSuppressStreaming() {
+        assertTrue(PortalViewStreamer.needsRemoteStreaming(8.0, 8.0, 12, 0, 0, true));
+    }
+
+    /** 同维度近出口继续交给原版区块同步。 */
+    @Test
+    void sameDimensionNearExitStillUsesVanillaChunks() {
+        assertFalse(PortalViewStreamer.needsRemoteStreaming(8.0, 8.0, 12, 0, 0, false));
+    }
+
     /** 玩家脚下区块：出口就在自己身边，原版会正常同步，不需要旁路。 */
     @Test
     void exitInThePlayersOwnChunkNeedsNoStreaming() {

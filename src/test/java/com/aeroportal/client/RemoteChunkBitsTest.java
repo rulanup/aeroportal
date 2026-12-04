@@ -100,13 +100,14 @@ class RemoteChunkBitsTest {
      */
     @Test
     void sectionIndexMapsToTheRealWorldHeight() {
+        RemoteChunkData chunk = RemoteChunkData.decode(0, 0, new CompoundTag());
         assertEquals(24, RemoteChunkData.SECTION_COUNT);
         assertEquals(-4, RemoteChunkData.MIN_SECTION_Y);
-        assertEquals(-64, RemoteChunkData.sectionBaseY(0));
-        assertEquals(-48, RemoteChunkData.sectionBaseY(1));
-        assertEquals(-16, RemoteChunkData.sectionBaseY(3));
-        assertEquals(0, RemoteChunkData.sectionBaseY(4));
-        assertEquals(304, RemoteChunkData.sectionBaseY(23));
+        assertEquals(-64, chunk.sectionBaseY(0));
+        assertEquals(-48, chunk.sectionBaseY(1));
+        assertEquals(-16, chunk.sectionBaseY(3));
+        assertEquals(0, chunk.sectionBaseY(4));
+        assertEquals(304, chunk.sectionBaseY(23));
     }
 
     @Test

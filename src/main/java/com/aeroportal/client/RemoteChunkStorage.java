@@ -3,6 +3,8 @@ package com.aeroportal.client;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.Level;
 import net.minecraft.nbt.CompoundTag;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,7 +23,7 @@ public final class RemoteChunkStorage {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("aeroportal-remote");
 
-    private static final Map<String, Map<Long, RemoteChunkData>> CHUNKS = new ConcurrentHashMap<>();
+    private static final Map<ResourceKey<Level>, Map<Long, RemoteChunkData>> CHUNKS = new ConcurrentHashMap<>();
 
     /** 内容版本：任何一次写入/释放都会自增，渲染侧用它做缓存失效。 */
     private static volatile long revision;
@@ -33,13 +35,16 @@ public final class RemoteChunkStorage {
         return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
     }
 
-    public static void put(String dimension, int chunkX, int chunkZ, CompoundTag data) {
+    public static void put(ResourceKey<Level> dimension, int chunkX, int chunkZ, CompoundTag data) {
         if (dimension == null || data == null) {
             return;
         }
         RemoteChunkData decoded;
         try {
-            decoded = RemoteChunkData.decode(chunkX, chunkZ, data);
+            RemoteDimensionState state = RemoteDimensionStateCache.get(dimension);
+            decoded = state == null
+                    ? RemoteChunkData.decode(chunkX, chunkZ, data)
+                    : RemoteChunkData.decode(chunkX, chunkZ, data, state.minBuildHeight(), state.height());
         } catch (RuntimeException broken) {
             // 单个区块解不出来只丢这一块：让异常冒到 tick 里会整帧崩，而远端层本来是可选的。
             LOGGER.warn("skipping undecodable remote chunk {} {}", chunkX, chunkZ, broken);
@@ -51,7 +56,7 @@ public final class RemoteChunkStorage {
     }
 
     /** 释放一片区域（服务端的卸载通知）：玩家离开门口或门解链时调用。 */
-    public static int clearRegion(String dimension, int centerChunkX, int centerChunkZ, int radius) {
+    public static int clearRegion(ResourceKey<Level> dimension, int centerChunkX, int centerChunkZ, int radius) {
         Map<Long, RemoteChunkData> chunks = CHUNKS.get(dimension);
         if (chunks == null) {
             return 0;
@@ -83,7 +88,7 @@ public final class RemoteChunkStorage {
         return total;
     }
 
-    public static int size(String dimension) {
+    public static int size(ResourceKey<Level> dimension) {
         Map<Long, RemoteChunkData> chunks = CHUNKS.get(dimension);
         return chunks == null ? 0 : chunks.size();
     }
@@ -93,12 +98,12 @@ public final class RemoteChunkStorage {
     }
 
     /** 渲染侧用的只读快照：一次帧内不再加锁。 */
-    public static Map<Long, RemoteChunkData> snapshot(String dimension) {
+    public static Map<Long, RemoteChunkData> snapshot(ResourceKey<Level> dimension) {
         Map<Long, RemoteChunkData> chunks = CHUNKS.get(dimension);
         return chunks == null ? Map.of() : new HashMap<>(chunks);
     }
 
-    public static RemoteChunkData get(String dimension, int chunkX, int chunkZ) {
+    public static RemoteChunkData get(ResourceKey<Level> dimension, int chunkX, int chunkZ) {
         Map<Long, RemoteChunkData> chunks = CHUNKS.get(dimension);
         return chunks == null ? null : chunks.get(key(chunkX, chunkZ));
     }

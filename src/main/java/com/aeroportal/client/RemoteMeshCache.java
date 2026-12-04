@@ -5,6 +5,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.client.renderer.block.BlockRenderDispatcher;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.Level;
 
 /**
  * 远端区块的网格缓存：区块数据不变就复用上一次烘焙的顶点。
@@ -25,8 +27,8 @@ final class RemoteMeshCache {
     private record LocalEntry(long builtTick, RemoteChunkMesh mesh) {
     }
 
-    private static final Map<String, Map<Long, Entry>> CACHE = new ConcurrentHashMap<>();
-    private static final Map<String, Map<Long, LocalEntry>> LOCAL_CACHE = new ConcurrentHashMap<>();
+    private static final Map<ResourceKey<Level>, Map<Long, Entry>> CACHE = new ConcurrentHashMap<>();
+    private static final Map<ResourceKey<Level>, Map<Long, LocalEntry>> LOCAL_CACHE = new ConcurrentHashMap<>();
 
     /**
      * 本地区块网格的刷新间隔（tick）。
@@ -70,7 +72,7 @@ final class RemoteMeshCache {
      *
      * @return 网格；若本帧烘焙预算已用完且该区块尚未烘焙，返回 {@code null}（本帧跳过、下帧继续）
      */
-    static RemoteChunkMesh meshFor(String dimension, RemoteChunkData chunk, RemoteBlockView view,
+    static RemoteChunkMesh meshFor(ResourceKey<Level> dimension, RemoteChunkData chunk, RemoteBlockView view,
                                    int minY, int maxY, BlockRenderDispatcher dispatcher,
                                    double anchorX, double anchorY, double anchorZ) {
         Map<Long, Entry> entries = CACHE.computeIfAbsent(dimension, ignored -> new ConcurrentHashMap<>());
@@ -95,7 +97,7 @@ final class RemoteMeshCache {
      * @param tick 当前游戏时间，用于按 {@link #LOCAL_REFRESH_TICKS} 失效
      * @return 网格；本帧烘焙预算已用完且该区块尚未烘焙时返回 {@code null}
      */
-    static RemoteChunkMesh localMeshFor(String dimension, int chunkX, int chunkZ, RemoteBlockView view,
+    static RemoteChunkMesh localMeshFor(ResourceKey<Level> dimension, int chunkX, int chunkZ, RemoteBlockView view,
                                         int minY, int maxY, BlockRenderDispatcher dispatcher,
                                         double anchorX, double anchorY, double anchorZ, long tick) {
         Map<Long, LocalEntry> entries = LOCAL_CACHE.computeIfAbsent(dimension,
@@ -116,7 +118,7 @@ final class RemoteMeshCache {
     }
 
     /** 丢掉已经不在远端缓存里的区块（卸载后不再占内存）。 */
-    static void prune(String dimension, Set<Long> liveChunkKeys) {
+    static void prune(ResourceKey<Level> dimension, Set<Long> liveChunkKeys) {
         Map<Long, Entry> entries = CACHE.get(dimension);
         if (entries == null) {
             return;
@@ -151,7 +153,8 @@ final class RemoteMeshCache {
     }
 
     /** Pin already baked exit meshes before retarget/unload or another portal prunes the live cache. */
-    static Map<Long, RemoteChunkMesh> snapshotNear(String dimension, int centerX, int centerZ, int radius, long tick) {
+    static Map<Long, RemoteChunkMesh> snapshotNear(ResourceKey<Level> dimension, int centerX, int centerZ,
+                                                   int radius, long tick) {
         Map<Long, RemoteChunkMesh> snapshot = new java.util.LinkedHashMap<>();
         Map<Long, Entry> streamed = CACHE.getOrDefault(dimension, Map.of());
         Map<Long, LocalEntry> local = LOCAL_CACHE.getOrDefault(dimension, Map.of());

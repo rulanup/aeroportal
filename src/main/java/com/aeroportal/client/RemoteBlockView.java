@@ -3,6 +3,7 @@ package com.aeroportal.client;
 import java.util.Map;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.world.level.BlockAndTintGetter;
 import net.minecraft.world.level.ColorResolver;
@@ -31,6 +32,8 @@ final class RemoteBlockView implements BlockAndTintGetter {
 
     private final Map<Long, RemoteChunkData> chunks;
     private final net.minecraft.world.level.Level local;
+    private final RegistryAccess registryAccess;
+    private final RemoteDimensionState dimensionState;
     private final int minY;
     private final int maxY;
 
@@ -47,8 +50,21 @@ final class RemoteBlockView implements BlockAndTintGetter {
                     int minY, int maxY) {
         this.chunks = chunks;
         this.local = local;
+        this.registryAccess = local == null ? null : local.registryAccess();
+        this.dimensionState = null;
         this.minY = minY;
         this.maxY = maxY;
+    }
+
+    /** 远端维度专用视图：只读已解码区块和共享注册表，不持有当前客户端 Level。 */
+    RemoteBlockView(Map<Long, RemoteChunkData> chunks, RegistryAccess registryAccess,
+                    RemoteDimensionState dimensionState) {
+        this.chunks = chunks;
+        this.local = null;
+        this.registryAccess = registryAccess;
+        this.dimensionState = dimensionState;
+        this.minY = dimensionState.minBuildHeight();
+        this.maxY = dimensionState.minBuildHeight() + dimensionState.height();
     }
 
     private boolean localLoaded(BlockPos pos) {
@@ -115,18 +131,21 @@ final class RemoteBlockView implements BlockAndTintGetter {
 
     @Override
     public int getBrightness(LightLayer layer, BlockPos pos) {
+        if (layer == LightLayer.SKY && dimensionState != null && !dimensionState.hasSkyLight()) {
+            return 0;
+        }
         if (localLoaded(pos)) {
             return local.getBrightness(layer, pos);
         }
         RemoteChunkData chunk = chunks.get(key(pos.getX() >> 4, pos.getZ() >> 4));
         if (chunk == null) {
-            return layer == LightLayer.SKY ? 15 : 0;
+            return missingLight(layer);
         }
         int value = layer == LightLayer.SKY
                 ? chunk.skyLightAt(pos.getX() & 15, pos.getY(), pos.getZ() & 15)
                 : chunk.blockLightAt(pos.getX() & 15, pos.getY(), pos.getZ() & 15);
         if (value < 0) {
-            return layer == LightLayer.SKY ? 15 : 0;
+            return missingLight(layer);
         }
         return value;
     }
@@ -141,8 +160,8 @@ final class RemoteBlockView implements BlockAndTintGetter {
         Biome biome = null;
         if (localLoaded(pos)) {
             biome = local.getBiome(pos).value();
-        } else if (local != null) {
-            var registry = local.registryAccess().registryOrThrow(Registries.BIOME);
+        } else if (registryAccess != null) {
+            var registry = registryAccess.registryOrThrow(Registries.BIOME);
             RemoteChunkData chunk = chunks.get(key(pos.getX() >> 4, pos.getZ() >> 4));
             var id = chunk == null ? null : chunk.biomeAt(pos.getX() & 15, pos.getY(), pos.getZ() & 15);
             biome = id == null ? null : registry.get(id);
@@ -151,6 +170,30 @@ final class RemoteBlockView implements BlockAndTintGetter {
             }
         }
         return colorResolver.getColor(biome != null ? biome : PlainsFallback.BIOME, pos.getX(), pos.getZ());
+    }
+
+    Biome biomeAt(BlockPos pos) {
+        if (registryAccess != null) {
+            var registry = registryAccess.registryOrThrow(Registries.BIOME);
+            if (localLoaded(pos)) {
+                return local.getBiome(pos).value();
+            }
+            RemoteChunkData chunk = chunks.get(key(pos.getX() >> 4, pos.getZ() >> 4));
+            var id = chunk == null ? null : chunk.biomeAt(pos.getX() & 15, pos.getY(), pos.getZ() & 15);
+            Biome biome = id == null ? null : registry.get(id);
+            if (biome != null) {
+                return biome;
+            }
+            biome = registry.get(Biomes.PLAINS);
+            if (biome != null) {
+                return biome;
+            }
+        }
+        return PlainsFallback.BIOME;
+    }
+
+    private int missingLight(LightLayer layer) {
+        return layer == LightLayer.SKY && (dimensionState == null || dimensionState.hasSkyLight()) ? 15 : 0;
     }
 
     /** 无 Level/群系注册表时也能尊重草、树叶、水各自的 resolver；颜色为原版平原色。 */

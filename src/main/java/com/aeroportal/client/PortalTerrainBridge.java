@@ -49,7 +49,7 @@ public final class PortalTerrainBridge {
         if (mc.level == null) return;
         long tick = mc.level.getGameTime(), nanos = System.nanoTime();
         PortalVisibilityGrace.GLOBAL.begin(mc.level, tick, nanos);
-        meshes = RemoteMeshCache.snapshotNear(mc.level.dimension().location().toString(),
+        meshes = RemoteMeshCache.snapshotNear(mc.level.dimension(),
                 Mth.floor(feet.x) >> 4, Mth.floor(feet.z) >> 4, RemoteTerrainRenderer.RADIUS_CHUNKS, tick);
         boolean insideGrid = mc.levelRenderer instanceof PortalLevelRendererState renderer
                 && renderer.aeroportal$isInsideViewArea(feet.x, feet.z);

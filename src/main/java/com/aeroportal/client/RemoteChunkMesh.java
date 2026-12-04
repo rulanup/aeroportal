@@ -133,9 +133,9 @@ final class RemoteChunkMesh {
      * 一个地表区块通常只有 2~5 个非空区段，这一步把逐方块扫描量降了一个数量级。
      */
     static RemoteChunkMesh bake(RemoteChunkData chunk, RemoteBlockView view, int minY, int maxY,
-                                BlockRenderDispatcher dispatcher, double anchorX, double anchorY, double anchorZ) {
-        return bakeChunk(chunk.chunkX(), chunk.chunkZ(), chunk::sectionHasBlocks, view, minY, maxY,
-                dispatcher, anchorX, anchorY, anchorZ);
+                                 BlockRenderDispatcher dispatcher, double anchorX, double anchorY, double anchorZ) {
+        return bakeChunk(chunk.chunkX(), chunk.chunkZ(), chunk.sectionCount(), chunk::sectionBaseY,
+                chunk::sectionHasBlocks, view, minY, maxY, dispatcher, anchorX, anchorY, anchorZ);
     }
 
     /**
@@ -147,11 +147,15 @@ final class RemoteChunkMesh {
     static RemoteChunkMesh bakeLocal(int chunkX, int chunkZ, RemoteBlockView view, int minY, int maxY,
                                      BlockRenderDispatcher dispatcher,
                                      double anchorX, double anchorY, double anchorZ) {
-        return bakeChunk(chunkX, chunkZ, section -> true, view, minY, maxY, dispatcher,
-                anchorX, anchorY, anchorZ);
+        int firstSection = Math.floorDiv(minY, 16);
+        int sectionCount = maxY <= minY ? 0 : Math.floorDiv(maxY - 1, 16) - firstSection + 1;
+        return bakeChunk(chunkX, chunkZ, sectionCount, section -> (firstSection + section) << 4,
+                section -> true, view, minY, maxY, dispatcher, anchorX, anchorY, anchorZ);
     }
 
     private static RemoteChunkMesh bakeChunk(int chunkX, int chunkZ,
+                                             int sectionCount,
+                                             java.util.function.IntUnaryOperator sectionBaseY,
                                              java.util.function.IntPredicate sectionHasBlocks,
                                              RemoteBlockView view, int minY, int maxY,
                                              BlockRenderDispatcher dispatcher,
@@ -163,13 +167,13 @@ final class RemoteChunkMesh {
         RandomSource random = RandomSource.create();
         int baseX = chunkX << 4;
         int baseZ = chunkZ << 4;
-        for (int section = 0; section < RemoteChunkData.SECTION_COUNT; section++) {
+        for (int section = 0; section < sectionCount; section++) {
             if (!sectionHasBlocks.test(section)) {
                 continue;
             }
-            int sectionBaseY = RemoteChunkData.sectionBaseY(section);
+            int sectionY = sectionBaseY.applyAsInt(section);
             for (int dy = 0; dy < 16; dy++) {
-                int y = sectionBaseY + dy;
+                int y = sectionY + dy;
                 if (y < minY || y >= maxY) {
                     continue;
                 }
@@ -184,7 +188,7 @@ final class RemoteChunkMesh {
                             continue;
                         }
                         RenderType type = ItemBlockRenderTypes.getChunkRenderType(state);
-                        Batch batch = new Batch(type, sectionBaseY >> 4);
+                        Batch batch = new Batch(type, sectionY >> 4);
                         Capture capture = captures.computeIfAbsent(batch, ignored -> new Capture());
                         // 每个方块必须先平移到自己在世界坐标里的位置（与顶层 -anchor 平移叠加后
                         // 得到「世界坐标 - 锚点」），再烘焙，结束后立刻弹栈还原到区块基准姿态；

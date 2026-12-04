@@ -12,7 +12,9 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.block.BlockRenderDispatcher;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.util.Mth;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fStack;
@@ -123,6 +125,16 @@ final class RemoteTerrainRenderer {
                 distance, renderDistanceChunks(minecraft));
     }
 
+    static boolean canRenderRemote(ResourceKey<Level> dimension, RemoteDimensionState state) {
+        return dimension != null && state != null && dimension.equals(state.dimension()) && !disabled;
+    }
+
+    static RemoteDimensionState stateForRender(ResourceKey<Level> currentDimension,
+                                               ResourceKey<Level> requestedDimension) {
+        return currentDimension.equals(requestedDimension)
+                ? null : RemoteDimensionStateCache.get(requestedDimension);
+    }
+
     private static int renderDistanceChunks(Minecraft minecraft) {
         try {
             return minecraft.options.renderDistance().get();
@@ -137,14 +149,32 @@ final class RemoteTerrainRenderer {
      * @param eye 虚拟相机位置（视锥裁剪与顶点相对化都要用它，不能用主相机）
      * @return 是否真的画了东西；没有可用数据、或全部被裁掉时返回 {@code false}
      */
-    static boolean render(Minecraft minecraft, String dimension, PortalGeometry exit, Vector3d eye,
+    static boolean render(Minecraft minecraft, ResourceKey<Level> dimension, PortalGeometry exit, Vector3d eye,
                           Matrix4f view, Matrix4f projection, Matrix4f baseProjection) {
+        RemoteDimensionState state = minecraft.level == null
+                ? null : stateForRender(minecraft.level.dimension(), dimension);
+        boolean remoteDimension = minecraft.level == null || !minecraft.level.dimension().equals(dimension);
+        if (remoteDimension && !canRenderRemote(dimension, state)) {
+            lastDrawnChunks = 0;
+            lastDrawnQuads = 0;
+            lastCandidateSample = "skipped=missing-target-state";
+            return false;
+        }
+        return render(minecraft, dimension, state, exit, eye, view, projection, baseProjection);
+    }
+
+    static boolean render(Minecraft minecraft, ResourceKey<Level> dimension, RemoteDimensionState state,
+                          PortalGeometry exit, Vector3d eye, Matrix4f view,
+                          Matrix4f projection, Matrix4f baseProjection) {
         lastDrawnChunks = 0;
         lastDrawnQuads = 0;
         lastClipSample = "none";
         lastVertexSample = "none";
         lastCandidateSample = "skipped=no-level-or-eye";
-        if (disabled || minecraft.level == null || eye == null) {
+        boolean remoteOnly = state != null;
+        if (minecraft.level == null || eye == null
+                || (remoteOnly && !canRenderRemote(dimension, state))
+                || (!remoteOnly && !minecraft.level.dimension().equals(dimension))) {
             return false;
         }
         Map<Long, RemoteChunkData> chunks = RemoteChunkStorage.snapshot(dimension);
@@ -156,15 +186,21 @@ final class RemoteTerrainRenderer {
         int centerY = Mth.floor(center.y);
         int exitChunkX = Mth.floor(center.x) >> 4;
         int exitChunkZ = Mth.floor(center.z) >> 4;
-        int minY = Math.max(minecraft.level.getMinBuildHeight(), centerY - VERTICAL_HALF_RANGE);
-        int maxY = Math.min(minecraft.level.getMaxBuildHeight(), centerY + VERTICAL_HALF_RANGE);
-        RemoteBlockView blocks = new RemoteBlockView(chunks, minecraft.level, minY, maxY);
+        int minY = remoteOnly
+                ? Math.max(state.minBuildHeight(), centerY - VERTICAL_HALF_RANGE)
+                : Math.max(minecraft.level.getMinBuildHeight(), centerY - VERTICAL_HALF_RANGE);
+        int maxY = remoteOnly
+                ? Math.min(state.minBuildHeight() + state.height(), centerY + VERTICAL_HALF_RANGE)
+                : Math.min(minecraft.level.getMaxBuildHeight(), centerY + VERTICAL_HALF_RANGE);
+        RemoteBlockView blocks = remoteOnly
+                ? new RemoteBlockView(chunks, minecraft.level.registryAccess(), state)
+                : new RemoteBlockView(chunks, minecraft.level, minY, maxY);
         // 两个视锥都来自当前出口虚拟姿态。标准视锥与门投影分别计数，避免把缺数据误记成误剔除。
         Frustum frustum = new Frustum(view, baseProjection);
         frustum.prepare(eye.x, eye.y, eye.z);
         Frustum portalFrustum = new Frustum(view, projection);
         portalFrustum.prepare(eye.x, eye.y, eye.z);
-        long tick = minecraft.level.getGameTime();
+        long tick = remoteOnly ? state.gameTime() : minecraft.level.getGameTime();
         List<int[]> region = new ArrayList<>();
         Set<Long> liveKeys = new HashSet<>();
         for (int dx = -RADIUS_CHUNKS; dx <= RADIUS_CHUNKS; dx++) {
@@ -226,9 +262,8 @@ final class RemoteTerrainRenderer {
                         streamed++;
                         mesh = RemoteMeshCache.meshFor(dimension, data, blocks, minY, maxY, dispatcher,
                                 center.x, center.y, center.z);
-                    } else if (minecraft.level.hasChunkAt(new BlockPos(cx << 4, centerY, cz << 4))) {
+                    } else if (!remoteOnly && minecraft.level.hasChunkAt(new BlockPos(cx << 4, centerY, cz << 4))) {
                         local++;
-                        // 中远距离盲区：区块就在本地，只是不在主相机 ViewArea 里——直接本地烘焙，不等网络。
                         mesh = RemoteMeshCache.localMeshFor(dimension, cx, cz, blocks, minY, maxY, dispatcher,
                                 center.x, center.y, center.z, tick);
                     } else {

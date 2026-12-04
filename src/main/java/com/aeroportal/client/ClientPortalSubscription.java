@@ -119,6 +119,7 @@ public final class ClientPortalSubscription {
         reset();
         // 服务端换实例后远端区块全部作废：不清掉的话重连进同一存档会拿旧地形去画透视。
         RemoteChunkStorage.clear();
+        RemoteDimensionStateCache.clear();
         RemoteTerrainRenderer.reset();
     }
 

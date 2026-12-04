@@ -253,6 +253,17 @@ class PayloadCodecTest {
         assertEquals(Integer.MAX_VALUE, decoded.chunkZ(), "int 上界坐标");
     }
 
+    @Test
+    void portalDimensionStatePayloadRoundTripsAllEnvironmentFields() {
+        PortalDimensionStatePayload payload = new PortalDimensionStatePayload(
+                "minecraft:the_nether", 0, 256, "minecraft:the_nether", "minecraft:the_nether",
+                false, true, true, 0.1F, 1234L, 5678L, 0.75F, 0.5F);
+
+        PortalDimensionStatePayload decoded = roundTrip(PortalDimensionStatePayload.STREAM_CODEC, payload);
+
+        assertEquals(payload, decoded);
+    }
+
     // -------------------------------------------------- PortalTerrainPayload
 
     @Test

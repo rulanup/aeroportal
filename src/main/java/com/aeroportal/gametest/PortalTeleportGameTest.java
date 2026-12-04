@@ -11,6 +11,8 @@ import com.aeroportal.mixin.ServerGamePacketListenerAccessor;
 import com.aeroportal.client.RemoteChunkData;
 import com.aeroportal.net.PortalChunkPayload;
 import com.aeroportal.net.PortalChunkUnloadPayload;
+import com.aeroportal.net.PortalDimensionStatePayload;
+import com.aeroportal.net.PortalTerrainPayload;
 import com.aeroportal.teleport.PortalChunkWarmer;
 import com.aeroportal.teleport.PortalViewStreamer;
 import com.aeroportal.teleport.PortalPredictionHandshake;
@@ -1292,6 +1294,75 @@ public class PortalTeleportGameTest {
                 });
             });
         });
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 240, batch = "crossDimensionStream")
+    public static void testCrossDimensionPortalStreamsTargetChunksAndDimensionState(GameTestHelper helper) {
+        PortalLinkManager links = AeroPortals.links();
+        ServerLevel source = helper.getLevel();
+        ServerLevel target = source.getServer().getLevel(Level.NETHER);
+        helper.assertTrue(links != null, "portal link manager not initialised");
+        helper.assertTrue(target != null, "nether ServerLevel does not exist");
+
+        BlockPos base = helper.absolutePos(new BlockPos(1, 1, 1));
+        Vector3d entry = new Vector3d(base.getX(), base.getY(), base.getZ());
+        Vector3d exit = new Vector3d(NETHER_X, NETHER_Y - 1, NETHER_Z);
+        target.getChunk(NETHER_X >> 4, NETHER_Z >> 4);
+        PortalLink link = links.create(
+                PortalEndpoint.world(entry, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                PortalEndpoint.world(exit, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                source.dimension(), target.dimension());
+
+        ServerPlayer player = new ServerPlayer(source.getServer(), source,
+                new GameProfile(UUID.randomUUID(), "CrossDimensionStream"), ClientInformation.createDefault());
+        RecordingPredictionConnection connection = new RecordingPredictionConnection();
+        EmbeddedChannel channel = new EmbeddedChannel(connection);
+        ServerGamePacketListenerImpl listener = new ServerGamePacketListenerImpl(source.getServer(), connection, player,
+                CommonListenerCookie.createInitial(player.getGameProfile(), false));
+        try {
+            NetworkRegistry.configureMockConnection(connection);
+            player.setPos(entry.x + 1.0, entry.y + 1.0, entry.z + 2.0);
+            player.setNoGravity(true);
+            source.addNewPlayer(player);
+            listener.tick();
+            connection.packets.clear();
+
+            helper.runAfterDelay(50, () -> {
+                try {
+                    List<PortalChunkPayload> streamed = connection.payloadsOf(PortalChunkPayload.class).stream()
+                            .filter(chunk -> chunk.dimension().equals(target.dimension().location().toString()))
+                            .filter(chunk -> Math.abs(chunk.chunkX() - (NETHER_X >> 4))
+                                    <= PortalViewStreamer.STREAM_RADIUS_CHUNKS)
+                            .filter(chunk -> Math.abs(chunk.chunkZ() - (NETHER_Z >> 4))
+                                    <= PortalViewStreamer.STREAM_RADIUS_CHUNKS)
+                            .toList();
+                    helper.assertTrue(streamed.size() >= 81,
+                            "cross-dimension stream sent " + streamed.size() + " target chunks, expected 81");
+                    helper.assertTrue(streamed.stream().anyMatch(chunk -> chunk.chunkX() == 0 && chunk.chunkZ() == 0),
+                            "target exit chunk was not streamed");
+                    helper.assertTrue(connection.payloadsOf(PortalDimensionStatePayload.class).stream()
+                                    .anyMatch(state -> state.dimension().equals(target.dimension().location().toString())
+                                            && state.minBuildHeight() == target.getMinBuildHeight()
+                                            && !state.hasSkyLight()),
+                            "target dimension type and no-skylight state were not sent");
+                    helper.assertTrue(connection.payloadsOf(PortalTerrainPayload.class).stream()
+                                    .noneMatch(terrain -> terrain.dimension().equals(target.dimension().location().toString())),
+                            "cross-dimension stream still sent the placeholder terrain payload");
+                    helper.succeed();
+                } finally {
+                    links.removePair(link.id());
+                    player.discard();
+                    player.getTextFilter().leave();
+                    channel.finishAndReleaseAll();
+                }
+            });
+        } catch (RuntimeException | Error failure) {
+            links.removePair(link.id());
+            player.discard();
+            player.getTextFilter().leave();
+            channel.finishAndReleaseAll();
+            throw failure;
+        }
     }
 
     // Keep its two deliberately overlapping streams away from the far batch's packet-order fixtures.
