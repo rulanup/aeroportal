@@ -16,6 +16,7 @@ import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.event.level.LevelEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
 
 /**
@@ -57,7 +58,7 @@ public final class ClientPortalSubscription {
     /**
      * 已经发过订阅的门。防止同一扇门每 tick 重复发包。
      *
-     * <p>断线/切世界时清空（见 {@link #onLoggingOut}）：服务端换实例后区块数据全部作废，
+     * <p>断线/切世界时清空（见 {@link #onLoggingOut} 和 {@link #onLevelUnload}）：区块数据全部作废，
      * 重连进同一个存档时如果还记着"订阅过"，客户端就再也不会请求，画面会是空的。
      */
     private static final Set<UUID> subscribedIds = new LinkedHashSet<>();
@@ -72,9 +73,7 @@ public final class ClientPortalSubscription {
         }
         Minecraft minecraft = Minecraft.getInstance();
         if (minecraft.level == null || minecraft.player == null) {
-            // 门集合为空时的兜底清理：没有世界就清掉订阅记录。
-            // 这条路径同时兜住"切世界没有 LoggingOut 事件"的边界——只要新世界还没同步到门，
-            // 记录就已经被清空，重新进世界后能重新订阅。
+            // 这里只清订阅记录。世界缓存由卸载事件清理，避免删掉先于玩家/门列表到达的新数据。
             reset();
             return;
         }
@@ -107,17 +106,26 @@ public final class ClientPortalSubscription {
                 fresh.size(), subscribedIds.size());
     }
 
-    /**
-     * 断线清理。
-     *
-     * <p>用 {@code ClientPlayerNetworkEvent.LoggingOut}（已用 javap 对
-     * compiledWithNeoForge jar 确认该类存在且非抽象）而不是自己猜的等价事件：
-     * 它在 {@code ClientPacketListener} 关闭时发，正好是"服务端数据全部失效"的那一刻。
-     */
+    /** 断线时远端数据和订阅记录全部失效。 */
     @SubscribeEvent
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
+        clearWorldState();
+    }
+
+    /**
+     * NeoForge 在 Minecraft.setLevel 替换旧世界之前同步发出此事件，普通切维度不会登出。
+     * 必须当场清理，不能延迟到 tick，否则可能清掉新世界刚收到的流式数据。
+     */
+    @SubscribeEvent
+    public static void onLevelUnload(LevelEvent.Unload event) {
+        // Dist.CLIENT 只限制物理端；单人游戏的服务端世界也会在同一事件总线上卸载。
+        if (event.getLevel().isClientSide()) {
+            clearWorldState();
+        }
+    }
+
+    private static void clearWorldState() {
         reset();
-        // 服务端换实例后远端区块全部作废：不清掉的话重连进同一存档会拿旧地形去画透视。
         RemoteChunkStorage.clear();
         RemoteDimensionStateCache.clear();
         RemoteTerrainRenderer.reset();

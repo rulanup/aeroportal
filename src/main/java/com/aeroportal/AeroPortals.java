@@ -92,9 +92,24 @@ public class AeroPortals {
                 ? player.server.getLevel(net.minecraft.world.level.Level.NETHER)
                 : null;
         if (nether != null) {
+            // Separate source apertures: equal-depth GL_LESS composition lets the older same-dimension
+            // surface hide this one completely if both links use the same rectangle.
+            Vector3d crossOrigin = new Vector3d(origin).fma(6.0, axisW);
+            // Keep the second camera's view clear even beside structures in the smoke world.
+            for (int u = -1; u <= 3; u++) {
+                for (int d = 0; d <= 5; d++) {
+                    Vector3d column = new Vector3d(crossOrigin).fma(u, axisW).fma(d, normal);
+                    for (int y = -1; y <= 4; y++) {
+                        var pos = net.minecraft.core.BlockPos.containing(column.x, crossOrigin.y + y, column.z);
+                        player.level().setBlockAndUpdate(pos, (y == -1
+                                ? net.minecraft.world.level.block.Blocks.STONE
+                                : net.minecraft.world.level.block.Blocks.AIR).defaultBlockState());
+                    }
+                }
+            }
             // 下界那侧必须建在下界地表高度：刚性映射保持 Y，建在玩家 Y 上会对着基岩以下的空气
-            int nx = (int) Math.floor(origin.x);
-            int nz = (int) Math.floor(origin.z);
+            int nx = (int) Math.floor(crossOrigin.x);
+            int nz = (int) Math.floor(crossOrigin.z);
             // 目标区块未生成时 getHeight 返回 0，必须先强制生成
             nether.getChunk(nx >> 4, nz >> 4);
             // 映射是「B 维度绝对坐标 → A 维度」，所以门建在下界顶上（y=128 基岩层）就只能看到顶上那层，
@@ -108,12 +123,54 @@ public class AeroPortals {
                     break;
                 }
             }
-            Vector3d netherOrigin = new Vector3d(origin.x, surfaceY, origin.z);
+            Vector3d netherOrigin = new Vector3d(crossOrigin.x, surfaceY, crossOrigin.z);
+            // Carve a small lit viewing chamber before any target snapshots can be streamed.
+            // The cyan concrete exists only in the Nether, so final-screen cyan pixels prove that
+            // target block geometry survived both the off-screen draw and aperture composition.
+            Vector3d targetCenter = new Vector3d(netherOrigin).fma(1.0, axisW);
+            for (int u = -4; u <= 4; u++) {
+                for (int d = -6; d <= 10; d++) {
+                    Vector3d column = new Vector3d(targetCenter).fma(u, axisW).fma(d, normal);
+                    for (int y = -1; y <= 7; y++) {
+                        var pos = net.minecraft.core.BlockPos.containing(column.x, surfaceY + y, column.z);
+                        nether.setBlockAndUpdate(pos, (y == -1
+                                ? net.minecraft.world.level.block.Blocks.NETHERRACK
+                                : net.minecraft.world.level.block.Blocks.AIR).defaultBlockState());
+                    }
+                }
+            }
+            Vector3d target = new Vector3d(targetCenter).fma(6.0, normal);
+            int cyanPlaced = 0;
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    for (int dy = 0; dy < 4; dy++) {
+                        var pos = net.minecraft.core.BlockPos.containing(target.x + dx, surfaceY + dy, target.z + dz);
+                        if (nether.setBlockAndUpdate(pos,
+                                net.minecraft.world.level.block.Blocks.CYAN_CONCRETE.defaultBlockState())) {
+                            cyanPlaced++;
+                        }
+                    }
+                }
+            }
+            for (int u : new int[]{-3, 3}) {
+                Vector3d lamp = new Vector3d(targetCenter).fma(u, axisW).fma(3.0, normal);
+                nether.setBlockAndUpdate(net.minecraft.core.BlockPos.containing(lamp.x, surfaceY + 2, lamp.z),
+                        net.minecraft.world.level.block.Blocks.SEA_LANTERN.defaultBlockState());
+            }
+            // Exercise the translucent chunk layer while the capture uses Fabulous output targets.
+            for (int u = -1; u <= 1; u++) {
+                Vector3d glass = new Vector3d(targetCenter).fma(u, axisW).fma(3.0, normal);
+                for (int y = 0; y < 4; y++) {
+                    nether.setBlockAndUpdate(net.minecraft.core.BlockPos.containing(glass.x, surfaceY + y, glass.z),
+                            net.minecraft.world.level.block.Blocks.CYAN_STAINED_GLASS.defaultBlockState());
+                }
+            }
             links.create(
-                    PortalEndpoint.world(origin, axisW, axisH, 2, 3),
+                    PortalEndpoint.world(crossOrigin, axisW, axisH, 2, 3),
                     PortalEndpoint.world(netherOrigin, axisW, axisH, 2, 3),
                     player.level().dimension(), nether.dimension());
-            LOGGER.info("{} created cross-dimension smoke portal (nether y={})", MODID, surfaceY);
+            LOGGER.info("{} created cross-dimension smoke portal source={} target={} cyanBlocks={} cyanAt={}",
+                    MODID, crossOrigin, netherOrigin, cyanPlaced, target);
         }
 
         // 客户端 setPos/setYRot 会被服务端同步覆盖，所以位置必须在这里定

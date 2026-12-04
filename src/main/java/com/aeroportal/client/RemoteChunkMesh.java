@@ -236,7 +236,7 @@ final class RemoteChunkMesh {
      * 若把世界绝对坐标直接交给只含旋转的 model-view，地形会被整体推开 {@code cameraPos} 那么远——
      * 远端门对就是"隔着大片超平坦"或干脆被视锥裁成空气。
      */
-    void draw(MultiBufferSource.BufferSource buffers, double cameraX, double cameraY, double cameraZ) {
+    void draw(MultiBufferSource buffers, double cameraX, double cameraY, double cameraZ) {
         // Keep each layer consecutive even though the mesh now retains section ownership.
         for (RenderType layer : RenderType.chunkBufferLayers()) {
             if (groups.keySet().stream().anyMatch(batch -> batch.layer() == layer)) {

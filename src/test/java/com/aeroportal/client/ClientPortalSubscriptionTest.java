@@ -1,25 +1,188 @@
 package com.aeroportal.client;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import net.minecraft.SharedConstants;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LevelAccessor;
+import net.neoforged.bus.api.BusBuilder;
+import net.neoforged.bus.api.IEventBus;
+import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
+import net.neoforged.neoforge.event.level.LevelEvent;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * 订阅时机的单元测试。
  *
- * <p>测的是纯函数 {@link ClientPortalSubscription#newIds}：哪些门"这一帧才出现、需要发包订阅"。
- * 选这条路是因为订阅逻辑写错了不会崩——要么每 tick 重复发包把服务端打满，
- * 要么新门永远不订阅、透视一直是空的，两种都只能靠人肉观察发现。
+ * <p>同时通过真实事件总线验证客户端世界生命周期会清理实际的远端缓存。
  */
 class ClientPortalSubscriptionTest {
 
     private static final UUID GATE_A = UUID.fromString("00000000-0000-0000-0000-00000000000a");
     private static final UUID GATE_B = UUID.fromString("00000000-0000-0000-0000-00000000000b");
     private static final UUID GATE_C = UUID.fromString("00000000-0000-0000-0000-00000000000c");
+    private static IEventBus events;
+
+    @BeforeAll
+    static void bootstrap() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        events = BusBuilder.builder().build();
+        events.register(ClientPortalSubscription.class);
+    }
+
+    @BeforeEach
+    @AfterEach
+    void clearLifecycleState() throws ReflectiveOperationException {
+        RemoteChunkStorage.clear();
+        RemoteDimensionStateCache.clear();
+        RemoteTerrainRenderer.reset();
+        subscriptionField("previousIds").set(null, Set.of());
+        subscribedIds().clear();
+    }
+
+    @Test
+    void clientWorldUnloadClearsRemoteCachesAndSubscriptionHistory() throws ReflectiveOperationException {
+        RemoteChunkMesh oldLocalMesh = populateRemoteCaches();
+        rememberSubscriptions();
+
+        events.post(new LevelEvent.Unload(level(true)));
+
+        assertRemoteCachesCleared(oldLocalMesh);
+        assertTrue(previousIds().isEmpty());
+        assertTrue(subscribedIds().isEmpty());
+    }
+
+    @Test
+    void integratedServerWorldUnloadPreservesClientCachesAndSubscriptionHistory()
+            throws ReflectiveOperationException {
+        RemoteChunkMesh oldLocalMesh = populateRemoteCaches();
+        RemoteChunkData oldChunk = RemoteChunkStorage.get(Level.NETHER, 0, 0);
+        RemoteDimensionState oldState = RemoteDimensionStateCache.get(Level.NETHER);
+        rememberSubscriptions();
+
+        events.post(new LevelEvent.Unload(level(false)));
+
+        assertEquals(2, RemoteChunkStorage.size());
+        assertSame(oldChunk, RemoteChunkStorage.get(Level.NETHER, 0, 0));
+        assertSame(oldState, RemoteDimensionStateCache.get(Level.NETHER));
+        assertEquals(2, RemoteMeshCache.size());
+        assertSame(oldLocalMesh, localMesh());
+        assertEquals(Set.of(GATE_A), previousIds());
+        assertEquals(Set.of(GATE_A, GATE_B), subscribedIds());
+    }
+
+    @Test
+    void logoutClearsTheSameRemoteCachesAndSubscriptionHistory() throws ReflectiveOperationException {
+        RemoteChunkMesh oldLocalMesh = populateRemoteCaches();
+        rememberSubscriptions();
+
+        events.post(new ClientPlayerNetworkEvent.LoggingOut(null, null, null));
+
+        assertRemoteCachesCleared(oldLocalMesh);
+        assertTrue(previousIds().isEmpty());
+        assertTrue(subscribedIds().isEmpty());
+    }
+
+    @Test
+    void subscriptionResetPreservesFreshDataReceivedAfterWorldReplacement()
+            throws ReflectiveOperationException {
+        populateRemoteCaches();
+        events.post(new LevelEvent.Unload(level(true)));
+        RemoteChunkMesh freshLocalMesh = populateRemoteCaches();
+        RemoteChunkData freshChunk = RemoteChunkStorage.get(Level.NETHER, 0, 0);
+        RemoteDimensionState freshState = RemoteDimensionStateCache.get(Level.NETHER);
+        rememberSubscriptions();
+
+        // Tick 的无门/无玩家分支只重置订阅；新世界的流式数据可能先于门列表到达。
+        var reset = ClientPortalSubscription.class.getDeclaredMethod("reset");
+        reset.setAccessible(true);
+        reset.invoke(null);
+
+        assertSame(freshChunk, RemoteChunkStorage.get(Level.NETHER, 0, 0));
+        assertSame(freshState, RemoteDimensionStateCache.get(Level.NETHER));
+        assertEquals(2, RemoteMeshCache.size());
+        assertSame(freshLocalMesh, localMesh());
+        assertTrue(previousIds().isEmpty());
+        assertTrue(subscribedIds().isEmpty());
+    }
+
+    private static RemoteChunkMesh populateRemoteCaches() {
+        RemoteMeshCache.beginFrame();
+        for (ResourceKey<Level> dimension : List.of(Level.OVERWORLD, Level.NETHER)) {
+            RemoteDimensionStateCache.put(new RemoteDimensionState(dimension, 0, 16,
+                    dimension.location(), ResourceLocation.withDefaultNamespace("overworld"),
+                    true, false, false, 0.0F, 10L, 10L, 0.0F, 0.0F));
+            // 空气区块仍会生成真实 CPU 网格缓存项，不需要模型、Minecraft 实例或 GL 上下文。
+            RemoteChunkStorage.put(dimension, 0, 0, new CompoundTag());
+            RemoteMeshCache.meshFor(dimension, RemoteChunkStorage.get(dimension, 0, 0),
+                    null, 0, 16, null, 0, 0, 0);
+        }
+        assertEquals(2, RemoteChunkStorage.size());
+        assertEquals(2, RemoteMeshCache.size());
+        return localMesh();
+    }
+
+    private static RemoteChunkMesh localMesh() {
+        return RemoteMeshCache.localMeshFor(Level.NETHER, 0, 0, null,
+                0, 0, null, 0, 0, 0, 10L);
+    }
+
+    private static void assertRemoteCachesCleared(RemoteChunkMesh oldLocalMesh) {
+        assertEquals(0, RemoteChunkStorage.size(), "world teardown must discard remote chunks");
+        assertNull(RemoteDimensionStateCache.get(Level.OVERWORLD));
+        assertNull(RemoteDimensionStateCache.get(Level.NETHER));
+        assertEquals(0, RemoteMeshCache.size(), "world teardown must discard streamed meshes");
+        assertNotSame(oldLocalMesh, localMesh(), "world teardown must discard local meshes too");
+    }
+
+    private static LevelAccessor level(boolean clientSide) {
+        // 只替代庞大的世界接口；被测事件、缓存写入/读取/清理和网格烘焙全部使用真实实现。
+        return (LevelAccessor) Proxy.newProxyInstance(LevelAccessor.class.getClassLoader(),
+                new Class<?>[]{LevelAccessor.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("isClientSide")) {
+                        return clientSide;
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    private static void rememberSubscriptions() throws ReflectiveOperationException {
+        subscriptionField("previousIds").set(null, Set.of(GATE_A));
+        subscribedIds().addAll(Set.of(GATE_A, GATE_B));
+    }
+
+    private static Field subscriptionField(String name) throws NoSuchFieldException {
+        Field field = ClientPortalSubscription.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Set<UUID> previousIds() throws ReflectiveOperationException {
+        return (Set<UUID>) subscriptionField("previousIds").get(null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Set<UUID> subscribedIds() throws ReflectiveOperationException {
+        return (Set<UUID>) subscriptionField("subscribedIds").get(null);
+    }
 
     @Test
     void emptyToSinglePortalSubscribes() {

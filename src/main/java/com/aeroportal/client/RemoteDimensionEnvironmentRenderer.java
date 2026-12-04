@@ -57,13 +57,13 @@ final class RemoteDimensionEnvironmentRenderer {
         }
     }
 
-    private static float daylight(long dayTime) {
+    static float daylight(long dayTime) {
         long timeOfDay = Math.floorMod(dayTime, 24000L);
         double sunAngle = (timeOfDay / 24000.0 - 0.25) * Math.PI * 2.0;
         return clamp((float) ((Math.cos(sunAngle) + 0.2) / 1.2));
     }
 
-    private static float weatherBrightness(float rainLevel, float thunderLevel) {
+    static float weatherBrightness(float rainLevel, float thunderLevel) {
         return clamp(1.0F - clamp(rainLevel) * 0.5F - clamp(thunderLevel) * 0.5F);
     }
 

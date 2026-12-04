@@ -15,8 +15,10 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.IntBinaryOperator;
 import org.joml.Quaterniond;
 import org.joml.Vector3d;
+import net.minecraft.client.GraphicsStatus;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
 import net.minecraft.client.gui.components.Button;
@@ -28,6 +30,7 @@ import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.neoforge.client.event.ScreenEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,6 +51,7 @@ public final class ClientSmokeHarness {
     private static final Logger LOGGER = LoggerFactory.getLogger("aeroportal-smoke");
     private static final Path MARKER = Path.of("aeroportal-smoke-success.txt");
     private static final Path FAILURE = Path.of("aeroportal-smoke-failure.txt");
+    private static final String CROSS_DIMENSION_SCREENSHOT = "aeroportal-cross-dimension.png";
     private static final int PILLAR_AT_TICK = 20;
     private static final int ASSERT_AT_TICK = 300;
     private static final int GIVE_UP_AT_TICK = 1800;
@@ -70,6 +74,12 @@ public final class ClientSmokeHarness {
     private static int idleTicks;
     private static boolean finished;
     private static boolean subscribed;
+    private static boolean fabulousConfigured;
+    private static boolean crossCaptureHideGui;
+    private static int crossCaptureTick = -1;
+    private static String pendingMarker;
+    private static PortalScreenBounds.Bounds sameDimensionBounds;
+    private static PortalScreenBounds.Bounds crossDimensionBounds;
 
     /**
      * 断言全过之后的"斜视角留证"阶段。
@@ -140,6 +150,10 @@ public final class ClientSmokeHarness {
             advancePoseCapture(minecraft);
             return;
         }
+        if (crossCaptureTick >= 0) {
+            advanceCrossDimensionCapture(minecraft);
+            return;
+        }
 
         ticks++;
         // 门同步的到达时间不确定，订阅要等它到了再发；固定 tick 会在缓存还空的时候白试一次
@@ -159,9 +173,9 @@ public final class ClientSmokeHarness {
             // 后面的主断言一旦抛异常，日志里也已经留下它的结论了。
             String ship = runShipScenarioIfEnabled();
             verifyPillar(minecraft);
-            runAssertions(minecraft);
+            String sameDimensionPixels = runAssertions(minecraft);
             List<PortalLink> links = ClientPortalCache.links();
-            Files.writeString(MARKER, "ok links=" + links.size()
+            pendingMarker = "ok links=" + links.size()
                     + " synced=" + ClientPortalCache.syncedCount()
                     + " bounds=" + PortalRenderHook.lastBounds
                     + " frames=" + PortalRenderHook.framesWithPortals
@@ -169,9 +183,6 @@ public final class ClientSmokeHarness {
                     + " remoteChunks=" + RemoteChunkStorage.size()
                     + " remoteLevel=" + RemoteLevelCache.lastResult
                     + " terrain=" + RemoteTerrainCache.size()
-                    + " crossDimFrames=" + PortalRenderHook.crossDimensionFrames
-                    + " crossDimTarget=" + crossDimensionTargetId(minecraft)
-                    + " crossDimDrawnChunks=" + PortalRenderHook.crossDimensionDrawnChunks
                     + " terrainBox=" + PortalRenderHook.lastTerrainBox
                     // provider=real 表示 harness 拿到的是链接管理器的真 provider；
                     // 出现 identity-fallback 说明 links() 还是 null，三处解析会退化成恒等姿态
@@ -179,12 +190,134 @@ public final class ClientSmokeHarness {
                     + " poseExact=" + PortalRenderHook.lastPoseExact
                     + " oblique=" + PortalRenderHook.lastObliqueApplied
                     + " camera=" + PortalRenderHook.lastCamera
-                    + " ship=" + ship);
+                    + " ship=" + ship
+                    + " " + sameDimensionPixels;
+            if (crossDimensionDemoEnabled()) {
+                crossCaptureTick = 0;
+                return;
+            }
+            Files.writeString(MARKER, pendingMarker + crossDimensionStats(minecraft));
             // 断言已全过：转入斜视角留证阶段（不参与断言，产物是截图）
             poseCaptureTick = 0;
         } catch (Throwable t) {
             finish(minecraft, t);
         }
+    }
+
+    private static boolean crossDimensionDemoEnabled() {
+        return "true".equals(System.getProperty("aeroportal.crossDimDemo"));
+    }
+
+    /** Compute each aperture from the main camera, independently of the last portal drawn. */
+    @SubscribeEvent
+    public static void onRenderLevel(RenderLevelStageEvent event) {
+        if (!enabled() || !crossDimensionDemoEnabled() || finished || PortalRenderContext.isRendering()
+                || event.getStage() != RenderLevelStageEvent.Stage.AFTER_LEVEL) {
+            return;
+        }
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft.level == null || minecraft.player == null) {
+            return;
+        }
+        var camera = event.getCamera();
+        var pos = camera.getPosition();
+        Vector3d eye = new Vector3d(pos.x, pos.y, pos.z);
+        int width = minecraft.getMainRenderTarget().width;
+        int height = minecraft.getMainRenderTarget().height;
+        PortalLink same = sameDimensionLink(minecraft);
+        PortalLink cross = crossDimensionLink(minecraft);
+        sameDimensionBounds = same == null ? null : PortalScreenBounds.compute(event.getProjectionMatrix(),
+                eye, camera.rotation(), resolveEndpoint(same.a()), width, height).orElse(null);
+        crossDimensionBounds = cross == null ? null : PortalScreenBounds.compute(event.getProjectionMatrix(),
+                eye, camera.rotation(), resolveEndpoint(cross.a()), width, height).orElse(null);
+    }
+
+    /** Keep the magenta camera/assertions first, then inspect the separate Nether aperture. */
+    private static void advanceCrossDimensionCapture(Minecraft minecraft) {
+        try {
+            PortalLink link = crossDimensionLink(minecraft);
+            if (link == null) {
+                throw new IllegalStateException("cross-dimension smoke portal was not synced");
+            }
+            if (crossCaptureTick++ == 0) {
+                if (!fabulousConfigured) {
+                    fabulousConfigured = true;
+                    minecraft.options.graphicsMode().set(GraphicsStatus.FABULOUS);
+                    minecraft.levelRenderer.allChanged();
+                    LOGGER.info("cross-dimension smoke: graphics=fabulous");
+                }
+                positionPlayerAtPortal(minecraft, link);
+                crossCaptureHideGui = minecraft.options.hideGui;
+                // A cyan sleeve or HUD item is not target terrain and must not pollute the leak check.
+                minecraft.options.hideGui = true;
+                crossDimensionBounds = null;
+                return;
+            }
+            if (crossCaptureTick < POSE_CAPTURE_SETTLE_TICKS) {
+                return;
+            }
+            verifyCrossDimensionRendering(minecraft);
+            if (minecraft.options.graphicsMode().get() != GraphicsStatus.FABULOUS
+                    || !Minecraft.useShaderTransparency()
+                    || minecraft.levelRenderer.getTranslucentTarget() == null) {
+                throw new IllegalStateException("cross-dimension smoke requires active Fabulous render targets");
+            }
+            String evidence;
+            Path screenshot = Path.of("screenshots", CROSS_DIMENSION_SCREENSHOT);
+            Files.createDirectories(screenshot.getParent());
+            try (NativeImage image = Screenshot.takeScreenshot(minecraft.getMainRenderTarget())) {
+                // Save the exact final framebuffer being evaluated, including on assertion failure.
+                image.writeToFile(screenshot);
+                evidence = assertCrossDimensionPixels(image.getWidth(), image.getHeight(),
+                        crossDimensionBounds, image::getPixelRGBA);
+            }
+            evidence += " crossDimGraphics=fabulous crossDimScreenshot=screenshots/" + CROSS_DIMENSION_SCREENSHOT
+                    + " crossDimSource=" + resolveEndpoint(link.a()).origin()
+                    + crossDimensionStats(minecraft);
+            LOGGER.info("cross-dimension visible target: {}", evidence);
+            Files.writeString(MARKER, pendingMarker + " " + evidence);
+            minecraft.options.hideGui = crossCaptureHideGui;
+            crossCaptureTick = -1;
+            poseCaptureTick = 0;
+        } catch (Throwable failure) {
+            finish(minecraft, failure);
+        }
+    }
+
+    /** NativeImage screenshot pixels are ABGR with top-left origin; GL bounds start bottom-left. */
+    private static String assertCrossDimensionPixels(int width, int height, PortalScreenBounds.Bounds rect,
+                                                     IntBinaryOperator rgbaAt) {
+        if (rect == null || rect.width() <= 0 || rect.height() <= 0) {
+            throw new IllegalStateException("no projected cross-dimension aperture");
+        }
+        int inside = 0;
+        int outside = 0;
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int pixel = rgbaAt.applyAsInt(x, y);
+                int r = pixel & 0xFF;
+                int g = (pixel >> 8) & 0xFF;
+                int b = (pixel >> 16) & 0xFF;
+                // Cyan concrete remains distinguishable from magenta, sky, foliage and white lamps
+                // under target block light and Nether fog, without requiring an exact texture RGB.
+                if (g > 45 && b > 45 && Math.min(g, b) > r * 1.7
+                        && Math.abs(g - b) < Math.max(g, b) * 0.35) {
+                    int glY = height - 1 - y;
+                    if (x >= rect.x() && x < rect.x() + rect.width()
+                            && glY >= rect.y() && glY < rect.y() + rect.height()) {
+                        inside++;
+                    } else {
+                        outside++;
+                    }
+                }
+            }
+        }
+        if (inside < 20 || outside != 0) {
+            throw new IllegalStateException("cross-dimension cyan pixels: inside=" + inside
+                    + " outside=" + outside + " rect=" + rect);
+        }
+        return "crossDimPixels=pass crossDimPixelsInside=" + inside
+                + " crossDimPixelsOutside=" + outside + " crossDimRect=" + rect;
     }
 
     /**
@@ -267,6 +400,24 @@ public final class ClientSmokeHarness {
         return best;
     }
 
+    private static PortalLink crossDimensionLink(Minecraft minecraft) {
+        var dimension = minecraft.level.dimension();
+        var pos = minecraft.player.position();
+        PortalLink best = null;
+        double bestDistance = Double.MAX_VALUE;
+        for (PortalLink candidate : ClientPortalCache.links()) {
+            if (!candidate.dimA().equals(dimension) || candidate.dimA().equals(candidate.dimB())) {
+                continue;
+            }
+            double distance = resolveEndpoint(candidate.a()).origin().distance(pos.x, pos.y, pos.z);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = candidate;
+            }
+        }
+        return best;
+    }
+
     /**
      * 取当前的 frame provider（世界恒等 + 子层级姿态）。
      *
@@ -321,17 +472,12 @@ public final class ClientSmokeHarness {
     }
 
     /** 把玩家搬到门的正前方（门可能由服务端创建在任何位置）。 */
-    private static void positionPlayerAtPortal(Minecraft minecraft) {
-        List<PortalLink> links = ClientPortalCache.links();
-        if (links.isEmpty()) {
-            LOGGER.warn("no portal to position against yet");
-            return;
-        }
-        PortalGeometry g = resolveEndpoint(links.get(0).a());
+    private static void positionPlayerAtPortal(Minecraft minecraft, PortalLink link) {
+        PortalGeometry g = resolveEndpoint(link.a());
         Vector3d n = g.normal();
         Vector3d eye = new Vector3d(g.origin())
-                .fma(1.0, g.axisW())
-                .fma(1.0, g.axisH())
+                .fma(g.width() * 0.5, g.axisW())
+                .fma(g.height() * 0.5, g.axisH())
                 .fma(4.0, n);
         Vector3d fwd = new Vector3d(n).negate();
         float yaw = (float) Math.toDegrees(Math.atan2(-fwd.x, fwd.z));
@@ -499,7 +645,7 @@ public final class ClientSmokeHarness {
         minecraft.stop();
     }
 
-    private static void runAssertions(Minecraft minecraft) {
+    private static String runAssertions(Minecraft minecraft) {
         List<PortalLink> links = ClientPortalCache.links();
         if (ClientPortalCache.syncedCount() <= 0) {
             throw new IllegalStateException("no links synced from server");
@@ -543,7 +689,8 @@ public final class ClientSmokeHarness {
             LOGGER.warn("screenshot failed", t);
         }
 
-        PortalScreenBounds.Bounds rect = PortalRenderHook.lastBoundsRect;
+        PortalScreenBounds.Bounds rect = crossDimensionDemoEnabled()
+                ? sameDimensionBounds : PortalRenderHook.lastBoundsRect;
         if (rect == null) {
             throw new IllegalStateException("no scissor rect recorded");
         }
@@ -593,17 +740,14 @@ public final class ClientSmokeHarness {
         if (outside > 0) {
             throw new IllegalStateException("magenta leaked outside portal rect: outside=" + outside);
         }
-        if ("true".equals(System.getProperty("aeroportal.crossDimDemo"))) {
-            verifyCrossDimensionRendering(minecraft);
-        }
+        return "sameDimPixels=pass sameDimPixelsInside=" + inside + " sameDimPixelsOutside=" + outside;
     }
 
     private static void verifyCrossDimensionRendering(Minecraft minecraft) {
-        PortalLink link = ClientPortalCache.links().stream()
-                .filter(candidate -> !candidate.dimA().equals(candidate.dimB()))
-                .filter(candidate -> candidate.dimA().equals(minecraft.level.dimension()))
-                .findFirst()
-                .orElseThrow(() -> new IllegalStateException("cross-dimension smoke portal was not synced"));
+        PortalLink link = crossDimensionLink(minecraft);
+        if (link == null) {
+            throw new IllegalStateException("cross-dimension smoke portal was not synced");
+        }
         var targetDimension = link.dimB();
         int targetChunks = RemoteChunkStorage.size(targetDimension);
         if (RemoteDimensionStateCache.get(targetDimension) == null) {
@@ -624,14 +768,16 @@ public final class ClientSmokeHarness {
     }
 
     private static String crossDimensionTargetId(Minecraft minecraft) {
-        if (!"true".equals(System.getProperty("aeroportal.crossDimDemo")) || minecraft.level == null) {
+        if (!crossDimensionDemoEnabled() || minecraft.level == null || minecraft.player == null) {
             return "disabled";
         }
-        return ClientPortalCache.links().stream()
-                .filter(link -> link.dimA().equals(minecraft.level.dimension())
-                        && !link.dimA().equals(link.dimB()))
-                .map(link -> link.dimB().location().toString())
-                .findFirst()
-                .orElse("missing");
+        PortalLink link = crossDimensionLink(minecraft);
+        return link == null ? "missing" : link.dimB().location().toString();
+    }
+
+    private static String crossDimensionStats(Minecraft minecraft) {
+        return " crossDimFrames=" + PortalRenderHook.crossDimensionFrames
+                + " crossDimTarget=" + crossDimensionTargetId(minecraft)
+                + " crossDimDrawnChunks=" + PortalRenderHook.crossDimensionDrawnChunks;
     }
 }

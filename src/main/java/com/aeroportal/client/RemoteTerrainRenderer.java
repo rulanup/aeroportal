@@ -241,9 +241,19 @@ final class RemoteTerrainRenderer {
             RenderSystem.applyModelViewMatrix();
             PortalRenderHook.ProjectionState portalProjection = PortalRenderHook.ProjectionState.capture(
                     projection, com.mojang.blaze3d.vertex.VertexSorting.DISTANCE_TO_ORIGIN);
+            // Remote layers own their buffers so a flush cannot submit pending source-world geometry.
             try (PortalRenderHook.ProjectionScope ignored =
-                         PortalRenderHook.ProjectionScope.renderSystem(portalProjection)) {
-                var buffers = minecraft.renderBuffers().bufferSource();
+                         PortalRenderHook.ProjectionScope.renderSystem(portalProjection);
+                 var remoteBacking = remoteOnly
+                        ? new com.mojang.blaze3d.vertex.ByteBufferBuilder(net.minecraft.client.renderer.RenderType.SMALL_BUFFER_SIZE)
+                        : null;
+                 var ignoredLightmap = remoteOnly ? RemoteDimensionLightmap.activate(state,
+                             minecraft.options.gamma().get().floatValue()) : null) {
+                var buffers = remoteOnly
+                        ? net.minecraft.client.renderer.MultiBufferSource.immediate(remoteBacking)
+                        : minecraft.renderBuffers().bufferSource();
+                net.minecraft.client.renderer.MultiBufferSource destinationBuffers = remoteOnly
+                        ? layer -> buffers.getBuffer(RemoteRenderTypes.forLayer(layer)) : buffers;
                 for (int[] chunkPos : region) {
                     int cx = chunkPos[0];
                     int cz = chunkPos[1];
@@ -286,7 +296,7 @@ final class RemoteTerrainRenderer {
                         lastVertexSample = mesh.describeFirstVertex();
                     }
                     // 顶点是"相对锚点"的，这里按虚拟相机位置再减一次，得到原版区块那套"相对相机"坐标。
-                    mesh.draw(buffers, eye.x, eye.y, eye.z);
+                    mesh.draw(destinationBuffers, eye.x, eye.y, eye.z);
                     drawnChunks++;
                     drawnQuads += mesh.quads();
                 }
@@ -322,6 +332,7 @@ final class RemoteTerrainRenderer {
         lastVertexSample = "none";
         lastCandidateSample = "unsampled";
         RemoteMeshCache.clear();
+        RemoteDimensionLightmap.clear();
         PortalTerrainBridge.reset();
     }
 
