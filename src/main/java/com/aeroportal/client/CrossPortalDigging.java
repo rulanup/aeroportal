@@ -10,6 +10,8 @@ import net.minecraft.core.Direction;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * 客户端「隔着门按住左键挖对侧方块」的状态机。
@@ -31,6 +33,16 @@ import net.minecraft.world.level.block.state.BlockState;
  * {@code CrossPortalDiggingService} 独立判定——客户端算错只表现为"早一点/晚一点收尾"，
  * 不会变成"隔门凭空拆方块"。
  *
+ * <h2>为什么 {@code FINISH} 要重发（{@link #finishing}）</h2>
+ * <p>两端各用各的 {@code getDestroyProgress} 估时长，而 {@code Player#getDigSpeed} 在
+ * {@code !onGround()} 时直接除以 5——两端 {@code onGround} 差一个 tick，估算就能差 5 倍。
+ * 服务端 {@code finish()} 的时间闸是 {@code elapsed + 1 < session.breakTicks()} 时
+ * <b>只丢包、保留会话</b>（等下一个包）。若客户端"发一次就收摊"，服务端永远等不到那第二个包：
+ * 裂纹满格、方块不碎、玩家按住期间毫无反馈。所以达到估算线之后不立刻清账，
+ * 而是进入"收尾中"，每 {@link #FINISH_RETRY_INTERVAL_TICKS} tick 重发一次
+ * （{@link #send} 里序号自增，服务端 {@code accepts} 是 {@code >=}，重发一定被接受），
+ * 直到远端那一格真的变空或超时。
+ *
  * <h2>为什么状态机全静态</h2>
  * <p>一个客户端进程只有一个本地玩家，挖掘会话天然是单例；用静态字段可以避免
  * {@code Minecraft} 对象生命周期带来的持有问题（重开世界时 {@code Minecraft} 实例不变，
@@ -44,6 +56,39 @@ public final class CrossPortalDigging {
 
     /** 进度心跳间隔（tick）：每 2 tick 一次，与原版 {@code continueDestroyBlock} 的节奏对齐。 */
     private static final int PROGRESS_INTERVAL_TICKS = 2;
+
+    /**
+     * 收尾阶段重发 {@code FINISH} 的间隔（tick）。
+     *
+     * <p>为什么要重发：服务端 {@code finish()} 的时间闸
+     * （{@code elapsed + 1 < session.breakTicks()} → 只丢包、<b>保留会话</b>）比的是
+     * <b>服务端自己</b>估出来的时长，而客户端发 {@code FINISH} 的时机比的是自己那份；
+     * 两份估算天生会差（{@code getDigSpeed} 里的 {@code onGround} 除数就是 5 倍）。
+     * 取 4 与 {@link #PROGRESS_INTERVAL_TICKS} 同量级：几十 tick 的估算差也能被覆盖，
+     * 又不会在服务端已经明确拒绝（领地保护）时刷包。
+     */
+    private static final int FINISH_RETRY_INTERVAL_TICKS = 4;
+
+    /**
+     * 收尾阶段的最长等待余量（tick）：超过 {@code breakTicks + 它} 就放弃重发。
+     *
+     * <p>为什么必须有上限：服务端可能<b>永远</b>不会破坏这一格（{@code destroyBlock} 被保护
+     * 模组拒了、方块被别的东西顶替、门在挖掘途中被拆）。没有兜底的话 {@link #finishing}
+     * 会一直为真，玩家松手之前这一格就再也挖不动了。40 tick = 2 秒：比任何合理的
+     * 网络/估算偏差都长，又短到玩家不会察觉"卡住了"。
+     */
+    private static final int FINISH_GIVEUP_GRACE_TICKS = 40;
+
+    /**
+     * 目标连续缺失/变化多少个 tick 才判定"真的换目标了"。
+     *
+     * <p>为什么不是 1：{@link CrossPortalPick} 的目标是<b>几何派生</b>的，
+     * 准星贴着方块棱边时 {@code remote-miss} / {@code out-of-reach} 会单 tick 抖动。
+     * 立刻 {@code abort()} 会让服务端丢掉会话（裂纹归零），下一 tick 补登记时
+     * {@link #startTick} 又归零——抖几次就永远走不到 {@link #breakTicks}。
+     * 2 tick 足以吃掉这类抖动，又不会让"真的把准星移开"多挖一格。
+     */
+    private static final int LOST_TOLERANCE_TICKS = 2;
 
     /**
      * 单次挖掘的最长估算时长（tick）。
@@ -70,6 +115,8 @@ public final class CrossPortalDigging {
      * 这里刻意<b>每发一个包就自增</b>而不是"每次会话自增一次"：同一次会话里的
      * {@code PROGRESS} 心跳若共用同一个序号，服务端那种"严格递增才接受"的判据
      * 会把后续心跳全部当成旧包丢掉，表现为进度永远停在 0。
+     * 收尾阶段重发 {@code FINISH} 同样依赖它——同一个序号重发会被 {@code accepts}
+     * 的 {@code >=} 放过，但自增更省事，也让"哪一包先发"在日志里可读。
      */
     private static int sequence;
 
@@ -82,6 +129,24 @@ public final class CrossPortalDigging {
     private static long lastProgressTick;
 
     /**
+     * 是否处于"已到估算线、正在等对方确认"的收尾阶段。
+     *
+     * <p>这个阶段里会话仍然 {@link #active}（原版挖掘继续被吞、右键继续让路），
+     * 但不再发 {@code PROGRESS} 心跳，也不再因为准星抖动而 {@code ABORT}——
+     * 方块可能<b>已经被服务端挖掉了</b>，此时补发 ABORT 只会把它那边刚建立的
+     * "破坏已完成"的语义抹掉（并让裂纹收回 {@code -1}）。
+     */
+    private static boolean finishing;
+
+    /** 最近一次发出 {@code FINISH} 的游戏刻，用于节流重发与超时兜底。 */
+    private static long finishSentTick;
+    /** 进入收尾态的那一 tick。<b>重发不刷新它</b>——它是放弃判据的唯一基准。 */
+    private static long finishingStartedTick;
+
+    /** 目标连续缺失/变化的 tick 数，见 {@link #LOST_TOLERANCE_TICKS}。 */
+    private static int lostTicks;
+
+    /**
      * 刚 {@code FINISH} 的目标。
      *
      * <p>为什么需要它：{@code FINISH} 之后会话被清空，但玩家往往还按着左键、准星也还对着
@@ -92,8 +157,14 @@ public final class CrossPortalDigging {
      */
     private static UUID finishedPortalId;
     private static BlockPos finishedPos;
-    /** 抑制同时要记住是哪一侧、哪一面：双向门对的两条记录可以映射到同一格。 */
+    /** 抑制同时要记住是哪一侧：双向门对的两条记录可以映射到同一格。 */
     private static boolean finishedSideA;
+    /**
+     * 历史遗留：命中面<b>不再</b>参与"是不是刚挖完的那一格"的判定。
+     *
+     * <p>保留字段只是为了让 {@link #rememberFinished()} 依旧完整记录一次收尾的身份，
+     * 便于将来诊断打印；任何比较都不该再读它，理由见 {@link #sameTarget}。
+     */
     private static net.minecraft.core.Direction finishedFace;
 
     private CrossPortalDigging() {
@@ -108,13 +179,34 @@ public final class CrossPortalDigging {
         if (!canSend(mc)) {
             return false;
         }
+        // 先把拾取结果更新到"此刻"：本方法由 handleKeybinds 在 Minecraft#tick 内部调用，
+        // 而 CrossPortalPick.tick 挂在 Minecraft#tick 的 RETURN 上，按下那一 tick 读到的是
+        // **上一 tick** 的缓存，往往还是空的（玩家刚转身/刚走到门前）。缓存为空就会在这里
+        // 干净地交还原版，而原版对着门后的本地空气走 MISS 分支、置 missTime=10 ——
+        // 表现为"隔门挖第一下没反应，得等半秒再按一次"。右键路径
+        // CrossPortalInteraction#onUseItem 出于同样的理由也先重算一次。
+        CrossPortalPick.tick(mc);
         CrossPortalPick.Target target = currentTarget();
         if (target == null) {
+            return false;
+        }
+        // 眼前先有东西就交还原版。
+        //
+        // <p>{@link CrossPortalPick} 用的是 {@code ClipContext.Block.OUTLINE}，只会返回 BLOCK 或 MISS，
+        // <b>永远看不到实体</b>。于是准星压在门口那只生物身上时，穿门射线照样穿过门洞命中对侧方块，
+        // 我们就 cancel 掉原版 {@code startAttack} —— 原版 ENTITY 分支（{@code gameMode.attack}）不执行，
+        // 表现是「挥手了、生物不掉血，门对面反而开始裂」。
+        //
+        // <p>判据用 {@code minecraft.hitResult} 与到门面的距离做比较：任何比门面更近的命中
+        // （实体或方块）都说明玩家真实意图是眼前那个东西。这与右键路径
+        // {@code CrossPortalInteraction#vanillaPickIsCloser} 是同一条让位规则。
+        if (vanillaPickIsCloser(mc, target)) {
             return false;
         }
         if (active && sameTarget(target)) {
             // 同一次按键可能被原版重复消费（按住左键的自动连点）：沿用既有会话，
             // 不能重开——重开会把 startTick 归零，进度永远走不到 FINISH。
+            // 收尾中同理：这里若重开，就会把"等服务端过闸"的那条会话换掉。
             return true;
         }
         if (active) {
@@ -138,9 +230,10 @@ public final class CrossPortalDigging {
     /**
      * 每客户端 tick 推进状态机（由 {@code Minecraft#tick()} 尾部注入调用）。
      *
-     * <p>四件事：中断清理、完成判定、进度心跳、以及"按住左键走进门口"的自动重开。
-     * 全部判定都以 {@link CrossPortalPick#current()} 的<b>实时</b>结果为准——
-     * 准星移开、门被拆掉、玩家过门换维度，都表现为"目标变了/没了"，统一走 {@code ABORT}。
+     * <p>五件事：中断清理、完成判定、收尾重发、进度心跳、以及"按住左键走进门口"的自动重开。
+     * 判定以 {@link CrossPortalPick#current()} 的<b>实时</b>结果为准——准星移开、门被拆掉、
+     * 玩家过门换维度，都表现为"目标变了/没了"；但只容忍单 tick 抖动
+     * （见 {@link #LOST_TOLERANCE_TICKS}），连续两 tick 才算真换目标。
      */
     public static void tick(Minecraft mc) {
         if (mc == null) {
@@ -149,8 +242,14 @@ public final class CrossPortalDigging {
         boolean down = attackDown(mc);
         if (active) {
             if (!down) {
-                // 松手：原版也会在这一刻停挖，这里同步告诉服务端丢弃进度
-                abort();
+                // 松手：原版也会在这一刻停挖。
+                if (finishing) {
+                    // 收尾中松手**不发 ABORT**：服务端可能已经（或马上就要）把方块挖掉了，
+                    // ABORT 会把它的会话与裂纹提前抹掉，等于白挖。只记下抑制目标。
+                    finishQuietly();
+                } else {
+                    abort();
+                }
                 return;
             }
             if (mc.player == null || mc.level == null) {
@@ -160,21 +259,41 @@ public final class CrossPortalDigging {
             }
             if (mc.screen != null) {
                 // 打开了背包/聊天框：原版 setScreen 会 releaseAll 松开按键，但那是"可能"，
-                // 这里显式收尾，避免会话在 UI 后面继续累计进度、回头突然掉一块方块
-                abort();
+                // 这里显式收尾，避免会话在 UI 后面继续累计进度、回头突然掉一块方块。
+                // 收尾中与松手同样处理（不发 ABORT），理由见上。
+                if (finishing) {
+                    finishQuietly();
+                } else {
+                    abort();
+                }
                 return;
             }
             CrossPortalPick.Target target = currentTarget();
-            if (target == null || !sameTarget(target)) {
+            boolean matches = target != null && sameTarget(target);
+            if (finishing) {
+                tickFinishing(mc, matches);
+                return;
+            }
+            if (!matches) {
+                // 准星抖动容错：单 tick 的 remote-miss / out-of-reach 不该打碎服务端会话，
+                // 连续两 tick 才认为玩家真的换了目标/走了。
+                if (++lostTicks < LOST_TOLERANCE_TICKS) {
+                    return;
+                }
+                lostTicks = 0;
                 // 准星移开或门消失：中断清理，绝不让服务端在无人瞄准时继续累计破坏
                 abort();
                 return;
             }
+            lostTicks = 0;
             long now = mc.level.getGameTime();
             if (now - startTick >= breakTicks) {
+                // 到达估算线：**不清账**，转入收尾。清账会让服务端等不到它需要的第二个
+                // FINISH（时间闸只保留会话、不发拒绝），方块于是永远不碎。
+                finishing = true;
+                finishSentTick = now;
+                finishingStartedTick = now;
                 send(DigPhase.FINISH);
-                rememberFinished();
-                clear();
                 return;
             }
             if (now - lastProgressTick >= PROGRESS_INTERVAL_TICKS) {
@@ -205,9 +324,54 @@ public final class CrossPortalDigging {
         onStartAttack(mc);
     }
 
+    /**
+     * 收尾阶段每 tick 的推进：重发 {@code FINISH}，并在方块消失或超时后收摊。
+     *
+     * <p>为什么这个阶段里不看"目标是否仍然完全相同"：方块被挖掉的那一刻，
+     * 远端视图那一格变空，{@link CrossPortalPick} 会给出 {@code remote-air} 而不是"同一格"，
+     * 这正是<b>收尾成功的信号</b>——所以目标为空是退出条件，不是中断条件。
+     *
+     * @param matches 本 tick 的准星是否仍然落在同一个目标上
+     */
+    private static void tickFinishing(Minecraft mc, boolean matches) {
+        long now = mc.level.getGameTime();
+        if (!matches) {
+            // 单 tick 抖动同样容忍：服务端刚破坏完的那一 tick，远端更新与准星拾取
+            // 未必同拍落地，一次瞬时的空目标不该让我们提前停止重发。
+            if (++lostTicks < LOST_TOLERANCE_TICKS) {
+                return;
+            }
+            // 方块真的没了（或玩家换了目标）：收尾完成，记下抑制目标防止下一 tick 重开。
+            finishQuietly();
+            return;
+        }
+        lostTicks = 0;
+        // 放弃判据必须用**进入收尾态**的那一 tick，而不是最后一次重发的 tick：
+        // finishSentTick 每 4 tick 就被刷新一次，拿它做基准的话 now-finishSentTick 永远只到 5，
+        // 这个超时分支成了死代码——服务端始终不破坏时（被保护拒绝/方块被顶替），
+        // 玩家会一直卡在收尾态：裂纹恒满、每 4 tick 一个 FINISH 包，只能靠松手退出。
+        //
+        // 窗口取 max(breakTicks*5, breakTicks+40)：两端唯一的系统性偏差是
+        // Player#getDigSpeed 里那条 `!onGround() → /5`，服务端判悬空时估算会是客户端的 5 倍。
+        // 只给 40 tick 的固定余量时，breakTicks>10 的方块会「客户端算 20、服务端要 100」，
+        // 重发先耗尽、时间闸永远不过——这正是「有的方块隔门怎么都挖不碎」的一条成因。
+        long giveUpAfter = Math.max((long) breakTicks * 5L, (long) breakTicks + FINISH_GIVEUP_GRACE_TICKS);
+        if (now - finishingStartedTick > giveUpAfter) {
+            // 服务端始终没破坏这一格（被保护模组拒绝/方块被顶替）：放弃重发。
+            // 同样不发 ABORT——会话留着让服务端自己超时，比现在抹掉更不容易误伤。
+            finishQuietly();
+            return;
+        }
+        if (now - finishSentTick >= FINISH_RETRY_INTERVAL_TICKS) {
+            finishSentTick = now;
+            send(DigPhase.FINISH);
+        }
+    }
+
     /** 世界切换/断线时整体清账（{@code ClientPlayerNetworkEvent.LoggingOut} 等入口调用）。 */
     public static void reset() {
-        if (active) {
+        if (active && !finishing) {
+            // 收尾中不发 ABORT：见 {@link #finishing} 的注释，那一格可能已经碎了。
             send(DigPhase.ABORT);
         }
         clear();
@@ -215,26 +379,35 @@ public final class CrossPortalDigging {
     }
 
     /**
-     * 当前会话的估算进度，0..10（10 = 已到 FINISH 判定线）。
-     *
-     * <p>只为调试与自动化断言提供读数：真正的破坏由服务端判定，
-     * 这里刻意不暴露 0..1 的浮点，避免调用方把它当成"真实进度"去驱动 UI。
-     */
-    /**
      * 当前是否有进行中的跨门挖掘会话。
      *
      * <p>给右键拦截用：原版 {@code handleKeybinds} 在同一 tick 里先 {@code startAttack} 再
      * {@code startUseItem}，所以「按住左键再点右键」会让 START 与 INTERACT 同 tick 发出。
      * 后果很具体：隔门放下的方块会被同一 tick 开始的挖掘在 FINISH 时挖掉，
      * 对着箱子则是「边开边裂」。挖掘进行中就让右键退回原版。
+     *
+     * <p>收尾阶段也算"进行中"（{@link #finishing} 时 {@link #active} 仍为真）：
+     * 那时方块正在被拆，任何右键都不该插进来。
      */
     public static boolean isActive() {
         return active;
     }
 
+    /**
+     * 当前会话的估算进度，0..10（10 = 已到 FINISH 判定线）。
+     *
+     * <p>只为调试与自动化断言提供读数：真正的破坏由服务端判定，
+     * 这里刻意不暴露 0..1 的浮点，避免调用方把它当成"真实进度"去驱动 UI。
+     *
+     * <p>收尾阶段直接返回 10：估算线已过，而 {@code breakTicks} 可能小到 1（创造模式），
+     * 按 {@code elapsed * 10 / breakTicks} 算出来的值会一路上涨，让调用方每次都自己夹一次。
+     */
     public static int progressPercent() {
         if (!active || breakTicks <= 0) {
             return 0;
+        }
+        if (finishing) {
+            return 10;
         }
         Minecraft mc = Minecraft.getInstance();
         if (mc == null || mc.level == null) {
@@ -261,7 +434,17 @@ public final class CrossPortalDigging {
         active = true;
         startTick = mc.level.getGameTime();
         lastProgressTick = startTick;
-        breakTicks = estimateBreakTicks(mc, target);
+        finishing = false;
+        finishSentTick = 0L;
+        lostTicks = 0;
+        // 创造模式没有"进度"这回事：原版 startDestroyBlock 直接 destroyBlock
+        // （MultiPlayerGameMode:142-150），而 getDestroyProgress 里没有任何创造捷径
+        // （Player#getDigSpeed 不看 isCreative），照生存公式算出来是 150 tick ——
+        // 创造玩家本能是"点一下"，下一 tick 就松手，永远等不到 FINISH。
+        // 置 1 之后 now - startTick >= 1 在下一 tick 成立，直接进收尾重发路径。
+        breakTicks = mc.player != null && mc.player.hasInfiniteMaterials()
+                ? 1
+                : estimateBreakTicks(mc, target);
         clearFinished();
         send(DigPhase.START);
         swing(mc);
@@ -270,6 +453,18 @@ public final class CrossPortalDigging {
     /** 发 {@code ABORT} 后清账；顺序不能反——清了字段就再也拼不出这个包。 */
     private static void abort() {
         send(DigPhase.ABORT);
+        clear();
+    }
+
+    /**
+     * 收尾结束：记下"刚挖完"的抑制目标并清账，<b>不发 ABORT</b>。
+     *
+     * <p>顺序不能反：{@link #rememberFinished()} 要读 {@code portalId}/{@code pos} 等字段，
+     * 而 {@link #clear()} 会把它们抹掉。不发 ABORT 的理由见 {@link #finishing} 的注释。
+     */
+    private static void finishQuietly() {
+        rememberFinished();
+        finishing = false;
         clear();
     }
 
@@ -282,6 +477,10 @@ public final class CrossPortalDigging {
         startTick = 0L;
         lastProgressTick = 0L;
         breakTicks = 0;
+        finishing = false;
+        finishSentTick = 0L;
+        finishingStartedTick = 0L;
+        lostTicks = 0;
     }
 
     private static void rememberFinished() {
@@ -299,24 +498,33 @@ public final class CrossPortalDigging {
     }
 
     private static boolean isFinishedTarget(CrossPortalPick.Target target) {
-        // 必须与 sameTarget 用同一套身份：少比 fromSideA/face 时，
-        // 「门 A 看过去」与「门 B 看回来」若映射到同一格，会互相把对方当成「刚挖完」，
-        // 表现为松手前那一侧再也挖不动。
+        // 必须与 sameTarget 用同一套身份（门 id + 进入侧 + 坐标），否则「门 A 看过去」
+        // 与「门 B 看回来」若映射到同一格，会互相把对方当成「刚挖完」，表现为松手前
+        // 那一侧再也挖不动。命中面同样不参与：见 sameTarget 的注释。
         return finishedPos != null
                 && finishedPos.equals(target.remotePos())
                 && finishedPortalId != null
                 && finishedPortalId.equals(target.portalId())
-                && finishedSideA == target.fromSideA()
-                && finishedFace == target.remoteFace();
+                && finishedSideA == target.fromSideA();
     }
 
+    /**
+     * 本 tick 的拾取结果是否仍是"同一次挖掘"。
+     *
+     * <p>身份 = {@code portalId + fromSideA + pos}，<b>不含命中面</b>。
+     * 命中面是 {@code ClipContext} 打出来的几何量：准星贴着方块棱边时，
+     * 视线在几个面之间来回翻只需要零点几像素的鼠标抖动，而玩家意图（"我要挖这一格"）
+     * 一点没变。把面算进身份，代价是 {@code abort()} → 下一 tick 补登记 →
+     * {@code startTick} 归零，抖几次就永远到不了估算线。
+     *
+     * <p>服务端那边也不按面做区分：{@code Session.accepts} 只比 {@code pos} 与序号。
+     */
     private static boolean sameTarget(CrossPortalPick.Target target) {
         return portalId != null
                 && pos != null
                 && portalId.equals(target.portalId())
                 && fromSideA == target.fromSideA()
-                && pos.equals(target.remotePos())
-                && face == target.remoteFace();
+                && pos.equals(target.remotePos());
     }
 
     // ------------------------------------------------------------------
@@ -367,6 +575,8 @@ public final class CrossPortalDigging {
      * {@code progress} 为 {@code NaN}/负数（坏方块实体、异常方块类）时退回
      * {@link #MAX_BREAK_TICKS}——若按公式直接算，{@code (int)Math.ceil(1/NaN)} 是 0，
      * 会被夹到 1，结果是"一按就 FINISH"，对一块石头而言明显是错的。
+     *
+     * <p>创造模式不走进这里：见 {@link #begin} 里那段判断。
      */
     private static int estimateBreakTicks(Minecraft mc, CrossPortalPick.Target target) {
         if (mc.player == null || mc.level == null || target == null) {
@@ -418,6 +628,28 @@ public final class CrossPortalDigging {
      * 子层级卸载/坏存档会抛 {@link RuntimeException}。它被 {@code Minecraft#tick} 每 tick 调用，
      * 一次未捕获异常就是客户端崩溃——而"门数据坏了"本身不该有这种代价。
      */
+    /**
+     * 原版拾取是否比门面更近（实体或方块都算）。
+     *
+     * <p>缺失/非有限距离一律视为「不比门近」并放行穿门分支：坏数据不该让玩家在门前彻底失去
+     * 挖掘能力，而服务端仍会复核可达性。
+     */
+    private static boolean vanillaPickIsCloser(Minecraft mc, CrossPortalPick.Target target) {
+        if (mc == null || mc.player == null || target == null) {
+            return false;
+        }
+        HitResult pick = mc.hitResult;
+        if (pick == null || pick.getType() == HitResult.Type.MISS) {
+            return false;
+        }
+        double entry = target.entryDistance();
+        Vec3 location = pick.getLocation();
+        if (location == null || !Double.isFinite(entry)) {
+            return false;
+        }
+        return mc.player.getEyePosition().distanceTo(location) < entry;
+    }
+
     private static CrossPortalPick.Target currentTarget() {
         try {
             return CrossPortalPick.current().orElse(null);

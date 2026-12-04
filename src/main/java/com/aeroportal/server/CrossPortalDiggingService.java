@@ -60,6 +60,26 @@ public final class CrossPortalDiggingService {
     private static final int MAX_BREAK_TICKS = 200;
 
     /**
+     * 时间闸的容差（tick）：{@code elapsed + 5 < breakTicks} 才判"挖得还不够久"。
+     *
+     * <p>为什么不能是 0 或 1：客户端算 {@code getDestroyProgress} 时读的是出口侧的
+     * {@code RemoteBlockView}（只有服务端下发的方块状态快照），服务端读的是真实 {@link ServerLevel}；
+     * 两边喂给 {@code Player#getDigSpeed} 的输入（{@code onGround}、工具属性同步时机、脚下方块）并不一致，
+     * 差几 tick 是常态而不是作弊。容差只放宽"多久算够"，不碰"能挖多远/能不能看见"——
+     * 防瞬破的那道闸仍然有效：5 tick 远小于黑曜石的上百 tick，也不足以让一个伪造包在 1 tick 内挖穿石头。
+     */
+    private static final int TIME_GATE_TOLERANCE_TICKS = 5;
+
+    /**
+     * 诊断开关：{@code -Daeroportal.crossPortalDebug=true}。
+     *
+     * <p>实机排查"门对面的方块不碎"时，光看代码判断不出是哪一道闸挡住的（会话没登记？时间闸？
+     * 重校验失败？还是 {@code destroyBlock} 被保护插件拒了）。这个开关把每一步的结论都打成 info，
+     * 常态关闭——拒绝路径在真实游玩里非常频繁（空手乱点、瞄歪），不能让它们进日志。
+     */
+    private static final boolean DEBUG = Boolean.getBoolean("aeroportal.crossPortalDebug");
+
+    /**
      * 一次跨门挖掘会话。
      *
      * <p>{@code breakTicks} 在 START 时算好存进来，而不是每次 PROGRESS 重算：
@@ -84,6 +104,19 @@ public final class CrossPortalDiggingService {
     private static final Map<UUID, Session> SESSIONS = new HashMap<>();
 
     private CrossPortalDiggingService() {
+    }
+
+    /**
+     * 诊断日志的唯一出口：只有 {@link #DEBUG} 打开时才真正写 info。
+     *
+     * <p>用系统属性而不是 {@code LOGGER.debug}：日志级别归玩家的日志配置管，排查时常常被别的模组
+     * 一起淹没；这里要的是"开关一开就只看跨门挖掘这一条链路"。参数是 {@code Object...} 而非
+     * 预先拼接的字符串——开关关着时不做字符串拼接，只在参数数组上有一点可忽略的分配。
+     */
+    private static void debug(String format, Object... args) {
+        if (DEBUG) {
+            AeroPortals.LOGGER.info(format, args);
+        }
     }
 
     /** 网络包入口：按阶段分派。任何校验失败都静默丢弃，绝不向网络线程抛异常。 */
@@ -158,9 +191,17 @@ public final class CrossPortalDiggingService {
             clearCracks(player, previous);
         }
         BlockPos pos = payload.pos().immutable();
-        int breakTicks = estimateBreakTicks(target.getBlockState(pos), player, target, pos);
+        // 创造模式没有"进度"这回事：ServerPlayerGameMode#destroyBlock 的创造分支是
+        // removeBlock(pos, state, false); return true;（:263-265），与破坏进度完全无关；
+        // 而 BlockBehaviour#getDestroyProgress / Player#getDigSpeed 里都没有 isCreative 分支，
+        // 照搬公式会算出"石头徒手 150 tick"这种生存值——创造玩家隔门挖一下要等 7.5 秒，
+        // 裂纹还会一格一格爬。这里直接记 1：裂纹一帧满段，FINISH 立刻可结算。
+        int breakTicks = player.isCreative() ? 1 : estimateBreakTicks(target.getBlockState(pos), player, target, pos);
         SESSIONS.put(player.getUUID(), new Session(pos, target.dimension(), payload.portalId(),
                 payload.sequence(), player.server.getTickCount(), breakTicks));
+        debug("{} cross-portal START accepted: player={} pos={} dim={} breakTicks={} creative={} seq={}",
+                AeroPortals.MODID, player.getUUID(), pos, target.dimension().location(), breakTicks,
+                player.isCreative(), payload.sequence());
     }
 
     /**
@@ -179,12 +220,16 @@ public final class CrossPortalDiggingService {
             // 门在挖掘途中被拆掉、或玩家已经换了维度：会话立刻失效，否则会对着不存在的门继续裂方块
             SESSIONS.remove(player.getUUID());
             clearCracks(player, session);
+            debug("{} cross-portal PROGRESS dropped: link-gone player={} pos={}",
+                    AeroPortals.MODID, player.getUUID(), session.pos());
             return;
         }
         ServerLevel level = player.server.getLevel(session.dimension());
         if (level == null) {
             // 维度卸载（存档被换掉/维度消失）时静默收摊，否则每次 PROGRESS 都白跑一趟
             SESSIONS.remove(player.getUUID());
+            debug("{} cross-portal PROGRESS dropped: dimension-unloaded player={} dim={}",
+                    AeroPortals.MODID, player.getUUID(), session.dimension().location());
             return;
         }
         long elapsed = player.server.getTickCount() - session.startedTick();
@@ -202,69 +247,124 @@ public final class CrossPortalDiggingService {
     }
 
     /**
-     * FINISH：会话匹配 → 收回裂纹 → <b>重新完整校验</b> → 交给原版破坏逻辑。
+     * FINISH：会话匹配 → 时间闸 → 收回裂纹 → <b>重新完整校验</b> → 交给原版破坏逻辑。
      *
-     * <p>会话先出表、裂纹先收回：即使后面的校验失败或破坏抛异常，玩家也不会被卡在
+     * <h2>为什么时间闸没过时要"拒绝但保留会话"</h2>
+     * <p>客户端发完 FINISH 就会 {@code clear()} 本地进度，但它在 {@code breakTicks + 40} 的窗口内
+     * <b>每 4 tick 重发一次 FINISH</b>。所以"保留会话 + 接受重发"这条组合才能收敛：这一发没过闸，
+     * 下一发自然就过了。反过来，若在这里把会话删掉，所有重发都会落进 no-session 分支——
+     * 两端 {@code breakTicks} 只要差 1 tick 以上（网络延迟、{@code onGround} 抖动），方块就永远不碎，
+     * 这正是"门对面挖了半天没反应"的根因。会话真正出表的时机只有"闸过之后"
+     * （以及 {@link #onPlayerRemoved} / {@link #abort} 这两条清理路径）。
+     *
+     * <p>闸一过就先出表、先收裂纹：即使后面的重校验失败或破坏抛异常，玩家也不会被卡在
      * "有一条永远结束不了的会话"的状态里（那种状态下新的 START 会被旧会话顶掉，表现为挖不动）。
      */
     private static void finish(ServerPlayer player, CrossPortalDigPayload payload) {
         Session session = SESSIONS.get(player.getUUID());
-        if (session == null || !session.accepts(payload.pos(), payload.sequence())) {
+        if (session == null) {
+            debug("{} cross-portal FINISH ignored: no-session player={} pos={} seq={}",
+                    AeroPortals.MODID, player.getUUID(), payload.pos(), payload.sequence());
+            return;
+        }
+        if (!session.accepts(payload.pos(), payload.sequence())) {
+            // 与 no-session 分开：会话还在、但这一发是旧目标的迟到包（换了方块挖/网络乱序）
+            debug("{} cross-portal FINISH ignored: stale-session player={} claimed={} "
+                            + "sessionPos={} seq={} sessionSeq={}",
+                    AeroPortals.MODID, player.getUUID(), payload.pos(), session.pos(), payload.sequence(),
+                    session.sequence());
             return;
         }
         // 时间闸：START 时算好的 breakTicks 必须真的过完才能结算。
         // 少了它，客户端估算错误（例如用本地维度取方块状态，对侧是空气 ⇒ 1 tick）
-        // 或直接改包都能把黑曜石瞬破——距离校验管不到「挖了多久」。
-        // 留 1 tick 容差：客户端是在 `elapsed >= breakTicks` 的那一刻发包的，
-        // 网络与 tick 对齐差一拍不该让合法挖掘失败；而 breakTicks=1（创造模式）时
-        // elapsed=0 仍然通过，不会把瞬破的创造模式误杀。
+        // 或直接改包都能把黑曜石瞬破——距离校验管不到"挖了多久"。
+        // 容差见 TIME_GATE_TOLERANCE_TICKS：两端 getDestroyProgress 的输入并不一致，
+        // 差几 tick 是常态，不该判失败。
         long elapsed = player.server.getTickCount() - session.startedTick();
-        if (elapsed + 1 < session.breakTicks()) {
-            // 会话**不**清掉：客户端下一 tick 还会发 FINISH，让它自然过闸。
+        // 创造模式原版就是一击即碎（ServerPlayerGameMode:263-265 直接 removeBlock 并 return true），
+        // 对它做时间闸只会把创造玩家挡在门外；防瞬破针对的是生存模式的方块硬度。
+        if (!player.isCreative() && elapsed + TIME_GATE_TOLERANCE_TICKS < session.breakTicks()) {
+            // 会话**不**清掉：客户端在 breakTicks+40 内每 4 tick 重发 FINISH，让它自然过闸。
+            debug("{} cross-portal FINISH deferred by time-gate: player={} pos={} elapsed={} breakTicks={}",
+                    AeroPortals.MODID, player.getUUID(), session.pos(), elapsed, session.breakTicks());
             return;
         }
-        SESSIONS.remove(player.getUUID());
-        clearCracks(player, session);
         // START 之后玩家可能已经转身、走远、切维度，或者门被拆掉/重新配对：
         // 只有在这里再验一遍，才能保证"真正挖穿的那一刻"仍然满足穿门视线与距离预算。
+        //
+        // <p><b>会话必须留到重校验通过之后才出表。</b>先出表再校验，一旦这次校验失败
+        // （准星这一 tick 恰好偏了一格、出口侧 clip 命中别的方块、isLoaded 抖动），
+        // 客户端剩下的每一次 FINISH 重发都会落进 no-session 分支，本次挖掘彻底作废、
+        // 只能重新起手——这跟"时间闸把会话删掉"是同一类故障，只是换了道门。
+        // 校验失败时保留会话，让重发在下一 tick 自然重试；真正出表的时机是
+        // 「重校验通过」或「方块已经是空气（别人挖了/被顶替）」。
         ServerLevel target = validate(player, payload);
         if (target == null) {
+            debug("{} cross-portal FINISH deferred by validate-null: player={} pos={}",
+                    AeroPortals.MODID, player.getUUID(), session.pos());
             return;
         }
         BlockPos pos = session.pos();
         if (target.getBlockState(pos).isAir()) {
+            SESSIONS.remove(player.getUUID());
+            clearCracks(player, session);
+            debug("{} cross-portal FINISH dropped: already-air player={} pos={} dim={}",
+                    AeroPortals.MODID, player.getUUID(), pos, target.dimension().location());
+            return;
+        }
+        SESSIONS.remove(player.getUUID());
+        clearCracks(player, session);
+        if (player.gameMode == null) {
+            // 没有 gameMode 就没有任何合法的破坏入口（下面换 level 的前提也是它存在）。
+            // 会话已在上方出表，这里直接收摊，不留半条会话。
+            debug("{} cross-portal FINISH dropped: no-gameMode player={} pos={}",
+                    AeroPortals.MODID, player.getUUID(), pos);
             return;
         }
         boolean destroyed = false;
         try {
-            if (player.gameMode != null) {
-                // **必须临时把 gameMode 的 level 切到目标维度**：
-                // ServerPlayerGameMode#destroyBlock 作用在它自己持有的 `level` 上，而那个字段
-                // 始终等于玩家所在维度。跨维度挖掘时若直接调用，挖掉的是**源维度同一坐标**的方块
-                // （撞上主世界门框还会级联删门），目标维度的方块反而不碎——而且该方法照样返回 true，
-                // 连下面的兜底都不会触发。表现为「门对面的石头没动，自己脚下的地板没了」。
-                // 换 level 而不是改用 Level#destroyBlock：后者用空工具结算掉落，
-                // 隔着门挖石头会一块都不掉，且拿不到工具耐久与统计。
-                ServerLevel previous = player.serverLevel();
-                player.gameMode.setLevel(target);
-                try {
-                    destroyed = player.gameMode.destroyBlock(pos);
-                } finally {
-                    player.gameMode.setLevel(previous);
-                }
+            // **必须临时把 gameMode 的 level 切到目标维度**：
+            // ServerPlayerGameMode#destroyBlock 作用在它自己持有的 `level` 上，而那个字段
+            // 始终等于玩家所在维度。跨维度挖掘时若直接调用，挖掉的是**源维度同一坐标**的方块
+            // （撞上主世界门框还会级联删门），目标维度的方块反而不碎——而且该方法照样返回 true，
+            // 连下面的兜底都不会触发。表现为「门对面的石头没动，自己脚下的地板没了」。
+            // 换 level 而不是改用 Level#destroyBlock：后者用空工具结算掉落，
+            // 隔着门挖石头会一块都不掉，且拿不到工具耐久与统计。
+            //
+            // 目标维度就是玩家当前维度时也照走一遍 setLevel：让"跨维度/同维度"只有一条路径，
+            // 少一个分支就少一处可能漏还原的地方（还原读的是玩家真实所在维度，见 finally）。
+            player.gameMode.setLevel(target);
+            try {
+                destroyed = player.gameMode.destroyBlock(pos);
+            } finally {
+                // **现场重读**，不用 setLevel 之前缓存的 previous：destroyBlock 内部若真的导致玩家
+                // 换维度（ServerPlayer#setServerLevel:1947-1949 会同时改 player.level 与
+                // gameMode.level），拿陈旧值还原会把 gameMode.level 覆盖回旧维度，
+                // 之后原版挖掘就作用在错的维度上。
+                player.gameMode.setLevel(player.serverLevel());
             }
         } catch (RuntimeException failure) {
             AeroPortals.LOGGER.warn("{} cross-portal destroy threw at {} in {}: {}",
                     AeroPortals.MODID, pos, target.dimension().location(), failure.toString());
         }
-        if (!destroyed) {
+        if (destroyed) {
+            AeroPortals.LOGGER.debug("{} cross-portal destroy ok at {} in {}",
+                    AeroPortals.MODID, pos, target.dimension().location());
+            debug("{} cross-portal destroy ok: player={} pos={} dim={} elapsed={} breakTicks={}",
+                    AeroPortals.MODID, player.getUUID(), pos, target.dimension().location(),
+                    elapsed, session.breakTicks());
+        } else {
             // **不做强制兜底**。`destroyBlock` 返回 false 的真实来源几乎只有
             // `CommonHooks.fireBlockBreak` 被取消（领地/保护模组明确拒绝），
             // 或方块本身不可破坏（基岩、GameMasterBlock、blockActionRestricted）。
             // 这些情况下再用 `target.destroyBlock(pos, false)` 强拆，等于把保护静默绕过，
             // 而且没有掉落、没有日志——比「什么都没发生」危险得多。
-            AeroPortals.LOGGER.debug("{} cross-portal destroy refused at {} in {}",
-                    AeroPortals.MODID, pos, target.dimension().location());
+            // 这里补上 breakTicks/elapsed：实机上"挖了很久却不碎"必须先分清是闸算错还是保护拒绝。
+            AeroPortals.LOGGER.debug("{} cross-portal destroy refused at {} in {} (breakTicks={}, elapsed={})",
+                    AeroPortals.MODID, pos, target.dimension().location(), session.breakTicks(), elapsed);
+            debug("{} cross-portal FINISH dropped: destroy-refused player={} pos={} dim={} elapsed={} breakTicks={}",
+                    AeroPortals.MODID, player.getUUID(), pos, target.dimension().location(), elapsed,
+                    session.breakTicks());
         }
     }
 
@@ -273,14 +373,22 @@ public final class CrossPortalDiggingService {
      *
      * <p>返回 {@link ServerLevel} 而不是 {@code boolean}：调用方几乎总要在同一个维度上
      * 立刻取方块状态或执行破坏，重复 {@code getLevel} 只会多一处可能不一致的入口。
+     *
+     * <p>每个 {@code return null} 都带一个短 reason 标识，且只在 {@link #DEBUG} 打开时落 info：
+     * 实机排查"隔门挖不动"时，第一件事就是分清是"会话根本没登记"还是"登记了但重校验挂了"。
+     * 判定语义与 reason 无关——加日志不改任何一条分支的通过/拒绝条件。
      */
     private static ServerLevel validate(ServerPlayer player, CrossPortalDigPayload payload) {
         PortalLinkManager links = AeroPortals.links();
         if (links == null || payload.portalId() == null) {
+            debug("{} cross-portal validate rejected: no-link-manager player={} linkId={}",
+                    AeroPortals.MODID, player.getUUID(), payload.portalId());
             return null;
         }
         Optional<PortalLink> maybe = links.get(payload.portalId());
         if (maybe.isEmpty()) {
+            debug("{} cross-portal validate rejected: link-not-found player={} linkId={}",
+                    AeroPortals.MODID, player.getUUID(), payload.portalId());
             return null;
         }
         PortalLink link = maybe.get();
@@ -288,26 +396,40 @@ public final class CrossPortalDiggingService {
         ResourceKey<Level> srcDim = fromSideA ? link.dimA() : link.dimB();
         ResourceKey<Level> dstDim = fromSideA ? link.dimB() : link.dimA();
         if (srcDim == null || dstDim == null) {
+            debug("{} cross-portal validate rejected: link-dimension-missing player={} linkId={} fromSideA={}",
+                    AeroPortals.MODID, player.getUUID(), payload.portalId(), fromSideA);
             return null;
         }
         // 玩家必须站在"上报的那一侧"：否则 A 侧的人可以声称自己在 B 侧，绕开视线与距离
         if (!player.level().dimension().equals(srcDim)) {
+            debug("{} cross-portal validate rejected: wrong-side player={} here={} expected={}",
+                    AeroPortals.MODID, player.getUUID(), player.level().dimension().location(),
+                    srcDim.location());
             return null;
         }
         ServerLevel target = player.server.getLevel(dstDim);
         if (target == null) {
+            debug("{} cross-portal validate rejected: target-dimension-unloaded player={} dim={}",
+                    AeroPortals.MODID, player.getUUID(), dstDim.location());
             return null;
         }
         BlockPos pos = payload.pos();
         if (!target.isLoaded(pos)) {
+            debug("{} cross-portal validate rejected: chunk-not-loaded player={} pos={} dim={}",
+                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location());
             return null;
         }
         BlockState state = target.getBlockState(pos);
         if (state.isAir()) {
+            debug("{} cross-portal validate rejected: already-air player={} pos={} dim={}",
+                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location());
             return null;
         }
         // 硬度为负 = 原版认定不可破坏（基岩/屏障/传送门方块），连会话都不该开
-        if (!(state.getDestroySpeed(target, pos) >= 0.0F)) {
+        float destroySpeed = state.getDestroySpeed(target, pos);
+        if (!(destroySpeed >= 0.0F)) {
+            debug("{} cross-portal validate rejected: indestructible player={} pos={} dim={} speed={}",
+                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location(), destroySpeed);
             return null;
         }
         PortalGeometry srcGeometry;
@@ -319,6 +441,8 @@ public final class CrossPortalDiggingService {
             dstGeometry = fromSideA ? b : a;
         } catch (RuntimeException broken) {
             // 子层级姿态缺失/坏存档时 resolve 会抛：这时门几何是未知的，宁可什么都不做
+            debug("{} cross-portal validate rejected: geometry-broken player={} linkId={} error={}",
+                    AeroPortals.MODID, player.getUUID(), payload.portalId(), broken.toString());
             return null;
         }
         Vector3d eye = toVector(player.getEyePosition());
@@ -329,16 +453,22 @@ public final class CrossPortalDiggingService {
         Optional<CrossPortalRay.Hit> maybeHit = CrossPortalRay.find(link, fromSideA, srcGeometry, dstGeometry,
                 eye, look, reach);
         if (maybeHit.isEmpty()) {
+            debug("{} cross-portal validate rejected: ray-miss player={} pos={} reach={}",
+                    AeroPortals.MODID, player.getUUID(), pos, reach);
             return null;
         }
         CrossPortalRay.Hit hit = maybeHit.get();
         if (hit.entryPoint() == null || hit.exitPoint() == null || hit.exitDirection() == null) {
+            debug("{} cross-portal validate rejected: ray-degenerate player={} pos={}",
+                    AeroPortals.MODID, player.getUUID(), pos);
             return null;
         }
         Vector3d center = new Vector3d(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
         CrossPortalReach.Budget budget = CrossPortalReach.evaluate(eye, hit.entryPoint(), hit.exitPoint(),
                 center, reach);
         if (!budget.ok()) {
+            debug("{} cross-portal validate rejected: reach-exceeded player={} pos={} reach={}",
+                    AeroPortals.MODID, player.getUUID(), pos, reach);
             return null;
         }
         // 出口侧再用一次原版方块射线：上报的坐标必须正好是这条射线打中的那一格。
@@ -348,6 +478,8 @@ public final class CrossPortalDiggingService {
         BlockHitResult clip = target.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE,
                 ClipContext.Fluid.NONE, player));
         if (clip.getType() != HitResult.Type.BLOCK || !clip.getBlockPos().equals(pos)) {
+            debug("{} cross-portal validate rejected: ray-target-mismatch player={} claimed={} hit={}",
+                    AeroPortals.MODID, player.getUUID(), pos, clip.getBlockPos());
             return null;
         }
         return target;
@@ -372,6 +504,14 @@ public final class CrossPortalDiggingService {
      * 它已经把工具、效率附魔、水下/空中惩罚都算进去了，比另写一套 {@code getDestroySpeed} 公式更贴近
      * 玩家看到的实际手感。夹到 [{@code 1}, {@code 200}]：进度为 0 的方块（徒手挖不动的）也要给一个
      * 有限值，否则裂纹会立刻满段。
+     *
+     * <p><b>为什么这个数只能当下限参考、时间闸必须留容差</b>：这里喂给
+     * {@code getDestroyProgress(player, level, pos)} 的是<b>真实的 {@link ServerLevel}</b>，而客户端算同一个
+     * 进度时读的是出口侧的 {@code RemoteBlockView}（只有服务端下发的方块状态快照）。{@code Player#getDigSpeed}
+     * 里那条 {@code !onGround() ? /5 : 1} 的惩罚尤其敏感——玩家站在门边挖对面，两端的 {@code onGround}
+     * 判定与工具属性同步时机都可能差几 tick，于是两端对同一段挖掘算出的 tick 数天然不同。
+     * 所以 {@link #finish} 的时间闸必须给 {@link #TIME_GATE_TOLERANCE_TICKS} 的容差；
+     * 公式本身不改（改公式只会让两端的估算偏离得更远）。
      */
     private static int estimateBreakTicks(BlockState state, ServerPlayer player, ServerLevel level, BlockPos pos) {
         float progress = state.getDestroyProgress(player, level, pos);

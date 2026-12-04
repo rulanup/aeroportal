@@ -24,19 +24,34 @@ import org.joml.Matrix4f;
 import org.joml.Vector3d;
 
 /**
- * 穿门准星指向远端方块时，在<b>源世界</b>对应位置画一圈原版风格的黑色选框。
+ * 穿门准星指向远端方块时，在<b>源世界</b>对应位置画一圈原版风格的黑色选框，
+ * 并在挖掘进行中叠一层原版的破坏裂纹。
  *
  * <h2>为什么必须画在源世界，而不是远端世界</h2>
  * <p>门内画面是离屏 FBO 重入渲染出来的"贴图"，真正的几何仍在出口侧。若把选框画在出口侧，
  * 它要么落在离屏通道里（被门面深度/裁剪吃掉），要么要参与一次虚拟相机变换——两种做法都会
  * 让选框与门内看到的方块错开几像素。这里改成把方块形状经 {@link PortalTransform#mapPosition}
  * <b>反向映射回源世界</b>（与跨维度地形渲染 {@code RemoteTerrainMath} 同一条数学），
- * 于是选框就是一个普通的世界空间线框，跟着门一起动。
+ * 于是选框就是一个普通的世界空间线框，跟着门一起动。裂纹覆层同理。
  *
  * <h2>为什么必须临时关深度测试</h2>
  * <p>门面（或门面后绘制的半透明层）已经写了深度缓冲，而镜像回来的方块轮廓按定义落在门面
  * <b>之后</b>——深度测试一开，这些线段会被门面片元整条丢弃，表现为"准星对了但没有框"。
  * 关掉深度后轮廓恒可见；代价是它不会被门框正确遮挡，而这是原版选框本身就不做的取舍。
+ *
+ * <h2>为什么裂纹<b>先</b>画、选框<b>后</b>画</h2>
+ * <p>两者对深度测试的要求正好相反：裂纹是<b>带纹理的方块面片</b>，必须参与深度测试，否则它会
+ * 穿透门框、穿透挡在前面的方块，看上去像贴在屏幕上的贴纸；选框是<b>线框</b>，必须关掉深度测试
+ * （理由见上一节）。把裂纹放在前面，{@code disableDepthTest()} 就只需要包住选框那一小段，
+ * 且"关-恢复"成对出现在同一个方法里，不会出现"某条提前 return 把深度测试留在关闭状态"
+ * 的隐患——那会让同一帧之后的所有渲染（包括别的模组的 HUD/世界层）都不做深度判定。
+ * 这个顺序也与原版一致：原版的裂纹是区块渲染阶段画在方块上的，选框在其后由
+ * {@code LevelRenderer#renderHitOutline} 补上。
+ *
+ * <h2>两段各自 try/catch</h2>
+ * <p>裂纹是纯视觉层，选框则是"准星到底指着哪一格"的反馈，任何一段抛异常都不该把另一段吞掉。
+ * 裂纹失败只让这一帧少一层纹理（因此<b>不</b>作废拾取缓存——那会让下一 tick 目标消失、
+ * 正在进行的挖掘会话立刻 ABORT，代价远大于少画一层裂纹）；选框失败才作废缓存。
  *
  * <p>优先级 {@link EventPriority#LOWEST}：让其它 {@code RenderLevelStageEvent} 监听者先把各自
  * 的批次画完，避免我们在 {@code endBatch} 之后还有人往同一个 buffer 里写。
@@ -46,6 +61,15 @@ public final class CrossPortalHighlightRenderer {
 
     /** 原版选框色（{@code LevelRenderer.renderHitOutline} 的 {@code 0.0F, 0.0F, 0.0F, 0.4F}）。 */
     private static final float[] OUTLINE_COLOR = {0.0F, 0.0F, 0.0F, 0.4F};
+
+    /**
+     * 裂纹阶段的上界（含）。
+     *
+     * <p>{@code ModelBakery.DESTROY_TYPES} 是 10 项列表，合法下标 0..9，越界会直接
+     * {@link IndexOutOfBoundsException}；而 {@link CrossPortalDigging#progressPercent()} 的
+     * 读数区间是 0..10（10 = 已到 FINISH 判定线）。两者差 1，且 10 会溢出成 10 项列表的第 11 项。
+     */
+    private static final int MAX_BREAK_STAGE = 9;
 
     /** 盒子的 12 条边；角点索引按位解释（bit0 = x，bit1 = y，bit2 = z）。 */
     private static final int[][] EDGES = {
@@ -84,7 +108,54 @@ public final class CrossPortalHighlightRenderer {
         Vec3 cameraPos = camera.getPosition();
         MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
         pose.pushPose();
-        pose.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
+        try {
+            pose.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
+            // 顺序不可交换：裂纹要深度测试，选框要关深度测试（见类注释）。
+            renderBreaking(pose, target);
+            renderOutline(pose, target, buffers);
+        } finally {
+            pose.popPose();
+        }
+    }
+
+    /**
+     * 画挖掘裂纹覆层（{@link CrossPortalBreakOverlay} 负责实际的贴图面片）。
+     *
+     * <p>阶段换算：{@link CrossPortalDigging#progressPercent()} 是 0..10，裂纹纹理是 0..9，
+     * 所以先减 1 再显式夹到 {@code [0, 9]}。夹取而不是直接减：进度读数在"刚 FINISH 但
+     * 会话尚未清账"的窗口里可能读到 10，减 1 得 9 尚在界内，但一旦将来进度口径变成
+     * 0..11 或 0..100，未夹取的写法就会直接越界崩渲染线程。
+     */
+    private static void renderBreaking(PoseStack pose, CrossPortalPick.Target target) {
+        int progress = CrossPortalDigging.progressPercent();
+        if (!CrossPortalDigging.isActive() || progress <= 0) {
+            // progress <= 0 = 还没挖动（第一 tick）。原版这个阶段也什么都不画，
+            // 画 stage 0 会凭空给方块贴一层"已经挖了一下"的裂纹。
+            return;
+        }
+        int stage = Math.min(MAX_BREAK_STAGE, Math.max(0, progress - 1));
+        try {
+            // 裂纹是面片，必须在深度测试开启的默认状态下画；上一帧若有人留下关闭状态，
+            // 这里先纠正回来（与下面的 finally 成对，保证退出时仍是"开启"）。
+            RenderSystem.enableDepthTest();
+            CrossPortalBreakOverlay.render(pose, target, stage);
+        } catch (RuntimeException broken) {
+            // 渲染期异常绝不能冒回 LevelRenderer：一帧抛出去就是整块画面黑掉。
+            // 这里刻意**不**作废拾取缓存：裂纹只是视觉层，而 invalidate 会让下一 tick
+            // 目标变空、正在进行的挖掘会话被 ABORT 掉，代价远大于少画一层裂纹。
+        } finally {
+            RenderSystem.enableDepthTest();
+        }
+    }
+
+    /**
+     * 画黑色选框线框。
+     *
+     * <p>{@code disableDepthTest()} 只包在这一段里：{@code finally} 保证无论中途是否
+     * 提前 return / 抛异常，深度测试都会回到默认的"开启"，不给同一帧后面的渲染留下脏状态。
+     */
+    private static void renderOutline(PoseStack pose, CrossPortalPick.Target target,
+                                      MultiBufferSource.BufferSource buffers) {
         try {
             RenderSystem.disableDepthTest();
             // 形状要按<b>远端</b>视图取：本地 Level 里那一格可能是空气或另一块方块，
@@ -105,7 +176,6 @@ public final class CrossPortalHighlightRenderer {
             CrossPortalPick.invalidate();
         } finally {
             RenderSystem.enableDepthTest();
-            pose.popPose();
             buffers.endBatch(RenderType.lines());
         }
     }

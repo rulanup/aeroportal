@@ -7,7 +7,10 @@ import com.aeroportal.portal.CrossPortalReach;
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalLinkManager;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceKey;
@@ -70,12 +73,58 @@ import org.joml.Vector3d;
  * {@code ServerPlayer#tick} 会在下一 tick 直接关掉菜单。见
  * {@link CrossPortalContainerSession}。
  *
+ * <h2>为什么放置要有一道幂等闸</h2>
+ * <p>客户端一次短促点击可能在同一个 tick 里连发两个放置包：原版 {@code Minecraft#handleKeybinds}
+ * 在按下的那一 tick 会从 {@code while (keyUse.consumeClick())} 与
+ * {@code keyUse.isDown() && rightClickDelay == 0} 两条路径各调一次 {@code startUseItem}，
+ * 原版靠刚置的 {@code rightClickDelay = 4} 挡掉第二条。第一个包落地后目标格已经实心，
+ * 第二个包到达时 {@link net.minecraft.world.item.context.BlockPlaceContext} 构造期算出的
+ * {@code replaceClicked} 为 {@code false}，{@code getClickedPos()} 于是变成 {@code pos.relative(face)}，
+ * {@code canPlace()} 为真——<b>它会在相邻格再放一块，看上去就是「一次点击多放一块、还往前一格」</b>。
+ * 本类原有的 {@code targetsPos} 只比对坐标与朝向，射线仍然命中同一格同一面，拦不住这种情况。
+ *
+ * <p>所以放置分支在真正 {@code place} 之前加一道闸：<b>客户端说「往这一格放」，服务端却看到这一格
+ * 已不可替换</b>，说明这个包是过期/重复的，直接丢弃。第二道防线是按 tick 去重
+ * （{@link #PLACE_DEDUPE_TICKS}）：同一玩家在静默期内对同一 {@code (pos, face)} 的第二个包直接丢。
+ * 两道闸都只作用于 {@code payload.place() == true}：开箱子/按按钮/拉拉杆走的是交互分支，行为不变。
+ *
  * <h2>线程模型</h2>
  * <p>只在服务端主线程调用（网络包处理已 enqueue 到主线程）。任何校验失败都<b>静默返回</b>：
  * 这是玩家每 tick 都可能触发的路径，刷日志既没用又会掩盖真正的问题；
  * 只有执行阶段抛出的异常才会记一条 warn，避免某个方块实现把玩家踢下线。
  */
 public final class CrossPortalInteractionService {
+
+    /**
+     * 同一玩家对同一 {@code (pos, face)} 的放置静默期（tick）。
+     *
+     * <p>取 4 与原版 {@code rightClickDelay} 同节奏，也与客户端节流
+     * （{@code CrossPortalInteraction#MIN_SEND_INTERVAL_TICKS}）逐 tick 对齐：
+     * 正常操作里静默期内不可能对同一目标合法地再放一次，出现即是重复。
+     */
+    private static final int PLACE_DEDUPE_TICKS = 4;
+
+    /** {@link #RECENT} 的清理阈值：只有超过它才做一次全表过期扫描，常态下零开销。 */
+    private static final int RECENT_PURGE_THRESHOLD = 64;
+
+    /** 最近一次<b>真的放下了方块</b>的放置：落点 + 命中面 + 发生时的游戏刻。 */
+    private record RecentPlacement(BlockPos pos, Direction face, long tick) {
+    }
+
+    /**
+     * 每个玩家最近一次成功放置（同一玩家只保留一条）。
+     *
+     * <p>只记「真的放下了方块」的，不记「收到过」的：被 {@link #resolve} 拒掉的包（超距、瞄歪、
+     * 区块未加载）与被 {@code canPlace}/碰撞挡回来的失败点击，都必须允许玩家挪一下位置立刻重试，
+     * 否则一次失败的点击会静默吃掉接下来 4 tick 的合法操作。
+     * 键用 UUID 而不是实体 id——跨维度/重生后实体 id 会变，UUID 不会。
+     *
+     * <p>过期条目按 tick 惰性清理（见 {@link #PLACE_DEDUPE_TICKS}），不额外挂 tick 钩子：
+     * 玩家自己的那一条在他下次放置时必然被覆盖，历史玩家的残条由
+     * {@link #purgeExpired} 在表变大时一并扫掉。因此这张表的上限是「历史放置过的玩家数 × 一条记录」，
+     * 而不是「放置次数」。
+     */
+    private static final Map<UUID, RecentPlacement> RECENT = new HashMap<>();
 
     private CrossPortalInteractionService() {
     }
@@ -87,7 +136,8 @@ public final class CrossPortalInteractionService {
     /**
      * 网络包入口。
      *
-     * <p>校验（第 1-7 条）全部通过才执行；任何一条不满足就静默 return。
+     * <p>先过放置去重（第二道防线），再走全部校验（第 1-7 条）；全部通过才执行，
+     * 任何一条不满足就静默 return。
      */
     public static void handle(ServerPlayer player, CrossPortalInteractPayload payload) {
         if (player == null || payload == null) {
@@ -96,11 +146,77 @@ public final class CrossPortalInteractionService {
         if (player.isRemoved() || player.isSpectator()) {
             return;
         }
+        // 第二道防线放在 resolve 之前：去重是纯记忆判断，不必为注定被丢的包再算一遍
+        // 穿门射线与两次 clip（这条路径每 tick 都可能被调到）。
+        if (payload.place() && isDuplicatePlacement(player, payload)) {
+            return;
+        }
         Resolved resolved = resolve(player, payload);
         if (resolved == null) {
             return;
         }
         execute(player, payload, resolved);
+    }
+
+    /**
+     * 这个放置包是否与「刚刚真的放下去的那一块」重复。
+     *
+     * <p>只与<b>成功放下过</b>的那一次比较（见 {@link #RECENT}）：被拒或失败的包必须允许立刻重试。
+     * 静默期外的旧记录一律视为过期并顺手删掉——这样过期清理不必挂 tick 钩子。
+     *
+     * <p>比较键是 {@code (pos, face)} 而不是只看时间：玩家按住右键连续放置时，每放下一块，
+     * 出口射线命中的就是新放的那一块（另一格、另一个面），键自然不同，不会被误杀。
+     */
+    private static boolean isDuplicatePlacement(ServerPlayer player, CrossPortalInteractPayload payload) {
+        UUID id = player.getUUID();
+        RecentPlacement previous = RECENT.get(id);
+        if (previous == null) {
+            return false;
+        }
+        long now = player.level().getGameTime();
+        // 边界必须用 >= 而不是 >：客户端节流与 rightClickDelay 恰好都是 4 tick 一拍，
+        // 延迟稳定时 delta 正好等于 PLACE_DEDUPE_TICKS；用 > 会让「合法的下一次放置」被判成重放，
+        // 表现为雪层叠加这类同格可重复放置约一半被吞。
+        // delta < 0（换世界后 gameTime 回退）同样视为过期，否则旧记录会永久拦住新世界的首次放置。
+        long delta = now - previous.tick();
+        if (delta < 0L || delta >= PLACE_DEDUPE_TICKS) {
+            RECENT.remove(id);
+            return false;
+        }
+        if (!previous.pos().equals(payload.pos()) || previous.face() != payload.face()) {
+            return false;
+        }
+        AeroPortals.LOGGER.debug(
+                "{} cross-portal place deduped: player={} pos={} face={} tick={} (previous tick={})",
+                AeroPortals.MODID, id, payload.pos(), payload.face(), now, previous.tick());
+        return true;
+    }
+
+    /**
+     * 记下「刚刚真的放下了一块」，供 {@link #isDuplicatePlacement} 在随后几 tick 内识别重放包。
+     *
+     * <p>时机是 {@code place} 成功之后，而不是收包那一刻、也不是即将调用的那一刻：
+     * 那两种记法都会让一次被拒/失败的点击把接下来 4 tick 的合法重试一起吃掉
+     * （{@code CrossPortalInteractionGameTest#rejectsPlacementBeyondReach} 的对照组
+     * 就是「同一份 payload 连发两次、第一次超距被拒、第二次必须成功」，记早了它会红）。
+     */
+    private static void rememberPlacement(ServerPlayer player, CrossPortalInteractPayload payload) {
+        long now = player.level().getGameTime();
+        purgeExpired(now);
+        RECENT.put(player.getUUID(), new RecentPlacement(payload.pos(), payload.face(), now));
+    }
+
+    /**
+     * 清掉已经过期的记录。
+     *
+     * <p>只有表变大时才扫一遍：常态下每个在线玩家一条，扫描没有意义；而离服玩家的残条
+     * 会一直留在表里，没有这一步就成了「历史玩家数」规模的泄漏。
+     */
+    private static void purgeExpired(long now) {
+        if (RECENT.size() < RECENT_PURGE_THRESHOLD) {
+            return;
+        }
+        RECENT.values().removeIf(entry -> now - entry.tick() > PLACE_DEDUPE_TICKS);
     }
 
     /**
@@ -217,9 +333,37 @@ public final class CrossPortalInteractionService {
         int beforeMenu = player.containerMenu.containerId;
         boolean acted;
         try {
-            acted = payload.place()
-                    ? place(target, player, hand, stack, hitResult, resolved.hit().exitDirection())
-                    : interact(target, player, hand, stack, hitResult, resolved.hit().exitDirection());
+            if (payload.place()) {
+                // 上下文必须在这里建：幂等闸要读的 replaceClicked 就是构造期算出来的那一个，
+                // 而下面 place(...) 用的也正是同一份上下文（真实落点与朝向都取自它）。
+                CrossPortalPlaceContext context = new CrossPortalPlaceContext(target, player, hand, stack,
+                        hitResult, resolved.hit().exitDirection());
+                // 幂等闸：客户端以为「往这一格放」，服务端却看到这一格**已经被实心方块占住** ——
+                // 这个包是过期/重复的（第一次放置已经落下去了）。放行会让 BlockItem#place 顺延到
+                // pos.relative(face)，表现为「一次点击多放一块、还往前一格」。
+                //
+                // 判据刻意用 canOcclude() 而不是只判 replacingClickedOnBlock()：后者对
+                // .noOcclusion() 的方块（玻璃板、铁栏杆、锁链、梯子、活板门、灯笼、炼药锅等）也返回 false，
+                // 而「贴着玻璃板的面放一块」在原版是合法且常用的——那样收窄会把正常玩法一起挡掉。
+                // 真正要挡的只有「这一格已经站着一个实心方块」，那时相邻格落块才是 bug。
+                // 空手不判：那时 place 本来就什么都不做，记一条「被丢弃」只会污染日志。
+                if (!stack.isEmpty() && !context.replacingClickedOnBlock()
+                        && target.getBlockState(pos).canOcclude()) {
+                    AeroPortals.LOGGER.debug(
+                            "{} cross-portal place dropped: player={} pos={} face={} tick={} (target no longer replaceable)",
+                            AeroPortals.MODID, player.getUUID(), pos, payload.face(), target.getGameTime());
+                    return;
+                }
+                boolean placed = place(target, player, stack, context);
+                if (placed) {
+                    // 只记「真的放下去了」的那一次：被 canPlace / 碰撞 / 附着条件挡回来的失败点击
+                    // （火把贴不住、花种在石头上）必须允许玩家立刻重试同一格同一面。
+                    rememberPlacement(player, payload);
+                }
+                acted = placed;
+            } else {
+                acted = interact(target, player, hand, stack, hitResult, resolved.hit().exitDirection());
+            }
         } catch (RuntimeException failure) {
             AeroPortals.LOGGER.warn("{} cross-portal interaction failed at {} in {}: {}",
                     AeroPortals.MODID, pos, target.dimension().location(), failure.toString());
@@ -247,19 +391,25 @@ public final class CrossPortalInteractionService {
      * 重新包成一个普通 {@link BlockPlaceContext}，{@link CrossPortalPlaceContext} 的朝向覆写
      * 会在那一瞬间全部丢失（类注释里有详细说明）。
      *
+     * <p>落点必须问上下文（{@link CrossPortalPlaceContext#getClickedPos()}），不能问命中坐标：
+     * 命中坐标永远是被点的那一格，而 {@code replaceClicked} 为 {@code false} 时上下文给出的落点是
+     * {@code pos.relative(face)}。用命中坐标做 before/after 比较，真实落点那次变化就比不出来，
+     * {@code sendBlockUpdated} 也不会发，表现为「门内画面里那一格没变」。
+     * 上下文由调用方建好传进来，是为了让幂等闸与真正的 {@code place} 读同一份 {@code replaceClicked}。
+     *
      * @return 是否真的做了事（决定要不要挥手）
      */
-    private static boolean place(ServerLevel level, ServerPlayer player, InteractionHand hand, ItemStack stack,
-                                 BlockHitResult hitResult, Vector3d rotatedLook) {
+    private static boolean place(ServerLevel level, ServerPlayer player, ItemStack stack,
+                                 CrossPortalPlaceContext context) {
         if (stack.isEmpty()) {
             return false;
         }
-        BlockPos pos = hitResult.getBlockPos();
+        BlockPos pos = context.getClickedPos();
         BlockState before = level.getBlockState(pos);
         // 创造模式下原版会先记下数量再复原（ServerPlayerGameMode#useItemOn 的做法）：
         // 不复原的话，隔着门放方块会真的消耗掉物品，而创造背包不会自动补回来。
         int creativeCount = player.isCreative() ? stack.getCount() : -1;
-        InteractionResult result = useOnBlock(level, player, hand, stack, hitResult, rotatedLook);
+        InteractionResult result = useOnBlock(context, stack);
         if (creativeCount >= 0) {
             stack.setCount(creativeCount);
         }
@@ -287,19 +437,27 @@ public final class CrossPortalInteractionService {
      * {@code onPlaceItemIntoWorld}，正常路径已经覆盖；这一行只防"某个实现只覆写了 Item 侧"。
      * {@code PASS} 的语义是"什么都没发生"，重复调用不会产生副作用。
      */
-    private static InteractionResult useOnBlock(ServerLevel level, ServerPlayer player, InteractionHand hand,
-                                                ItemStack stack, BlockHitResult hitResult, Vector3d rotatedLook) {
-        CrossPortalPlaceContext context =
-                new CrossPortalPlaceContext(level, player, hand, stack, hitResult, rotatedLook);
-        Item item = stack.getItem();
-        if (item instanceof BlockItem blockItem) {
-            return blockItem.place(context);
+    private static InteractionResult useOnBlock(CrossPortalPlaceContext context, ItemStack stack) {
+        // 创造模式的数量复原必须放在**这里**而不是只放在放置分支：交互分支的第 4 步也会走到
+        // BlockItem#place（隔着门点「已有方块的表面」时 place=false，但 useOn 照样会把方块放出去），
+        // 不复原的话创造背包会真少一块（原版 ServerPlayerGameMode#useItemOn 在整段外面统一复原）。
+        ServerPlayer player = context.getPlayer() instanceof ServerPlayer serverPlayer ? serverPlayer : null;
+        int creativeCount = player != null && player.isCreative() ? stack.getCount() : -1;
+        try {
+            Item item = stack.getItem();
+            if (item instanceof BlockItem blockItem) {
+                return blockItem.place(context);
+            }
+            InteractionResult result = stack.useOn(context);
+            if (result == InteractionResult.PASS) {
+                result = item.useOn(context);
+            }
+            return result;
+        } finally {
+            if (creativeCount >= 0) {
+                stack.setCount(creativeCount);
+            }
         }
-        InteractionResult result = stack.useOn(context);
-        if (result == InteractionResult.PASS) {
-            result = item.useOn(context);
-        }
-        return result;
     }
 
     /**
@@ -340,7 +498,8 @@ public final class CrossPortalInteractionService {
         }
         // 第 4 步与放置分支共用同一个入口：方块物品在这里也要拿到"过门之后"的朝向，
         // 否则"贴着箱子隔门放方块"的朝向会与"对着空气隔门放方块"不一致。
-        return useOnBlock(level, player, hand, stack, hitResult, rotatedLook).consumesAction();
+        return useOnBlock(new CrossPortalPlaceContext(level, player, hand, stack, hitResult, rotatedLook), stack)
+                .consumesAction();
     }
 
     private static Vector3d toVector(Vec3 vec) {

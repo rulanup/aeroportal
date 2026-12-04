@@ -3,14 +3,13 @@ package com.aeroportal.client;
 import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.net.CrossPortalInteractPayload;
 import java.util.Optional;
-import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
@@ -38,31 +37,53 @@ import net.minecraft.world.phys.Vec3;
  * （门后可能是未加载区块，能不能放要单独判）。客户端此刻手上有对侧方块的 BlockState，
  * 是唯一能廉价判断"这是不是个能放东西的位置"的一方；把结论发过去，
  * 服务端就只需跑其中一条分支，不会出现"两端各判一次、结论不同"的静默分歧。
+ *
+ * <h2>为什么节流必须与目标无关</h2>
+ * <p>旧实现把 {@code pos} 与 {@code place} 一起塞进"是否重复"的比较键，间隔只给 2 tick。
+ * 这等于给「目标刚刚变化」发了一张绕过节流的通行证，而目标恰恰在放置成功后的那一两 tick
+ * 最容易变化：远端方块视图刚被刷新（空气 → 刚放下的方块），或瞄准点在格与格之间微动，
+ * 比较键立刻不同 → 判定"不是重复" → 又发一包，于是退化成每 tick 一包（20 包/秒）。
+ * <p>后果是可复现的：短促点击（人手 80~160ms ≈ 2~4 tick）会连发两个放置包，
+ * 第二个包到达时目标格已经实心，服务端 {@code BlockPlaceContext} 的 {@code replaceClicked}
+ * 为 {@code false}，落点退到 {@code pos.relative(face)} —— <b>真的多放一块，还往前一格</b>。
+ * <p>所以节流只看时间，不看目标：一个 tick 内只允许发一次（原版 {@code handleKeybinds}
+ * 在按下的那一 tick 会从 {@code while (keyUse.consumeClick())} 与
+ * {@code keyUse.isDown() && rightClickDelay == 0} 两条路径各调一次 {@code startUseItem}），
+ * 且发包后无条件静默 {@code MIN_SEND_INTERVAL_TICKS}（4，与原版 {@code rightClickDelay} 同节奏）tick。
+ * 目标是谁、是放置还是使用，一概不参与。
  */
 public final class CrossPortalInteraction {
 
     /**
-     * 同一目标两次发包的最小间隔（tick）。
+     * 两次发包之间的无条件静默期（tick）。
      *
-     * <p>为什么要节流：本类在 {@code startUseItem} 的 HEAD 处取消原版流程，
-     * 而原版是靠方法体第一行的 {@code rightClickDelay = 4} 来限制重复触发的——
-     * 那行代码被取消掉之后就不再执行，按住右键会变成每 tick 触发一次。
-     * 用 tick 间隔把速率拉回来，既压住连点刷包，也不必去 {@code @Shadow} 一个
-     * 无法在本地反编译源里核对的私有字段（字段名一旦不符就是客户端启动崩溃）。
+     * <p>为什么需要它：本类在 {@code startUseItem} 的 HEAD 处取消原版流程，
+     * 而原版是靠方法体第一行的 {@code rightClickDelay = 4} 限制重复触发的——
+     * 那行代码随方法体一起被取消掉，按住右键就变成每 tick 触发一次。
+     * 这里用 tick 间隔把速率拉回来，既不必去 {@code @Shadow} 一个私有字段
+     * （字段名一旦不符就是客户端启动崩溃），也能覆盖原版没有的"换目标"场景。
      *
-     * <p>取 2 而不是 4：一次物理点击可能被原版按键循环触发多次，2 tick 足够吃掉
-     * "同一次点击的重复上报"；若实测按住右键放置过快，把它调成 4 即与原版节奏一致。
+     * <p>为什么取 4：让静默期与原版 {@code rightClickDelay} 完全重合。{@code Minecraft#tick}
+     * 先递减 {@code rightClickDelay} 再走 {@code handleKeybinds}，所以置 4 之后原版到第 4 tick
+     * 才重新放行 {@code startUseItem}，本闸也恰好在 {@code delta == 4} 时放行：静默期内
+     * {@code keyUse.isDown() && rightClickDelay == 0} 那条路径压根到不了本方法，不会出现
+     * "本闸还在静默、原版已经在问"的空档（那种空档表现为按住右键时有几 tick 什么都没发生）。
+     *
+     * <p>这个数<b>不看目标</b>：目标变化不是缩短静默期的理由，恰恰是必须继续静默的理由
+     * （见类注释"为什么节流必须与目标无关"）。
      */
-    private static final int MIN_SEND_INTERVAL_TICKS = 2;
+    private static final int MIN_SEND_INTERVAL_TICKS = 4;
 
     /** 距离比较容差：浮点误差不该让"恰好贴着门面"的方块在两条分支间抖动。 */
     private static final double DISTANCE_EPS = 1.0e-4;
 
+    /**
+     * 上一次真正发出交互包的游戏刻（{@code mc.level.getGameTime()}）。
+     *
+     * <p>刻意只记这一个数：一旦把坐标/朝向/放置语义也记下来做比较键，就等于允许
+     * "目标变化"绕过节流。{@link Long#MIN_VALUE} 表示本进程还没发过包。
+     */
     private static long lastSendTick = Long.MIN_VALUE;
-    private static UUID lastPortalId;
-    private static BlockPos lastPos;
-    private static Direction lastFace;
-    private static boolean lastPlace;
 
     private CrossPortalInteraction() {
     }
@@ -77,17 +98,41 @@ public final class CrossPortalInteraction {
         if (mc == null || mc.player == null || mc.gameMode == null || mc.level == null) {
             return false;
         }
+        // 跨门挖掘进行中：**吞掉**这次右键，而不是交还原版。
+        //
+        // <p>交还原版是错的：原版 {@code startUseItem} 用的是 {@code minecraft.hitResult}，
+        // 而零厚度门面不参与原版拾取——它指向的是<b>本维度门后</b>那堵墙/箱子/按钮。
+        // 于是「按住左键隔门挖的时候点一下右键」会在本维度开箱、放块或按按钮，
+        // 正是本类注释要消灭的「看的是对侧、动的是本维」。
+        // 代价是挖掘期间右键无反应，这对一次挖掘来说是合理取舍。
+        //
+        // <p>另外它还顺带挡住「START 与 INTERACT 同 tick 发出」：原版 handleKeybinds 在同
+        // 一 tick 里先 startAttack 再 startUseItem，隔门放下的方块会被同一 tick 开始的挖掘
+        // 在 FINISH 时挖掉，对着箱子则是「边开边裂」。
+        if (CrossPortalDigging.isActive()) {
+            return true;
+        }
         // 原版 startUseItem 自己的两道前置闸门：正在使用物品（吃/喝/拉弓）、正在挖掘时它什么都不做。
-        // 这里必须跟着一起退让，否则"边挖边右键"会额外冒出一串交互包。
-        // 另外，跨门挖掘进行中也不接管：原版 handleKeybinds 在同一 tick 里先 startAttack
-        // 再 startUseItem，于是「按住左键再点右键」会让 START 与 INTERACT 同 tick 发出——
-        // 隔门放下的方块会被同一 tick 开始的挖掘在 FINISH 时挖掉，对着箱子则是「边开边裂」。
-        if (CrossPortalDigging.isActive() || mc.player.isUsingItem() || mc.gameMode.isDestroying()) {
+        // 这里必须跟着一起退让，否则"边吃边右键"会额外冒出一串交互包。
+        if (mc.player.isUsingItem() || mc.gameMode.isDestroying()) {
             return false;
         }
         // PacketDistributor.sendToServer 在无连接时会抛异常：加载期/断线后的余帧不该炸客户端。
         if (mc.getConnection() == null) {
             return false;
+        }
+        // 节流必须排在重算拾取之前：按下那一 tick 本方法会被调用两次（原版 handleKeybinds
+        // 的两条路径各调一次 startUseItem），而 CrossPortalPick.tick 要跑一次源门射线 +
+        // 一次远端 clip，排在后面就等于"被节流掉的点击也白算一遍"——按住右键时那是一帧几十次。
+        long now = mc.level.getGameTime();
+        if (throttled(now)) {
+            // 被节流时不能无条件交还原版：原版 handleKeybinds 里 while (keyUse.consumeClick())
+            // startUseItem(); 那条路径根本不看 rightClickDelay，一次 80~160ms 的连点照样会走进
+            // startUseItem，而它手上的 hitResult 指向本维度门后那堵墙——交还原版只是把"多放一块"
+            // 从对侧搬到了本侧。但也不能无条件吞掉：玩家没在瞄门里时右键必须照常可用。
+            // 判据只读上一 tick 的缓存（MinecraftAttackMixin 在 Minecraft#tick 的 RETURN 处
+            // 每 tick 重算一次），不重算射线——被节流掉的那一次不该白跑一遍远端 clip。
+            return looksLikeCrossPortalClick(mc);
         }
         // 让拾取结果跟上"此刻"的视线。CrossPortalPick 是在 tick 末尾重算的，而一次右键
         // 可能发生在随后的鼠标微调之后；这里重算一次还有第二个好处：下面那句"原版拾取是否更近"
@@ -96,12 +141,15 @@ public final class CrossPortalInteraction {
         CrossPortalPick.tick(mc);
         Optional<CrossPortalPick.Target> picked = CrossPortalPick.current();
         if (picked == null || picked.isEmpty()) {
-            return false;
+            // 射线确实穿过了门、只是远端链路没走通（对侧天空/区块未下发/超距）时，
+            // 必须**吞掉**这次右键而不是交还原版：原版拿到的是本维度门后那堵墙的 hitResult，
+            // 交出去就会在玩家看不见的地方真放一块。
+            return aimingThroughPortal();
         }
         CrossPortalPick.Target target = picked.get();
         if (target == null || target.remotePos() == null || target.remoteFace() == null
                 || target.remoteState() == null || target.remoteHitLocation() == null) {
-            return false;
+            return aimingThroughPortal();
         }
         // 门前面就有实体/方块挡着时，原版拾取更近——那说明玩家瞄的不是门里的东西，交还原版。
         if (vanillaPickIsCloser(mc, target)) {
@@ -117,12 +165,7 @@ public final class CrossPortalInteraction {
         float hitX = relativeHit(hit.x, pos.getX());
         float hitY = relativeHit(hit.y, pos.getY());
         float hitZ = relativeHit(hit.z, pos.getZ());
-        long now = mc.level.getGameTime();
-        if (isRepeat(now, target.portalId(), pos, target.remoteFace(), place)) {
-            // 已经报过了：照样吃掉这次输入，否则原版会再对着门后那堵墙交互一次。
-            return true;
-        }
-        remember(now, target.portalId(), pos, target.remoteFace(), place);
+        remember(now);
         AeroPortalsNetwork.sendCrossPortalInteract(new CrossPortalInteractPayload(
                 target.portalId(), target.fromSideA(), pos, target.remoteFace(),
                 hitX, hitY, hitZ, hand == InteractionHand.OFF_HAND, place));
@@ -158,13 +201,16 @@ public final class CrossPortalInteraction {
         if (stack == null || !(stack.getItem() instanceof BlockItem)) {
             return false;
         }
-        // 三个条件缺一不可：
-        // - 空气 / 不遮挡：直接往这一格放；
-        // - canBeReplaced：高草、雪层、水、火把这类「不遮挡但也不可整格替换」的方块，
-        //   原版 BlockItem#place 会按 replaceClicked 判定落在**同一格**。
-        //   少了这一条，对着门内一片高草右键会被当成「使用方块」而不是「放置」，
-        //   表现是「明明有格子却放不下去」，而服务端其实两种语义都能处理。
-        return state.isAir() || !state.canOcclude() || state.canBeReplaced();
+        // 判据只有「这一格能不能被我这一块替换掉」，写成 `isAir() || canBeReplaced()`。
+        //
+        // <p><b>不能用 `!canOcclude()`。</b>那会把一大批「不遮挡但可交互」的方块判成放置目标：
+        // 拉杆/按钮/告示牌（noCollission）、门/活板门/漏斗/酿造台/炼药锅（noOcclusion）——
+        // 它们 canOcclude() 都是 false。判成 place=true 后服务端整段跳过 useItemOn/useWithoutItem
+        // 直接走放置，于是「手拿方块隔门右键拉杆/按钮/漏斗」表现为目标完全没反应、旁边反而多一块。
+        //
+        // <p>「贴着玻璃板/铁栏杆的面放一块」不靠这条：那时 place=false 走交互，
+        // useItemOn 与 useWithoutItem 都返回 PASS，第 4 步的 useOn 会把它放到相邻格，与原版一致。
+        return state.isAir() || state.canBeReplaced();
     }
 
     /**
@@ -178,10 +224,35 @@ public final class CrossPortalInteraction {
      * <p>缺失/非有限的距离一律视为"不比门近"（放行穿门分支）：
      * 坏数据不该让玩家在门前彻底失去交互能力，而服务端仍会复核可达性。
      */
+    /**
+     * 本 tick 的视线是否**确实穿过了一扇门**（与远端链路是否走通无关）。
+     *
+     * <p>这是「要不要吞掉这次右键」的唯一判据：只要射线穿过了门，原版的 hitResult 就一定是
+     * 本维度门后那堵墙（零厚度门面不参与原版拾取），把右键交还给它等于在玩家看不见的地方放方块。
+     * 反过来，{@code no-portal-hit} / {@code occluded-by-block} 这类「根本没瞄门」的原因必须放行，
+     * 否则玩家在门旁边的普通右键会全部失效。
+     */
+    private static boolean aimingThroughPortal() {
+        String reason = CrossPortalPick.lastReason();
+        if (reason == null) {
+            return false;
+        }
+        return switch (reason) {
+            case "no-world", "bad-reach", "no-portal-hit", "degenerate-hit",
+                    "occluded-by-block", "not-ticked", "invalidated", "reset" -> false;
+            default -> true;
+        };
+    }
+
     private static boolean vanillaPickIsCloser(Minecraft mc, CrossPortalPick.Target target) {
         HitResult pick = mc.hitResult;
         if (pick == null || pick.getType() == HitResult.Type.MISS) {
             return false;
+        }
+        // 实体一律让位：穿门链路只做方块 clip，根本看不到实体（它用 ClipContext.Block.OUTLINE）。
+        // 玩家准星压在门口的生物身上时，原版意图是打它，不是挖它背后的方块。
+        if (pick.getType() == HitResult.Type.ENTITY) {
+            return true;
         }
         double entry = target.entryDistance();
         Vec3 location = pick.getLocation();
@@ -189,7 +260,14 @@ public final class CrossPortalInteraction {
             return false;
         }
         double vanilla = mc.player.getEyePosition().distanceTo(location);
-        return Double.isFinite(vanilla) && vanilla < entry - DISTANCE_EPS;
+        if (!Double.isFinite(vanilla) || vanilla >= entry - DISTANCE_EPS) {
+            return false;
+        }
+        // 只让位给**遮挡性**方块：与 CrossPortalPick#compute 的判据保持一致。
+        // 门前方一格地毯/铁轨/告示牌的 outline 比门面更近，但它们挡不住视线——
+        // 两边判据不一致时会出现「准星有框、右键却漏给原版」，然后在本侧地毯上放了一块。
+        BlockState near = mc.level.getBlockState(((BlockHitResult) pick).getBlockPos());
+        return near.canOcclude();
     }
 
     /**
@@ -208,28 +286,60 @@ public final class CrossPortalInteraction {
     }
 
     /**
-     * 是否是同一次点击的重复上报。
+     * 现在是否该被节流挡下。两层闸职责不同，都<b>只看时间</b>。
+     *
+     * <ol>
+     *   <li><b>本 tick 只允许一次</b>：原版 {@code handleKeybinds} 在按下的那一 tick 会从
+     *       {@code while (keyUse.consumeClick())} 与 {@code keyUse.isDown() && rightClickDelay == 0}
+     *       两条路径各调一次 {@code startUseItem}；原版靠刚置的 4 挡掉第二条，而那个赋值随
+     *       {@code ci.cancel()} 一起没了，只能在这里补：同刻相等即已发过。</li>
+     *   <li><b>无条件静默期</b>：{@link #MIN_SEND_INTERVAL_TICKS} tick 内一律不发，
+     *       与目标无关。这一层才是压住"放置成功后远端视图刷新 → 每 tick 一包"的关键。</li>
+     * </ol>
      *
      * <p>{@code delta < 0} 单独放行：换世界/换维度后 {@code gameTime} 从头计时，
-     * 否则上一个世界的 tick 会让新世界的第一次交互被误判成重复而静默丢失。
+     * 若不判符号，上一个世界留下的较大 tick 会让新世界的第一次交互被误判成"刚发过"而静默丢失。
+     * 首次发包前 {@code lastSendTick == Long.MIN_VALUE}，相减会溢出成负数，也由这条兜住。
      */
-    private static boolean isRepeat(long tick, UUID portalId, BlockPos pos, Direction face, boolean place) {
-        if (lastPortalId == null || lastPos == null) {
+    private static boolean throttled(long tick) {
+        if (lastSendTick == Long.MIN_VALUE) {
             return false;
         }
-        if (!lastPortalId.equals(portalId) || !lastPos.equals(pos) || lastFace != face || lastPlace != place) {
-            return false;
+        // 第一层：本 tick 已经发过（按下那一 tick 的第二条路径）。
+        if (tick == lastSendTick) {
+            return true;
         }
         long delta = tick - lastSendTick;
-        return delta >= 0L && delta < MIN_SEND_INTERVAL_TICKS;
+        if (delta < 0L) {
+            return false;
+        }
+        // 第二层：静默期。目标变了也不缩短。
+        return delta < MIN_SEND_INTERVAL_TICKS;
     }
 
-    private static void remember(long tick, UUID portalId, BlockPos pos, Direction face, boolean place) {
+    /**
+     * 被节流挡下的这次点击，是否<b>本来会是</b>一次隔门点击（决定"吃掉输入"还是"交还原版"）。
+     *
+     * <p>为什么需要这个判断：节流的两个分支返回值不同。吞掉（{@code true}）能保证原版不碰
+     * 门后那堵墙，但玩家若根本没在瞄门里，吞掉就是"右键偶尔没反应"；交还原版（{@code false}）
+     * 保住了普通交互，却会让连点顺着原版 {@code consumeClick} 路径真的作用在本维度。
+     * 两种代价都不可接受，所以按"这次点击像不像隔门点击"来分。
+     *
+     * <p>判据刻意<b>只读缓存</b>：{@link CrossPortalPick#current()} 由
+     * {@code MinecraftAttackMixin} 在每 tick 的 {@code Minecraft#tick} 末尾重算，陈旧度不超过 1 tick，
+     * 对"是不是在瞄门里"这种二值判断完全够用。这里绝不再调 {@link CrossPortalPick#tick}——
+     * 那样等于让被节流掉的点击又白跑一次射线 + 远端 clip，正是这次重构要去掉的开销。
+     *
+     * <p>缓存里的目标还要再过一次 {@link #vanillaPickIsCloser}：门前面横着一堵墙/一只生物时，
+     * 原版拾取更近，那次点击本来就该归原版，不能被节流顺手吞掉。
+     */
+    private static boolean looksLikeCrossPortalClick(Minecraft mc) {
+        CrossPortalPick.Target cached = CrossPortalPick.current().orElse(null);
+        return cached != null && !vanillaPickIsCloser(mc, cached);
+    }
+
+    /** 记录本次发包的游戏刻；语义就是"从现在起静默 {@link #MIN_SEND_INTERVAL_TICKS} tick"。 */
+    private static void remember(long tick) {
         lastSendTick = tick;
-        lastPortalId = portalId;
-        // 方块坐标一律存不可变副本：BlockPos 虽是值语义，但缓存住调用方的可变引用没有好处。
-        lastPos = pos == null ? null : pos.immutable();
-        lastFace = face;
-        lastPlace = place;
     }
 }
