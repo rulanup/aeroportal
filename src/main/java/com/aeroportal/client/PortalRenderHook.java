@@ -1136,7 +1136,7 @@ public final class PortalRenderHook {
                         // 视锥裁剪必须用虚拟相机的位置，不能用主相机（两者相差整段门距）。
                         RemoteTerrainRenderer.render(minecraft,
                                 minecraft.level.dimension().location().toString(),
-                                mirrorTarget, renderEye, view, projection);
+                                mirrorTarget, renderEye, view, projection, baseProjection);
                     }
                     supplementOffscreenLocalPlayer(
                             minecraft, portalFb, event.getPartialTick(), camera, ghost,

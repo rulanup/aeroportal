@@ -127,20 +127,22 @@ public final class PortalViewStreamer {
             collectSide(server, link, true, frames, desired);
             collectSide(server, link, false, frames, desired);
         }
-        // 玩家走远、换维度、门被解链：把已经推过的那片区域通知客户端释放。
+        // 玩家走远、换侧、出口移动或门被解链：释放旧区域，再为新的目标重新排队。
+        // Key 只含玩家与门 ID：穿门后它不变，但此时所需的对侧区块已经换了，不能只 containsKey。
         for (Map.Entry<Key, Target> entry : new ArrayList<>(SENT.entrySet())) {
             Key key = entry.getKey();
-            if (desired.containsKey(key)) {
+            Target target = entry.getValue();
+            if (target.equals(desired.get(key))) {
                 continue;
             }
-            Target target = entry.getValue();
             SENT.remove(key);
+            // Pending 也按同一个 key 归属；旧队列必须丢掉，否则它会占住新目标的 queued 标记。
+            QUEUE.removeIf(pending -> pending.key().equals(key));
             ServerPlayer player = target.player();
             if (player == null || player.isRemoved() || player.connection == null) {
                 continue;
             }
-            PacketDistributor.sendToPlayer(player, new PortalChunkUnloadPayload(
-                    target.dimension(), target.centerChunkX(), target.centerChunkZ(), STREAM_RADIUS_CHUNKS));
+            unloadUnused(target, desired.values());
         }
         // 新出现的需求：入队（同一个 key 已在队列里就不重复入队）。
         Set<Key> queued = new HashSet<>();
@@ -161,6 +163,34 @@ public final class PortalViewStreamer {
                             : List.of()));
         }
         drain(server);
+    }
+
+    /** 客户端缓存按区块共享；一个门退休时不能清掉其它门（或新目标）仍持有的区域。 */
+    private static void unloadUnused(Target old, Collection<Target> desired) {
+        if (!old.streamChunks()) {
+            return;
+        }
+        int radius = STREAM_RADIUS_CHUNKS;
+        List<Target> overlapping = desired.stream().filter(target -> target.streamChunks()
+                && target.player().getUUID().equals(old.player().getUUID())
+                && target.dimension().equals(old.dimension())
+                && Math.abs(target.centerChunkX() - old.centerChunkX()) <= radius * 2
+                && Math.abs(target.centerChunkZ() - old.centerChunkZ()) <= radius * 2).toList();
+        if (overlapping.isEmpty()) {
+            PacketDistributor.sendToPlayer(old.player(), new PortalChunkUnloadPayload(
+                    old.dimension(), old.centerChunkX(), old.centerChunkZ(), radius));
+            return;
+        }
+        // 协议支持 radius=0：只释放差集，无需重传未变化门的整片区块，也不会留下永久空洞。
+        for (ChunkPos chunk : orderedChunks(old.centerChunkX(), old.centerChunkZ(), radius)) {
+            boolean retained = overlapping.stream().anyMatch(target ->
+                    Math.abs(chunk.x - target.centerChunkX()) <= radius
+                            && Math.abs(chunk.z - target.centerChunkZ()) <= radius);
+            if (!retained) {
+                PacketDistributor.sendToPlayer(old.player(), new PortalChunkUnloadPayload(
+                        old.dimension(), chunk.x, chunk.z, 0));
+            }
+        }
     }
 
     /** 玩家站在某一侧门口时，把另一侧门所在区块登记为需求。 */

@@ -3,9 +3,15 @@ package com.aeroportal.client;
 import java.util.Map;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.world.level.BlockAndTintGetter;
 import net.minecraft.world.level.ColorResolver;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeGenerationSettings;
+import net.minecraft.world.level.biome.BiomeSpecialEffects;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.biome.MobSpawnSettings;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
@@ -19,7 +25,7 @@ import net.minecraft.world.level.material.FluidState;
  * {@code ClientPacketListener}，并且会让远端区块进入原版的区块/实体/光照系统——正是要避免的污染。
  *
  * <p>光照取服务端下发的 SkyLight/BlockLight；缺数据时按天空 15 处理，宁可偏亮也不要整片全黑。
- * 生物群系染色返回 -1（不着色）：远端区块没有群系数据，返回默认群系颜色会让草地整片偏绿。
+ * 生物群系染色取目标位置已加载的群系或远端 NBT 群系；缺数据时使用平原，不能让草木保留灰度贴图。
  */
 final class RemoteBlockView implements BlockAndTintGetter {
 
@@ -132,7 +138,32 @@ final class RemoteBlockView implements BlockAndTintGetter {
 
     @Override
     public int getBlockTint(BlockPos pos, ColorResolver colorResolver) {
-        return -1;
+        Biome biome = null;
+        if (localLoaded(pos)) {
+            biome = local.getBiome(pos).value();
+        } else if (local != null) {
+            var registry = local.registryAccess().registryOrThrow(Registries.BIOME);
+            RemoteChunkData chunk = chunks.get(key(pos.getX() >> 4, pos.getZ() >> 4));
+            var id = chunk == null ? null : chunk.biomeAt(pos.getX() & 15, pos.getY(), pos.getZ() & 15);
+            biome = id == null ? null : registry.get(id);
+            if (biome == null) {
+                biome = registry.get(Biomes.PLAINS);
+            }
+        }
+        return colorResolver.getColor(biome != null ? biome : PlainsFallback.BIOME, pos.getX(), pos.getZ());
+    }
+
+    /** 无 Level/群系注册表时也能尊重草、树叶、水各自的 resolver；颜色为原版平原色。 */
+    private static final class PlainsFallback {
+        private static final Biome BIOME = new Biome.BiomeBuilder()
+                .temperature(0.8F).downfall(0.4F)
+                .specialEffects(new BiomeSpecialEffects.Builder()
+                        .fogColor(0xC0D8FF).skyColor(0x78A7FF)
+                        .waterColor(0x3F76E4).waterFogColor(0x050533)
+                        .grassColorOverride(0x91BD59).foliageColorOverride(0x77AB2F).build())
+                .mobSpawnSettings(MobSpawnSettings.EMPTY)
+                .generationSettings(BiomeGenerationSettings.EMPTY)
+                .build();
     }
 
     @Override

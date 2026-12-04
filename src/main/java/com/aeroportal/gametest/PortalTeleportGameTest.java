@@ -1245,26 +1245,116 @@ public class PortalTeleportGameTest {
                 RemoteChunkData decoded = RemoteChunkData.decode(sample.chunkX(), sample.chunkZ(), sample.data());
                 helper.assertTrue(decoded.populatedSections() > 0,
                         "streamed chunk NBT decoded into zero sections (client would render air)");
+                BlockPos biomePos = new BlockPos(sample.chunkX() << 4, (int) dst.origin().y, sample.chunkZ() << 4);
+                var biomeId = level.registryAccess().registryOrThrow(net.minecraft.core.registries.Registries.BIOME)
+                        .getKey(level.getNoiseBiome(biomePos.getX() >> 2, biomePos.getY() >> 2, biomePos.getZ() >> 2).value());
+                helper.assertTrue(biomeId.equals(decoded.biomeAt(0, biomePos.getY(), 0)),
+                        "streamed biome palette does not match the target chunk (grass/leaves would have the wrong tint)");
                 helper.assertTrue(level.hasChunkAt(BlockPos.containing(dst.origin().x, dst.origin().y, dst.origin().z)),
                         "exit chunk was not loaded on the server while streaming");
             } catch (RuntimeException | Error failure) {
                 f.close();
                 throw failure;
             }
-            f.links().removePair(f.link().id());
-            helper.runAfterDelay(4, () -> {
+            // A player who has crossed now needs the opposite region, using the same link ID.
+            // Previously SENT retained the old region forever; only the edge of locally loaded
+            // chunks remained visible when looking back through a distant, rotated portal.
+            PortalGeometry src = f.link().a().resolve(f.links().frameProvider());
+            int beforeSwap = f.connection().payloadsOf(PortalChunkPayload.class).size();
+            f.player().setPos(dst.origin().x + 1.0, dst.origin().y, dst.origin().z + 0.3);
+            helper.runAfterDelay(40, () -> {
                 try {
-                    List<PortalChunkUnloadPayload> unloads = f.connection().payloadsOf(PortalChunkUnloadPayload.class);
-                    helper.assertTrue(!unloads.isEmpty(),
-                            "unlinking the pair did not release the remote chunk cache");
-                    helper.assertTrue(unloads.get(0).radiusChunks() == PortalViewStreamer.STREAM_RADIUS_CHUNKS,
-                            "unload radius " + unloads.get(0).radiusChunks()
-                                    + " does not cover the streamed radius " + PortalViewStreamer.STREAM_RADIUS_CHUNKS);
-                    helper.succeed();
-                } finally {
+                    List<PortalChunkPayload> afterSwap = f.connection().payloadsOf(PortalChunkPayload.class);
+                    ChunkPos sourceChunk = new ChunkPos(BlockPos.containing(src.origin().x, src.origin().y, src.origin().z));
+                    helper.assertTrue(afterSwap.subList(beforeSwap, afterSwap.size()).stream().anyMatch(chunk ->
+                                    chunk.chunkX() == sourceChunk.x && chunk.chunkZ() == sourceChunk.z),
+                            "changing portal sides kept the old streamed region instead of sending the new exit");
+                } catch (RuntimeException | Error failure) {
                     f.close();
+                    throw failure;
                 }
+                int beforeUnlink = f.connection().payloadsOf(PortalChunkUnloadPayload.class).size();
+                f.links().removePair(f.link().id());
+                helper.runAfterDelay(4, () -> {
+                    try {
+                        List<PortalChunkUnloadPayload> unloads = f.connection().payloadsOf(PortalChunkUnloadPayload.class);
+                        ChunkPos sourceChunk = new ChunkPos(BlockPos.containing(src.origin().x, src.origin().y, src.origin().z));
+                        helper.assertTrue(unloads.subList(beforeUnlink, unloads.size()).stream().anyMatch(unload ->
+                                        unload.dimension().equals(level.dimension().location().toString())
+                                                && unload.centerChunkX() == sourceChunk.x
+                                                && unload.centerChunkZ() == sourceChunk.z
+                                                && unload.radiusChunks() == PortalViewStreamer.STREAM_RADIUS_CHUNKS),
+                                "unlinking the pair did not release the current streamed region with the full radius");
+                        helper.succeed();
+                    } finally {
+                        f.close();
+                    }
+                });
             });
+        });
+    }
+
+    // Keep its two deliberately overlapping streams away from the far batch's packet-order fixtures.
+    @GameTest(template = "portal_platform", timeoutTicks = 240, batch = "streamOverlap")
+    public static void testMovingStreamPreservesAnotherPortalsOverlappingRegion(GameTestHelper helper) {
+        PredictionFixture f = predictionFixture(helper, 0.3, 0.0, FAR_STREAM_DISTANCE, 0.0);
+        PortalLink moving = f.links().create(f.link().a(), f.link().b(), f.link().dimA(), f.link().dimB());
+        ChunkPos original = new ChunkPos(BlockPos.containing(moving.b().localOrigin().x,
+                moving.b().localOrigin().y, moving.b().localOrigin().z));
+        int radius = PortalViewStreamer.STREAM_RADIUS_CHUNKS;
+        int protectedX = original.x - radius;
+        Runnable close = () -> {
+            try { f.links().removePair(moving.id()); }
+            finally { f.close(); }
+        };
+        helper.runAfterDelay(40, () -> {
+            try {
+                helper.assertTrue(f.connection().payloadsOf(PortalChunkPayload.class).stream().anyMatch(chunk ->
+                                chunk.chunkX() == protectedX && chunk.chunkZ() == original.z),
+                        "overlap fixture did not stream the stationary portal's edge");
+                int beforeMove = f.connection().payloadsOf(PortalChunkUnloadPayload.class).size();
+                int chunksBeforeMove = f.connection().payloadsOf(PortalChunkPayload.class).size();
+                PortalEndpoint moved = PortalEndpoint.world(new Vector3d(moving.b().localOrigin()).add(32, 0, 0),
+                        moving.b().axisW(), moving.b().axisH(), moving.b().width(), moving.b().height());
+                f.links().data().put(new PortalLink(moving.id(), moving.pairId(), moving.a(), moved,
+                        moving.dimA(), moving.dimB()));
+                helper.runAfterDelay(40, () -> {
+                    try {
+                        List<PortalChunkUnloadPayload> unloads = f.connection().payloadsOf(PortalChunkUnloadPayload.class);
+                        helper.assertTrue(unloads.subList(beforeMove, unloads.size()).stream().noneMatch(unload ->
+                                        Math.abs(unload.centerChunkX() - protectedX) <= unload.radiusChunks()
+                                                && Math.abs(unload.centerChunkZ() - original.z) <= unload.radiusChunks()),
+                                "retargeting erased the stationary portal's edge outside the new streamed region");
+                        List<PortalChunkPayload> chunks = f.connection().payloadsOf(PortalChunkPayload.class);
+                        helper.assertTrue(chunks.subList(chunksBeforeMove, chunks.size()).stream().anyMatch(chunk ->
+                                        chunk.chunkX() == original.x + radius + 2 && chunk.chunkZ() == original.z),
+                                "moving target did not send its newly exposed edge");
+                        int beforeUnlink = unloads.size();
+                        f.links().removePair(moving.id());
+                        helper.runAfterDelay(4, () -> {
+                            try {
+                                List<PortalChunkUnloadPayload> released = f.connection().payloadsOf(PortalChunkUnloadPayload.class);
+                                var recent = released.subList(beforeUnlink, released.size());
+                                helper.assertTrue(recent.stream().anyMatch(unload ->
+                                                Math.abs(unload.centerChunkX() - (original.x + radius + 2)) <= unload.radiusChunks()
+                                                        && Math.abs(unload.centerChunkZ() - original.z) <= unload.radiusChunks()),
+                                        "unlink did not release the moving portal's unshared edge");
+                                helper.assertTrue(recent.stream().noneMatch(unload ->
+                                                Math.abs(unload.centerChunkX() - original.x) <= unload.radiusChunks()
+                                                        && Math.abs(unload.centerChunkZ() - original.z) <= unload.radiusChunks()),
+                                        "unlink erased the stationary portal's shared chunks");
+                                helper.succeed();
+                            } finally { close.run(); }
+                        });
+                    } catch (RuntimeException | Error failure) {
+                        close.run();
+                        throw failure;
+                    }
+                });
+            } catch (RuntimeException | Error failure) {
+                close.run();
+                throw failure;
+            }
         });
     }
 

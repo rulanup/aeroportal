@@ -12,7 +12,7 @@ import net.minecraft.resources.ResourceLocation;
  *
  * <p>与 {@link PortalChunkPayload} 成对：玩家离开门口、门被解链或换维度时下发，
  * 避免远端区块在客户端无限累积。按「维度 + 区块中心 + 半径」而不是逐块 id 发送，
- * 因为一次流式推送本身就是一片区域，逐块通知只会让包数量翻倍。
+ * 因为一次流式推送本身就是一片区域。与仍需保留的其它门区域重叠时用半径 0 只释放未共享区块。
  */
 public record PortalChunkUnloadPayload(String dimension, int centerChunkX, int centerChunkZ, int radiusChunks)
         implements CustomPacketPayload {

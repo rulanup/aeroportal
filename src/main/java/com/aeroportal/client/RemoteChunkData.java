@@ -16,8 +16,7 @@ import net.minecraft.world.level.block.state.properties.Property;
  *
  * <p>为什么自己解而不是 {@code ChunkSerializer.read}：后者要一个真实的 {@code Level} 与
  * {@code PoiManager}，而这条链路恰恰是在"客户端没有那个维度的 ClientLevel"时才需要。
- * 这里只认区块 NBT 里真正用到的三块：{@code sections[].block_states}（调色板 + 位压缩索引）、
- * {@code SkyLight}、{@code BlockLight}，不构造 LevelChunk，也不改动原版区块表。
+ * 只解区块 NBT 的方块、群系调色板与 SkyLight/BlockLight，不构造 LevelChunk，也不改动原版区块表。
  *
  * <p>调色板条目是 {@code {Name, Properties}}；索引位宽 {@code max(4, ceil(log2(palette)))}
  * 由写入端决定，必须按同一公式解包，否则整片地形会错位成噪点。
@@ -33,6 +32,7 @@ public final class RemoteChunkData {
     private final int chunkX;
     private final int chunkZ;
     private final BlockState[][] sections = new BlockState[SECTION_COUNT][];
+    private final ResourceLocation[][] biomes = new ResourceLocation[SECTION_COUNT][];
     private final byte[][] skyLight = new byte[SECTION_COUNT][];
     private final byte[][] blockLight = new byte[SECTION_COUNT][];
     private final boolean[] present = new boolean[SECTION_COUNT];
@@ -63,6 +63,7 @@ public final class RemoteChunkData {
             }
             data.present[index] = true;
             data.sections[index] = decodeStates(section.getCompound("block_states"));
+            data.biomes[index] = decodeBiomes(section.getCompound("biomes"));
             data.nonEmpty[index] = hasNonAir(data.sections[index]);
             data.skyLight[index] = section.contains("SkyLight", Tag.TAG_BYTE_ARRAY)
                     ? section.getByteArray("SkyLight") : null;
@@ -70,6 +71,40 @@ public final class RemoteChunkData {
                     ? section.getByteArray("BlockLight") : null;
         }
         return data;
+    }
+
+    /** 原版群系为 4×4×4 quart cells，位宽下限是 1，不能沿用方块调色板的 4。 */
+    private static ResourceLocation[] decodeBiomes(CompoundTag tag) {
+        ListTag paletteTag = tag.getList("palette", Tag.TAG_STRING);
+        if (paletteTag.isEmpty()) {
+            return null;
+        }
+        ResourceLocation[] palette = new ResourceLocation[paletteTag.size()];
+        for (int i = 0; i < palette.length; i++) {
+            palette[i] = ResourceLocation.tryParse(paletteTag.getString(i));
+        }
+        ResourceLocation[] cells = new ResourceLocation[64];
+        if (palette.length == 1) {
+            java.util.Arrays.fill(cells, palette[0]);
+        } else {
+            int bits = Math.max(1, 32 - Integer.numberOfLeadingZeros(palette.length - 1));
+            int[] indices = unpackIndices(tag.getLongArray("data"), bits, cells.length);
+            for (int i = 0; i < cells.length; i++) {
+                int index = indices[i];
+                cells[i] = index >= 0 && index < palette.length ? palette[index] : null;
+            }
+        }
+        return cells;
+    }
+
+    /** 目标方块所属 quart cell 的群系 ID；缺失/损坏时由视图回退到平原。 */
+    public ResourceLocation biomeAt(int localX, int y, int localZ) {
+        int section = (y >> 4) - MIN_SECTION_Y;
+        if (section < 0 || section >= SECTION_COUNT || biomes[section] == null
+                || (localX | localZ) < 0 || localX > 15 || localZ > 15) {
+            return null;
+        }
+        return biomes[section][((y & 15) >> 2) << 4 | (localZ >> 2) << 2 | (localX >> 2)];
     }
 
     private static BlockState[] decodeStates(CompoundTag blockStates) {

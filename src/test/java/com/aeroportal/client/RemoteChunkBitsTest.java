@@ -1,6 +1,10 @@
 package com.aeroportal.client;
 
 import org.junit.jupiter.api.Test;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.StringTag;
+import net.minecraft.resources.ResourceLocation;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -11,6 +15,71 @@ import static org.junit.jupiter.api.Assertions.*;
  * 只会把地形解成一片错位的方块。纯函数，不需要 Bootstrap。
  */
 class RemoteChunkBitsTest {
+
+    @Test
+    void biomePaletteUsesQuartCoordinatesAndNegativeSectionHeight() {
+        CompoundTag section = new CompoundTag();
+        section.putByte("Y", (byte) -4);
+        CompoundTag biomes = new CompoundTag();
+        ListTag palette = new ListTag();
+        palette.add(StringTag.valueOf("minecraft:plains"));
+        palette.add(StringTag.valueOf("minecraft:swamp"));
+        biomes.put("palette", palette);
+        // One bit per biome, 64 quart cells; last x/z/y quart is cell 63.
+        biomes.putLongArray("data", new long[]{Long.MIN_VALUE | (1L << 1)});
+        section.put("biomes", biomes);
+        ListTag sections = new ListTag();
+        sections.add(section);
+        CompoundTag tag = new CompoundTag();
+        tag.put("sections", sections);
+        RemoteChunkData chunk = RemoteChunkData.decode(-2, -3, tag);
+        assertEquals(ResourceLocation.parse("minecraft:plains"), chunk.biomeAt(0, -64, 0));
+        assertEquals(ResourceLocation.parse("minecraft:swamp"), chunk.biomeAt(4, -64, 0));
+        assertEquals(ResourceLocation.parse("minecraft:swamp"), chunk.biomeAt(15, -49, 15));
+        assertNull(chunk.biomeAt(0, -48, 0));
+        assertNull(chunk.biomeAt(16, -64, 0));
+    }
+
+    @Test
+    void singletonBiomePaletteNeedsNoPackedData() {
+        CompoundTag biomes = new CompoundTag();
+        ListTag palette = new ListTag();
+        palette.add(StringTag.valueOf("minecraft:badlands"));
+        biomes.put("palette", palette);
+        CompoundTag section = new CompoundTag();
+        section.putByte("Y", (byte) 0);
+        section.put("biomes", biomes);
+        ListTag sections = new ListTag();
+        sections.add(section);
+        CompoundTag tag = new CompoundTag();
+        tag.put("sections", sections);
+        RemoteChunkData chunk = RemoteChunkData.decode(0, 0, tag);
+        assertEquals(ResourceLocation.parse("minecraft:badlands"), chunk.biomeAt(15, 15, 15));
+    }
+
+    @Test
+    void biomePaletteCrossesLongBoundariesAndTruncationStaysMissing() {
+        CompoundTag biomes = new CompoundTag();
+        ListTag palette = new ListTag();
+        palette.add(StringTag.valueOf("minecraft:plains"));
+        palette.add(StringTag.valueOf("minecraft:swamp"));
+        palette.add(StringTag.valueOf("minecraft:badlands"));
+        biomes.put("palette", palette);
+        // Two bits per cell: cell 31 at the end of long 0, cell 32 at the start of long 1.
+        biomes.putLongArray("data", new long[]{2L << 62, 1L});
+        CompoundTag section = new CompoundTag();
+        section.putByte("Y", (byte) 0);
+        section.put("biomes", biomes);
+        ListTag sections = new ListTag();
+        sections.add(section);
+        CompoundTag tag = new CompoundTag();
+        tag.put("sections", sections);
+        RemoteChunkData chunk = RemoteChunkData.decode(0, 0, tag);
+        assertEquals(ResourceLocation.parse("minecraft:badlands"), chunk.biomeAt(15, 7, 15));
+        assertEquals(ResourceLocation.parse("minecraft:swamp"), chunk.biomeAt(0, 8, 0));
+        biomes.putLongArray("data", new long[]{0L});
+        assertNull(RemoteChunkData.decode(0, 0, tag).biomeAt(0, 8, 0));
+    }
 
     @Test
     void paletteBitWidthMatchesVanillaPacking() {
