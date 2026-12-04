@@ -17,6 +17,9 @@ import net.minecraft.world.phys.AABB;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fStack;
 import org.joml.Vector3d;
+import org.joml.Vector4f;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL30;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,6 +51,19 @@ final class RemoteTerrainRenderer {
     private static boolean disabled;
     private static int lastDrawnChunks;
     private static int lastDrawnQuads;
+    /**
+     * 诊断用：画之前采样到的 GL 状态（帧缓冲绑定、viewport、颜色/深度写入掩码、深度测试）。
+     *
+     * <p>加这个字段的理由很具体：日志显示这一层确实提交了几十个区块、十几万个顶点
+     * （{@code remoteChunks>0}），但玩家实机看到的是空画面。"提交了"和"写进了可见的颜色缓冲"
+     * 中间隔着这些状态——GPU 完全可能正常处理了这批顶点，只是写入目标被上游（{@code renderLevel}
+     * 内部的天气/粒子/描边或兼容模组收尾代码）关掉了，或者绑错了帧缓冲。不采样就只能靠猜。
+     */
+    private static volatile String lastGlState = "unsampled";
+    /** 诊断用：第一个真正提交绘制的区块，其包围盒中心变换到裁剪空间后的 NDC 坐标（x,y,z,w）。 */
+    private static volatile String lastClipSample = "none";
+    /** 诊断用：第一个真正提交绘制的区块烘焙出的真实顶点原始数值。 */
+    private static volatile String lastVertexSample = "none";
 
     private RemoteTerrainRenderer() {
     }
@@ -166,6 +182,10 @@ final class RemoteTerrainRenderer {
         BlockRenderDispatcher dispatcher = minecraft.getBlockRenderer();
         int drawnChunks = 0;
         int drawnQuads = 0;
+        // 画之前采样一次 GL 状态：帧缓冲绑定、viewport、写入掩码、深度测试。
+        // 必须在 push modelview / 投影切换之前采样——这些状态与我们自己的矩阵操作无关，
+        // 要看的正是"进来时继承的是谁留下的状态"。
+        lastGlState = sampleGlState();
         try {
             Matrix4fStack modelView = RenderSystem.getModelViewStack();
             modelView.pushMatrix();
@@ -199,6 +219,13 @@ final class RemoteTerrainRenderer {
                     if (mesh == null || mesh.isEmpty()) {
                         continue;
                     }
+                    if (drawnChunks == 0) {
+                        // 只采样第一个真正要画的区块：这足以回答"这批几何到底落在裁剪空间哪里"、
+                        // "烘焙出来的真实顶点数值到底是什么"，不需要对全部命中区块都算一遍
+                        // （那只是重复同一结论）。
+                        lastClipSample = sampleClipSpace(bounds, view, projection, eye);
+                        lastVertexSample = mesh.describeFirstVertex();
+                    }
                     // 顶点是"相对锚点"的，这里按虚拟相机位置再减一次，得到原版区块那套"相对相机"坐标。
                     mesh.draw(buffers, eye.x, eye.y, eye.z);
                     drawnChunks++;
@@ -226,12 +253,112 @@ final class RemoteTerrainRenderer {
         disabled = false;
         lastDrawnChunks = 0;
         lastDrawnQuads = 0;
+        lastGlState = "unsampled";
+        lastClipSample = "none";
+        lastVertexSample = "none";
         RemoteMeshCache.clear();
+    }
+
+    /**
+     * 只读采样当前 GL 状态，不修改任何东西。
+     *
+     * <p>颜色写入掩码没有直接的单值查询路径，这里用
+     * {@code GL11.glGetBooleanv(GL_COLOR_WRITEMASK, ...)} 读四个分量；深度写入掩码与深度测试
+     * 开关同理。帧缓冲绑定号、viewport 直接整型查询。
+     */
+    private static String sampleGlState() {
+        try {
+            int drawFbo = GL30.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+            int[] viewport = new int[4];
+            GL11.glGetIntegerv(GL11.GL_VIEWPORT, viewport);
+            // 这个 LWJGL 绑定的 glGetBooleanv 要的是 ByteBuffer，不是 boolean[]；
+            // 用 org.lwjgl.BufferUtils 开一个小的本机缓冲，0 = false，非 0 = true。
+            java.nio.ByteBuffer colorMaskBuf = org.lwjgl.BufferUtils.createByteBuffer(4);
+            GL11.glGetBooleanv(GL11.GL_COLOR_WRITEMASK, colorMaskBuf);
+            boolean depthTest = GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
+            java.nio.ByteBuffer depthMaskBuf = org.lwjgl.BufferUtils.createByteBuffer(1);
+            GL11.glGetBooleanv(GL11.GL_DEPTH_WRITEMASK, depthMaskBuf);
+            boolean blend = GL11.glIsEnabled(GL11.GL_BLEND);
+            return "drawFbo=" + drawFbo
+                    + " viewport=(" + viewport[0] + "," + viewport[1] + "," + viewport[2] + "," + viewport[3] + ")"
+                    + " colorMask=(" + (colorMaskBuf.get(0) != 0) + "," + (colorMaskBuf.get(1) != 0) + ","
+                    + (colorMaskBuf.get(2) != 0) + "," + (colorMaskBuf.get(3) != 0) + ")"
+                    + " depthTest=" + depthTest + " depthMask=" + (depthMaskBuf.get(0) != 0) + " blend=" + blend;
+        } catch (Throwable failure) {
+            // 诊断探针本身绝不能让远端层崩掉；采样失败就如实记录失败，继续往下画。
+            return "sample-failed:" + failure;
+        }
+    }
+
+    /**
+     * 只读采样：把一个世界坐标 AABB 的全部 8 个角点，按本次绘制实际使用的 view/projection
+     * 变换到裁剪空间，汇总成"有几个角点在近裁剪面内侧（w>0）"、"透视除法后 NDC xyz 的范围"。
+     *
+     * <p><b>为什么不能只采样中心点：</b>远端区块的包围盒是 16×16×96 格（竖直 ±48），框很大。
+     * 中心点落在相机背后（w<0）完全可能同时成立"框的某个角点仍探进视锥"——只看中心点会把
+     * "这一帧全部区块客观上没有任何部分落进可见范围"这件事误判为真，污染后续排查方向。
+     * 全角点扫描能回答一个更精确的问题：到底是全部 8 个角点都在近裁剪面背面（near-plane 裁剪），
+     * 还是角点在前方但 NDC xyz 跑出了 [-1,1]（far-plane 或视口裁剪），还是真的有角点落在裁剪体内
+     * （裁剪没问题，问题在裁剪体之后的某个环节）。
+     *
+     * <p>这里故意不复用 mesh 内部顶点，直接拿 AABB 角点做独立的矩阵乘法：
+     * 问题若出在"顶点本身被烘焙错了坐标"，这个独立路径不会复现同一个错误，
+     * 能把"几何本身算错"和"matrix/视锥之外的别的环节"分开。
+     */
+    private static String sampleClipSpace(AABB bounds, Matrix4f view, Matrix4f projection, Vector3d eye) {
+        Matrix4f viewProj = new Matrix4f(projection).mul(view);
+        int insideNearPlane = 0;
+        int insideNdcCube = 0;
+        float minNdcX = Float.POSITIVE_INFINITY;
+        float maxNdcX = Float.NEGATIVE_INFINITY;
+        float minNdcY = Float.POSITIVE_INFINITY;
+        float maxNdcY = Float.NEGATIVE_INFINITY;
+        float minNdcZ = Float.POSITIVE_INFINITY;
+        float maxNdcZ = Float.NEGATIVE_INFINITY;
+        for (int ix = 0; ix <= 1; ix++) {
+            double x = ix == 0 ? bounds.minX : bounds.maxX;
+            for (int iy = 0; iy <= 1; iy++) {
+                double y = iy == 0 ? bounds.minY : bounds.maxY;
+                for (int iz = 0; iz <= 1; iz++) {
+                    double z = iz == 0 ? bounds.minZ : bounds.maxZ;
+                    // view 矩阵只含旋转（见类头注释：mesh.draw 用 cameraRelative 做
+                    // "世界坐标 - 相机坐标"），所以在送进 view 之前必须先手动减去虚拟相机位置，
+                    // 否则这里算出来的裁剪坐标与实际绘制路径不是同一回事。
+                    Vector4f clip = new Vector4f(
+                            (float) (x - eye.x), (float) (y - eye.y), (float) (z - eye.z), 1.0f);
+                    viewProj.transform(clip);
+                    if (clip.w > 0) {
+                        insideNearPlane++;
+                        float ndcX = clip.x / clip.w;
+                        float ndcY = clip.y / clip.w;
+                        float ndcZ = clip.z / clip.w;
+                        minNdcX = Math.min(minNdcX, ndcX);
+                        maxNdcX = Math.max(maxNdcX, ndcX);
+                        minNdcY = Math.min(minNdcY, ndcY);
+                        maxNdcY = Math.max(maxNdcY, ndcY);
+                        minNdcZ = Math.min(minNdcZ, ndcZ);
+                        maxNdcZ = Math.max(maxNdcZ, ndcZ);
+                        if (Math.abs(ndcX) <= 1.0f && Math.abs(ndcY) <= 1.0f && ndcZ >= -1.0f && ndcZ <= 1.0f) {
+                            insideNdcCube++;
+                        }
+                    }
+                }
+            }
+        }
+        if (insideNearPlane == 0) {
+            // 全部 8 个角点都在近裁剪面背面：这一块几何整体上在相机"背后"，
+            // 不是远平面/视口裁掉的，是近裁剪面裁掉的。
+            return "corners=0/8 behindNearPlane allInside=false";
+        }
+        return String.format(java.util.Locale.ROOT,
+                "corners=%d/8 insideNdcCube=%d ndcX=[%.3f,%.3f] ndcY=[%.3f,%.3f] ndcZ=[%.3f,%.3f]",
+                insideNearPlane, insideNdcCube, minNdcX, maxNdcX, minNdcY, maxNdcY, minNdcZ, maxNdcZ);
     }
 
     /** 供诊断：本帧画出的区块数与四边形数（0 表示远端层没有内容）。 */
     static String probe() {
         return "remoteChunks=" + lastDrawnChunks + " remoteQuads=" + lastDrawnQuads
-                + (disabled ? " disabled" : "");
+                + (disabled ? " disabled" : "")
+                + " gl(" + lastGlState + ") firstChunk(" + lastClipSample + ") vertex(" + lastVertexSample + ")";
     }
 }

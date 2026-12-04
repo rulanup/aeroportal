@@ -76,6 +76,55 @@ final class RemoteChunkMesh {
     }
 
     /**
+     * 诊断用：汇总第一个非空 {@code RenderType} 分组的第一个顶点原始数值，以及各分组的顶点数。
+     *
+     * <p>为什么要直接读这些数：A/B 测试立方体已经证明"离屏渲染 → 合成回屏幕"这条管线
+     * 本身是通的（玩家确实看到了测试几何，只是贴图色不对——那是测试代码自己的 UV 取值问题，
+     * 不影响这个结论）。真正的嫌疑缩小到了 {@link #bakeChunk} 烘焙出来的真实顶点数据本身：
+     * 如果光照贴图坐标（{@code lightU,lightV}，对应 {@code setUv2}）被烘焙成了接近 0 的暗值，
+     * 或者顶点色被烘焙成了接近黑色，这批几何在视觉上就会和离屏缓冲本来就是纯黑的清屏背景
+     * 融为一体——表现正好是玩家看到的"纯空"。不读数字就只能继续猜，这里把它钉死。
+     */
+    String describeFirstVertex() {
+        if (groups.isEmpty()) {
+            return "no-groups";
+        }
+        StringBuilder sb = new StringBuilder();
+        boolean first = true;
+        for (Map.Entry<RenderType, float[]> entry : groups.entrySet()) {
+            float[] data = entry.getValue();
+            int vertexCount = data.length / FLOATS_PER_VERTEX;
+            if (!first) {
+                sb.append(' ');
+            }
+            first = false;
+            sb.append(renderTypeShortName(entry.getKey())).append("=").append(vertexCount);
+        }
+        // 取第一个非空分组的第一个顶点，原始烘焙值（相对锚点的坐标，不做相机相对化）。
+        for (Map.Entry<RenderType, float[]> entry : groups.entrySet()) {
+            float[] data = entry.getValue();
+            if (data.length < FLOATS_PER_VERTEX) {
+                continue;
+            }
+            sb.append(" first(").append(renderTypeShortName(entry.getKey())).append(")=")
+                    .append(String.format(java.util.Locale.ROOT,
+                            "pos=(%.2f,%.2f,%.2f) uv=(%.3f,%.3f) uv2=(%d,%d) color=(%d,%d,%d,%d) normal=(%.2f,%.2f,%.2f)",
+                            data[0], data[1], data[2], data[3], data[4],
+                            (int) data[5], (int) data[6],
+                            (int) data[7], (int) data[8], (int) data[9], (int) data[10],
+                            data[11], data[12], data[13]));
+            break;
+        }
+        return sb.toString();
+    }
+
+    private static String renderTypeShortName(RenderType type) {
+        String full = type.toString();
+        int slash = full.lastIndexOf('/');
+        return slash >= 0 ? full.substring(slash + 1) : full;
+    }
+
+    /**
      * 烘焙一个区块在 {@code [minY, maxY)} 内的暴露面。
      *
      * <p>只处理"服务端真的下发过、且不是整段空气"的区段（{@link RemoteChunkData#sectionHasBlocks}）：
@@ -134,7 +183,14 @@ final class RemoteChunkMesh {
                         }
                         RenderType type = ItemBlockRenderTypes.getChunkRenderType(state);
                         Capture capture = captures.computeIfAbsent(type, ignored -> new Capture());
+                        // 每个方块必须先平移到自己在世界坐标里的位置（与顶层 -anchor 平移叠加后
+                        // 得到「世界坐标 - 锚点」），再烘焙，结束后立刻弹栈还原到区块基准姿态；
+                        // 之前这里漏了逐方块的 pushPose/translate/popPose，导致整区块方块全部
+                        // 叠在同一个锚点附近的同一个点上。
+                        poseStack.pushPose();
+                        poseStack.translate(pos.getX(), pos.getY(), pos.getZ());
                         dispatcher.renderBatched(state, pos, view, poseStack, capture, false, random);
+                        poseStack.popPose();
                     }
                 }
             }
