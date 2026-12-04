@@ -619,6 +619,7 @@ public final class PortalRenderHook {
                         + " " + recursionDiag
                         + " " + playerDiag
                         + " " + lpFilterDiag
+                        + " remote(" + RemoteTerrainRenderer.probe() + ")"
                         + (lastFailure == null ? "" : " lastFailure=" + lastFailure));
         PortalRenderDebugLogger.publish(snapshot);
     }

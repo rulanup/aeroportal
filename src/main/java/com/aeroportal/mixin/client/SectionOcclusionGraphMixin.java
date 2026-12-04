@@ -134,6 +134,29 @@ public abstract class SectionOcclusionGraphMixin {
             PortalSectionProbe.recordCollection(PortalRenderHook.currentRenderDepth(), 0, 0, 0, 0);
             return;
         }
+        // 与 LevelRendererMixin#aeroportal$collectPortalSections 同一个盲区：这是实际驱动
+        // renderLevel 内部填充的生产路径（经 update/addSectionsInFrustum 钩进来），
+        // 虚拟相机落在主相机 ViewArea 网格之外时，this.viewArea.sections 里全是围着主相机
+        // 的区段，用虚拟视锥去扫只会扫出"主相机周边碰巧落入虚拟视锥边缘"的几何巧合——
+        // 门框内细绿带/孤立三角锥就是这条路径画出来的，必须在这里同样钉死为空。
+        // 判据与 LevelRendererMixin 共用同一个纯函数（SectionListLock#shouldForceEmptyOutsideViewArea），
+        // 避免两处各写一份条件、行为漂移。
+        if (this.viewArea.sections.length > 0) {
+            Minecraft minecraft = Minecraft.getInstance();
+            boolean insideMainViewArea = effectiveCamPos != null
+                    && minecraft.levelRenderer instanceof com.aeroportal.client.PortalLevelRendererState state
+                    && state.aeroportal$isInsideViewArea(effectiveCamPos.x, effectiveCamPos.z);
+            if (SectionListLock.shouldForceEmptyOutsideViewArea(portalPass, effectiveCamPos != null, insideMainViewArea)) {
+                int depth = PortalRenderHook.currentRenderDepth();
+                if (outerDepth) {
+                    PortalRenderHook.probeViewAreaSections = this.viewArea.sections.length;
+                    PortalRenderHook.probeSectionsInFrustum = 0;
+                }
+                PortalSectionProbe.recordCollection(depth, 0, 0, 0, 0);
+                SectionListLock.markForcedEmpty(depth);
+                return;
+            }
+        }
         int total = 0;
         int compiled = 0;
         int drawableSolid = 0;
@@ -207,5 +230,10 @@ public abstract class SectionOcclusionGraphMixin {
         }
         SectionListLock.captureSnapshot(PortalRenderHook.isRenderingPortalView(),
                 PortalRenderHook.currentRenderDepth(), visibleSections);
+        if (PortalRenderHook.isRenderingPortalView()) {
+            // 本次是正常收集（走完了完整视锥扫描，哪怕结果本身是空），清掉可能残留的
+            // "显式空"标记——同一层下一次若换回正常路径，不该被上一次的空判定误伤。
+            SectionListLock.clearForcedEmpty(PortalRenderHook.currentRenderDepth());
+        }
     }
 }

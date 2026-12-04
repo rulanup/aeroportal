@@ -116,6 +116,31 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
         if (this.viewArea == null || this.viewArea.sections == null || activeFrustum == null) {
             return -1;
         }
+        // 虚拟相机落在主相机 ViewArea 网格之外时，this.viewArea.sections 里的每一个区段都围着
+        // 主相机本身，不是围着虚拟相机/出口门。拿虚拟视锥去扫这张网格，命中的只会是"主相机周围
+        // 哪一小块 AABB 碰巧落进虚拟视锥锥体边缘"的几何巧合——这正是"门框内细绿带/远处孤立三角锥"
+        // 的根因：它把主相机自己的地形误当成了出口地形画出来。此时必须交回空列表，近景全权交给
+        // RemoteTerrainRenderer（它用的是同一个 aeroportal$isInsideViewArea 判据，参见
+        // PortalRenderHook 里 virtualInsideGrid 的计算），不能再让两条路径都"各画一半"。
+        Vec3 camPos = PortalRenderContext.virtualCameraPos();
+        boolean insideMainViewArea = camPos != null && aeroportal$isInsideViewArea(camPos.x, camPos.z);
+        if (SectionListLock.shouldForceEmptyOutsideViewArea(
+                PortalRenderHook.isRenderingPortalView(), camPos != null, insideMainViewArea)) {
+            this.visibleSections.clear();
+            if (PortalRenderHook.isRenderingPortalView()) {
+                int depth = PortalRenderHook.currentRenderDepth();
+                if (depth == 1) {
+                    PortalRenderHook.probeViewAreaSections = this.viewArea.sections.length;
+                    PortalRenderHook.probeSectionsInFrustum = 0;
+                }
+                PortalSectionProbe.recordCollection(depth, 0, 0, 0, 0);
+                // captureSnapshot 对空列表直接早退（见其注释），不会覆盖掉上一帧遗留的非空快照；
+                // 必须显式标记"这一层本次收集就是空的"，否则 applyFrustum/绘制期兜底会把这份
+                // 空判定当成"还没收集"，转头又用主相机自己的视锥把列表重新填满。
+                SectionListLock.markForcedEmpty(depth);
+            }
+            return 0;
+        }
         this.visibleSections.clear();
         int total = 0;
         int count = 0;
@@ -141,7 +166,8 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
                 }
             }
         }
-        Vec3 camPos = PortalRenderContext.virtualCameraPos();
+        // camPos 已在上面声明过（判定是否在 ViewArea 内时用过），这里直接复用，
+        // 避免同一方法内重复声明同名局部变量导致编译失败。
         if (camPos != null && this.visibleSections.size() > 1) {
             final double cx = camPos.x;
             final double cy = camPos.y;
@@ -166,6 +192,9 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
             }
             PortalSectionProbe.recordCollection(depth, count, compiled, drawableSolid, drawableAny);
             SectionListLock.captureSnapshot(true, depth, this.visibleSections);
+            // 本次是正常收集（走完了完整扫描），清掉可能残留的"显式空"标记，
+            // 否则下一次 applyFrustum/绘制期检查会把这次真实收集误判成仍处于强制清空状态。
+            SectionListLock.clearForcedEmpty(depth);
         }
         return count;
     }
@@ -217,6 +246,18 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
     @Inject(method = "applyFrustum", at = @At("HEAD"), cancellable = true)
     private void aeroportal$lockVisibleSections(Frustum frustum, CallbackInfo ci) {
         int depth = PortalRenderHook.currentRenderDepth();
+        // 显式空判定优先于"收集数"判据：虚拟相机落在 ViewArea 外时收集数本就是 0，
+        // 若不单独拦，shouldSkipApplyFrustum(collected=0) 会判 false，放任原版用主相机的
+        // offsetFrustum 重新扫一遍 viewArea.sections——那正是误把主相机周边地形画成
+        // 出口地形的根因，必须在这里连同"收集数为 0"一起拦下来。
+        if (PortalRenderHook.isRenderingPortalView() && SectionListLock.isForcedEmpty(depth)) {
+            this.visibleSections.clear();
+            if (depth == 1) {
+                PortalRenderHook.probeApplyFrustumBlocked = true;
+            }
+            ci.cancel();
+            return;
+        }
         int collected = SectionListLock.snapshotSize(depth) > 0
                 ? SectionListLock.snapshotSize(depth)
                 : PortalRenderHook.probeSectionsInFrustum;
@@ -236,9 +277,17 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
     private void aeroportal$restoreVisibleSectionsAfterSetup(Camera camera, Frustum frustum,
                                                              boolean hasCapturedFrustum, boolean spectator,
                                                              CallbackInfo ci) {
-        if (PortalRenderHook.isRenderingPortalView()) {
-            SectionListLock.restoreSnapshot(true, PortalRenderHook.currentRenderDepth(), this.visibleSections);
+        if (!PortalRenderHook.isRenderingPortalView()) {
+            return;
         }
+        int depth = PortalRenderHook.currentRenderDepth();
+        if (SectionListLock.isForcedEmpty(depth)) {
+            // 没有非空快照可还原（空列表从不进 captureSnapshot），但状态仍必须钉死为空：
+            // 任何中途路径（原版兜底 / 兼容模组）往列表里塞的区段都是围着主相机的误判几何。
+            this.visibleSections.clear();
+            return;
+        }
+        SectionListLock.restoreSnapshot(true, depth, this.visibleSections);
     }
 
     /**
@@ -249,9 +298,15 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
     private void aeroportal$restoreVisibleSectionsBeforeDraw(RenderType type, double camX, double camY, double camZ,
                                                             Matrix4f frustumMatrix, Matrix4f projectionMatrix,
                                                             CallbackInfo ci) {
-        if (PortalRenderHook.isRenderingPortalView()) {
-            SectionListLock.restoreSnapshot(true, PortalRenderHook.currentRenderDepth(), this.visibleSections);
+        if (!PortalRenderHook.isRenderingPortalView()) {
+            return;
         }
+        int depth = PortalRenderHook.currentRenderDepth();
+        if (SectionListLock.isForcedEmpty(depth)) {
+            this.visibleSections.clear();
+            return;
+        }
+        SectionListLock.restoreSnapshot(true, depth, this.visibleSections);
     }
 
     /**
@@ -276,6 +331,18 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
             return;
         }
         int depth = PortalRenderHook.currentRenderDepth();
+        if (SectionListLock.isForcedEmpty(depth)) {
+            // 虚拟相机在 ViewArea 外的这一层本就该是空：不重填，也不让任何中途改动的列表
+            // 蒙混过关进入绘制统计。
+            this.visibleSections.clear();
+            if (depth == 1) {
+                PortalRenderHook.probeVisibleAtDraw = 0;
+                PortalRenderHook.probeDrawableSections = 0;
+                PortalRenderHook.probeDrawnCenter = "none";
+            }
+            PortalSectionProbe.recordDraw(depth, 0, 0, "none");
+            return;
+        }
         // 兜底：若快照未命中且长度仍与收集数不一致，按虚拟视锥重填
         int expected = SectionListLock.snapshotSize(depth) > 0
                 ? SectionListLock.snapshotSize(depth)

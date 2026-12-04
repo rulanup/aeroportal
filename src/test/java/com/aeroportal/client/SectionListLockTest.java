@@ -106,4 +106,64 @@ class SectionListLockTest {
         assertEquals(-1, SectionListLock.snapshotSize(1));
         assertEquals(1, SectionListLock.snapshotSize(2));
     }
+
+    /**
+     * 显式"强制为空"状态的真值表。
+     *
+     * <p>真机根因：虚拟相机落在主相机 ViewArea 网格之外时，收集阶段必须交回空列表，
+     * 但空列表天生不会进 {@link SectionListLock#captureSnapshot}（见其对空列表的早退），
+     * 于是单凭"有没有快照"分不清"还没收集"与"收集后确实为空"。{@code markForcedEmpty}
+     * 就是补上这个区分：标记为真时，{@code applyFrustum}/绘制期兜底都不得再让任何路径
+     * 往列表里塞回区段——这是"门框内细绿带/孤立三角锥"那个 bug 的根治点。
+     */
+    @Test
+    void forcedEmptyMarksAndClearsIndependentlyOfSnapshot() {
+        assertFalse(SectionListLock.isForcedEmpty(1), "初始状态不得是强制为空");
+
+        SectionListLock.markForcedEmpty(1);
+        assertTrue(SectionListLock.isForcedEmpty(1), "标记后必须读到强制为空");
+        // markForcedEmpty 必须同时清掉旧快照：否则 restoreSnapshot 会拿上一帧的非空快照
+        // 把刚清空的列表重新填满，等于白标记。
+        assertEquals(-1, SectionListLock.snapshotSize(1),
+                "强制为空时不得残留旧快照，否则 restoreSnapshot 会把列表重新填满");
+
+        SectionListLock.clearForcedEmpty(1);
+        assertFalse(SectionListLock.isForcedEmpty(1), "清除后必须恢复为非强制为空");
+    }
+
+    @Test
+    void forcedEmptyIsIsolatedByDepthAndResetByClearDepthAndResetAll() {
+        SectionListLock.markForcedEmpty(1);
+        SectionListLock.markForcedEmpty(2);
+        assertTrue(SectionListLock.isForcedEmpty(1));
+        assertTrue(SectionListLock.isForcedEmpty(2));
+
+        // clearDepth 只清自己那一层，不能把别的递归深度一起误清
+        SectionListLock.clearDepth(1);
+        assertFalse(SectionListLock.isForcedEmpty(1), "clearDepth 必须清掉对应深度的强制空标记");
+        assertTrue(SectionListLock.isForcedEmpty(2), "clearDepth(1) 不得影响 depth=2 的标记");
+
+        SectionListLock.resetAll();
+        assertFalse(SectionListLock.isForcedEmpty(2), "resetAll 必须清空所有深度的强制空标记");
+    }
+
+    /**
+     * {@code shouldForceEmptyOutsideViewArea} 的真值表：三个输入里只要有一个不满足就不能强制为空。
+     *
+     * <p>这是从两处 Mixin（{@code LevelRendererMixin#aeroportal$collectPortalSections}、
+     * {@code SectionOcclusionGraphMixin#aeroportal$collectFromViewArea}）里抽出来的共享纯判据，
+     * 单独钉死它能在没有真机环境的前提下覆盖"虚拟相机落在主相机 ViewArea 外必须交回空列表"这条修复。
+     */
+    @Test
+    void forceEmptyOutsideViewAreaOnlyWhenAllThreeConditionsHold() {
+        assertTrue(SectionListLock.shouldForceEmptyOutsideViewArea(true, true, false),
+                "离屏通道 + 有虚拟相机坐标 + 落在网格外，必须强制为空");
+
+        assertFalse(SectionListLock.shouldForceEmptyOutsideViewArea(false, true, false),
+                "不在离屏通道时不得强制为空：主画面通道必须交给原版");
+        assertFalse(SectionListLock.shouldForceEmptyOutsideViewArea(true, false, false),
+                "没有虚拟相机坐标（退化场景）时判据不适用，不得强制为空");
+        assertFalse(SectionListLock.shouldForceEmptyOutsideViewArea(true, true, true),
+                "虚拟相机确实在主相机网格内时是正常场景，必须走标准收集，不得强制为空");
+    }
 }
