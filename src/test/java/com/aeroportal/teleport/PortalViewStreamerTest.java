@@ -18,11 +18,24 @@ class PortalViewStreamerTest {
         assertFalse(PortalViewStreamer.needsRemoteStreaming(8.0, 8.0, 2, 0, 0));
     }
 
-    /** 视距内（含边缘余量）：仍然交给原版。 */
+    /** 中远距离（实机日志里的 200~260 格）：区块虽在视距内，但 ViewArea 边缘会切掉出口，必须提前推送。 */
+    @Test
+    void midRangeExitIsStreamedBeforeItLeavesTheViewDistance() {
+        // 视距 12 → 安全半径 128 格；出口区块中心 248 格，属于"区块已同步但画不出来"的区间
+        assertTrue(PortalViewStreamer.needsRemoteStreaming(0.0, 0.0, 12, 15, 0));
+        assertFalse(PortalViewStreamer.needsRemoteStreaming(0.0, 0.0, 12, 2, 0));
+    }
+
+    /**
+     * 视距内：仍然交给原版。
+     *
+     * <p>安全半径现在是 {@code max(32, (viewDistance - 4) * 16)}（与渲染侧同一口径），
+     * 所以"近"的判据也跟着变：视距 12 时 40 格外仍算近；视距 2 时下限 32 格，隔壁区块不推送。
+     */
     @Test
     void exitInsideClientViewDistanceNeedsNoStreaming() {
-        // 视距 2 区块 → 覆盖 (2+1)*16 = 48 格；出口区块中心在 40 格外
-        assertFalse(PortalViewStreamer.needsRemoteStreaming(0.0, 0.0, 2, 2, 0));
+        assertFalse(PortalViewStreamer.needsRemoteStreaming(0.0, 0.0, 12, 2, 0));
+        assertFalse(PortalViewStreamer.needsRemoteStreaming(0.0, 0.0, 2, 1, 0));
     }
 
     /** 超出视距：必须走流式旁路。 */

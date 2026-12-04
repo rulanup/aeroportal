@@ -83,15 +83,37 @@ final class RemoteChunkMesh {
      */
     static RemoteChunkMesh bake(RemoteChunkData chunk, RemoteBlockView view, int minY, int maxY,
                                 BlockRenderDispatcher dispatcher, double anchorX, double anchorY, double anchorZ) {
+        return bakeChunk(chunk.chunkX(), chunk.chunkZ(), chunk::sectionHasBlocks, view, minY, maxY,
+                dispatcher, anchorX, anchorY, anchorZ);
+    }
+
+    /**
+     * 烘焙<b>本地已加载</b>的区块（数据来自客户端真实世界，见 {@link RemoteBlockView}）。
+     *
+     * <p>没有 {@link RemoteChunkData} 可以问"哪些区段非空"，所以按竖直窗口扫一遍；
+     * 窗口是门心 ±48 格（6 个区段），代价可控。
+     */
+    static RemoteChunkMesh bakeLocal(int chunkX, int chunkZ, RemoteBlockView view, int minY, int maxY,
+                                     BlockRenderDispatcher dispatcher,
+                                     double anchorX, double anchorY, double anchorZ) {
+        return bakeChunk(chunkX, chunkZ, section -> true, view, minY, maxY, dispatcher,
+                anchorX, anchorY, anchorZ);
+    }
+
+    private static RemoteChunkMesh bakeChunk(int chunkX, int chunkZ,
+                                             java.util.function.IntPredicate sectionHasBlocks,
+                                             RemoteBlockView view, int minY, int maxY,
+                                             BlockRenderDispatcher dispatcher,
+                                             double anchorX, double anchorY, double anchorZ) {
         Map<RenderType, Capture> captures = new LinkedHashMap<>();
         PoseStack poseStack = new PoseStack();
         // 顶点存成「相对锚点」：renderBatched 走 poseStack.last().pose()，平移一次即可。
         poseStack.translate(-anchorX, -anchorY, -anchorZ);
         RandomSource random = RandomSource.create();
-        int baseX = chunk.chunkX() << 4;
-        int baseZ = chunk.chunkZ() << 4;
+        int baseX = chunkX << 4;
+        int baseZ = chunkZ << 4;
         for (int section = 0; section < RemoteChunkData.SECTION_COUNT; section++) {
-            if (!chunk.sectionHasBlocks(section)) {
+            if (!sectionHasBlocks.test(section)) {
                 continue;
             }
             int sectionBaseY = RemoteChunkData.sectionBaseY(section);
@@ -120,6 +142,7 @@ final class RemoteChunkMesh {
         if (captures.isEmpty()) {
             return new RemoteChunkMesh(Map.of(), 0, anchorX, anchorY, anchorZ);
         }
+        // 本地烘焙没有区段级空判据，整段空气会白扫，但不影响正确性
         Map<RenderType, float[]> groups = new LinkedHashMap<>();
         int quads = 0;
         for (Map.Entry<RenderType, Capture> entry : captures.entrySet()) {

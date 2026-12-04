@@ -105,8 +105,11 @@ public final class PortalViewStreamer {
         if (!Double.isFinite(playerX) || !Double.isFinite(playerZ)) {
             return false;
         }
-        // 原版按视距（区块）同步，边缘还有一个区块的余量；这里多留 1 区块，宁可少发也不要重复发。
-        double reach = (Math.max(0, clientViewDistance) + 1.0) * 16.0;
+        // 原版只保证"视距内"的区块会进客户端，但**进得了 ClientChunkCache 不等于画得出来**：
+        // 离屏通道复用主相机的 ViewArea 网格，出口落在网格外时原版一个区段都取不到（中远距离盲区）。
+        // 因此提前 (viewDistance - 4) 个区块就开始推送，把 200~260 格这种"区块已同步但画不到"的距离也盖住。
+        // 下限 32 格：视距极小的客户端（或测试夹具）也要能拿到出口区块。
+        double reach = Math.max(32.0, (Math.max(0, clientViewDistance) - 4) * 16.0);
         double dx = (exitChunkX << 4) + 8.0 - playerX;
         double dz = (exitChunkZ << 4) + 8.0 - playerZ;
         return dx * dx + dz * dz > reach * reach;

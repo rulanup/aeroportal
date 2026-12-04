@@ -24,13 +24,29 @@ import net.minecraft.world.level.material.FluidState;
 final class RemoteBlockView implements BlockAndTintGetter {
 
     private final Map<Long, RemoteChunkData> chunks;
+    private final net.minecraft.world.level.Level local;
     private final int minY;
     private final int maxY;
 
     RemoteBlockView(Map<Long, RemoteChunkData> chunks, int minY, int maxY) {
+        this(chunks, null, minY, maxY);
+    }
+
+    /**
+     * @param local 客户端真实世界。中远距离门对的出口区块往往**已经在本地**，
+     *              只是落在主相机 ViewArea 之外画不出来；这种区块直接读真实世界，
+     *              方块状态与光照都是最新的，不必干等网络包。
+     */
+    RemoteBlockView(Map<Long, RemoteChunkData> chunks, net.minecraft.world.level.Level local,
+                    int minY, int maxY) {
         this.chunks = chunks;
+        this.local = local;
         this.minY = minY;
         this.maxY = maxY;
+    }
+
+    private boolean localLoaded(BlockPos pos) {
+        return local != null && local.hasChunkAt(pos);
     }
 
     private static long key(int chunkX, int chunkZ) {
@@ -41,6 +57,9 @@ final class RemoteBlockView implements BlockAndTintGetter {
     public BlockState getBlockState(BlockPos pos) {
         if (pos.getY() < minY || pos.getY() >= maxY) {
             return Blocks.AIR.defaultBlockState();
+        }
+        if (localLoaded(pos)) {
+            return local.getBlockState(pos);
         }
         RemoteChunkData chunk = chunks.get(key(pos.getX() >> 4, pos.getZ() >> 4));
         if (chunk == null) {
@@ -90,6 +109,9 @@ final class RemoteBlockView implements BlockAndTintGetter {
 
     @Override
     public int getBrightness(LightLayer layer, BlockPos pos) {
+        if (localLoaded(pos)) {
+            return local.getBrightness(layer, pos);
+        }
         RemoteChunkData chunk = chunks.get(key(pos.getX() >> 4, pos.getZ() >> 4));
         if (chunk == null) {
             return layer == LightLayer.SKY ? 15 : 0;

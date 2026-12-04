@@ -1126,7 +1126,12 @@ public final class PortalRenderHook {
                     // 超远门对：出口区块不在客户端区块表里时，原版离屏渲染只能画到天空。
                     // 这里在同一 FBO、同一虚拟相机视图/投影下，用服务端流式下发的区块补画真实方块；
                     // 视距内的门不走这条路径（shouldDrawRemote 会返回 false），行为与之前完全一致。
-                    if (RemoteTerrainRenderer.shouldDrawRemote(minecraft, mirrorTarget)) {
+                    // 判定必须同时看"区块在不在本地"和"虚拟相机在不在主相机的 ViewArea 里"：
+                    // 中远距离门对（约 200~260 格）区块已同步、却落在网格外，只看前者会留下整片空洞。
+                    boolean virtualInsideGrid = levelRendererState == null
+                            || levelRendererState.aeroportal$isInsideViewArea(renderEye.x, renderEye.z);
+                    if (RemoteTerrainRenderer.shouldDrawRemote(minecraft, mirrorTarget, renderEye,
+                            new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z), virtualInsideGrid)) {
                         // 视锥裁剪必须用虚拟相机的位置，不能用主相机（两者相差整段门距）。
                         RemoteTerrainRenderer.render(minecraft,
                                 minecraft.level.dimension().location().toString(),
