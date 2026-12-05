@@ -11,6 +11,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.Level;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -106,6 +108,73 @@ public final class ClientPortalSubscription {
                 fresh.size(), subscribedIds.size());
     }
 
+    /**
+     * 远端实体的每帧推进：插值基准（{@code lastUpdateTick}）与"这一帧有没有新数据"都靠它。
+     *
+     * <p><b>为什么单独一个订阅方法，而不是塞进 {@link #onClientTick}</b>：那个方法有三处早退
+     * ——冒烟模式整段跳过、没有玩家/连接、门列表为空——每一处都会让实体插值停摆。
+     * 停摆的实机表现是"门里生物定格在收到 spawn 的那一帧"，而且只在特定状态下出现，很难归因。
+     * 实体表自己的生命周期（清空）由 {@link #clearWorldState} 与卸载包负责，不依赖这里。
+     *
+     * <p>顺序无关：它与其它 {@code ClientTickEvent.Post} 订阅者之间没有共享可变状态，
+     * 渲染侧读的是插值结果，差一 tick 只影响一帧的插值起点。
+     */
+    @SubscribeEvent
+    public static void onClientTickRemoteEntities(ClientTickEvent.Post event) {
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft.level == null) {
+            // 世界未就绪时表里不该有东西（切世界/断线都走 clearWorldState），
+            // 这里直接跳过，免得 store 内部按 level 取维度时踩空。
+            return;
+        }
+        RemoteEntityStore.tick(minecraft);
+    }
+
+    /**
+     * 门被移除时的远端实体清理（在 {@link PortalRemovalCleanup#apply} <b>之前</b>调用）。
+     *
+     * <p><b>为什么必须排在 apply 之前</b>：维度信息只存在于被删的那条 {@code PortalLink} 上
+     * （{@code link.dimB()}），而 {@code apply} 第一件事就是把它们从 {@link ClientPortalCache} 摘掉，
+     * 摘完就再也问不出"这扇门看向哪个维度"。
+     *
+     * <p><b>口径必须与 {@link PortalRemovalCleanup} 一致</b>：那边只按 {@code dimB} 收集维度
+     * （远端数据永远属于"透过门看过去的那一侧"），并且只在"剩余门不再引用该维度"时才释放
+     * 该维度的共享状态。这里照抄同一套判断，否则会出现两种错位：
+     * 少清——被删门是某维度的最后一个引用，实体永远留在表里（画面上是门没了但生物还飘在原地）；
+     * 多清——同维度还有别的门在用，把它们的生物一起抹掉。
+     *
+     * <p>不在这里碰区块：区块的引用计数回收是 {@code apply} 的职责（保留集合口径），
+     * 这里只补实体这一层，避免两条清理逻辑各算一遍半径。
+     */
+    public static void onPortalsRemoved(Collection<UUID> removedIds) {
+        if (removedIds == null || removedIds.isEmpty()) {
+            return;
+        }
+        Set<UUID> ids = new LinkedHashSet<>(removedIds);
+        Set<ResourceKey<Level>> dimensions = new LinkedHashSet<>();
+        List<PortalLink> remaining = new ArrayList<>();
+        for (PortalLink link : ClientPortalCache.links()) {
+            if (link == null) {
+                continue;
+            }
+            if (ids.contains(link.id())) {
+                if (link.dimB() != null) {
+                    dimensions.add(link.dimB());
+                }
+            } else {
+                remaining.add(link);
+            }
+        }
+        for (ResourceKey<Level> dimension : dimensions) {
+            if (PortalRemovalCleanup.dimensionStillReferenced(remaining, dimension)) {
+                continue;
+            }
+            // 维度串的写法必须与网络包一致（服务端发的就是 dim.location().toString()），
+            // 否则清的是一个永远不会被写入的键，等于没清。
+            RemoteEntityStore.clearDimension(dimension.location().toString());
+        }
+    }
+
     /** 断线时远端数据和订阅记录全部失效。 */
     @SubscribeEvent
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
@@ -129,6 +198,10 @@ public final class ClientPortalSubscription {
         RemoteChunkStorage.clear();
         RemoteDimensionStateCache.clear();
         RemoteTerrainRenderer.reset();
+        // 远端实体与区块同寿命：区块没了，按远端坐标画出来的生物就没有立足的地形。
+        // 漏掉这一步的实机表现是"退出重进后门里站着上一局的人形"，因为它们只在
+        // 服务端主动发 remove 时才会消失，而重连后的新会话并不知道旧的那批 id。
+        RemoteEntityStore.clearAll();
     }
 
     private static void reset() {

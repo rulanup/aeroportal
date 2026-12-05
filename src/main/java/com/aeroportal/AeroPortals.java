@@ -213,16 +213,24 @@ public class AeroPortals {
     }
 
     /**
-     * 远端视区方块增量推送的 flush 点。
+     * 远端视区推送的 flush 点：方块增量 + 实体快照。
      *
      * <p><b>必须是 LOWEST</b>：订阅表由 {@code PortalViewStreamer.tick} 在
      * {@code PortalTeleportService} 的 NORMAL 处理器里每 tick 重算，flush 排在它之后
      * 才能让「本 tick 刚订阅上来的门」立刻收到方块更新；排在前面会永远晚一 tick。
      * 与姿态刷新拆成两个处理器，是为了不让「晚一 tick 无所谓」的推送去拖慢姿态刷新。
+     *
+     * <p><b>远端实体为什么也挂在这里</b>：{@code RemoteEntityStreamer.tick} 读的是同一张
+     * 订阅表（哪些玩家正对着哪扇门、目标维度与目标区块），口径与方块推送完全一致。
+     * 它同样必须排在 {@code PortalTeleportService} 的 NORMAL 之后——否则玩家刚走近门口时，
+     * 这一 tick 拿到的是上一 tick 的订阅快照，门内生物要等下一 tick 才出现（表现为
+     * 「门已经画出来了，里面的人慢半拍才冒出来」）。方块与实体放在同一个处理器里，
+     * 还顺带保证了两者用同一份订阅快照，不会出现「方块按新区域推、实体按旧区域推」的错位。
      */
     @SubscribeEvent(priority = net.neoforged.bus.api.EventPriority.LOWEST)
     public void onServerTickFlushRemoteUpdates(net.neoforged.neoforge.event.tick.ServerTickEvent.Post event) {
         com.aeroportal.teleport.RemoteViewBlockWatcher.tick(event.getServer());
+        com.aeroportal.teleport.RemoteEntityStreamer.tick(event.getServer());
     }
 
     /**
@@ -253,6 +261,9 @@ public class AeroPortals {
     @SubscribeEvent
     public void onServerStopping(net.neoforged.neoforge.event.server.ServerStoppingEvent event) {
         com.aeroportal.teleport.RemoteViewBlockWatcher.reset();
+        // 实体的追踪表按「玩家 × 实体」记账，里面存着真实 Entity 引用；
+        // 集成服务器重开世界时不清就会指着上一个世界的实体发 update（甚至 NPE）。
+        com.aeroportal.teleport.RemoteEntityStreamer.reset();
         com.aeroportal.server.CrossPortalDiggingService.reset();
         com.aeroportal.server.CrossPortalContainerSession.reset();
         com.aeroportal.server.CrossPortalSoundForwarder.reset();

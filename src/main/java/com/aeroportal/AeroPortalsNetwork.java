@@ -1,6 +1,7 @@
 package com.aeroportal;
 
 import com.aeroportal.client.ClientPortalCache;
+import com.aeroportal.client.ClientPortalSubscription;
 import com.aeroportal.client.LoadingScreenSuppression;
 import com.aeroportal.client.RemoteDimensionState;
 import com.aeroportal.client.RemoteDimensionStateCache;
@@ -11,6 +12,10 @@ import com.aeroportal.net.CrossPortalDigPayload;
 import com.aeroportal.net.CrossPortalInteractPayload;
 import com.aeroportal.net.CrossPortalSoundPayload;
 import com.aeroportal.net.RemoteBlockUpdatePayload;
+import com.aeroportal.net.RemoteEntityRemovePayload;
+import com.aeroportal.net.RemoteEntitySpawnPayload;
+import com.aeroportal.net.RemoteEntityUpdatePayload;
+import com.aeroportal.client.RemoteEntityStore;
 import com.aeroportal.net.PortalChunkPayload;
 import com.aeroportal.net.PortalChunkUnloadPayload;
 import com.aeroportal.net.PortalConnectorActionPayload;
@@ -67,6 +72,53 @@ public final class AeroPortalsNetwork {
         return ResourceKey.create(Registries.DIMENSION, ResourceLocation.parse(dimension));
     }
 
+    /**
+     * 网络来的维度串是不可信输入：{@code null} 哨兵会被编码成空串。
+     *
+     * <p>远端实体表直接以字符串为键（服务端发的就是 {@code dim.location().toString()}），
+     * 所以这里不做解析，只挡住空串/null——它们只可能来自旧版本或手改包，
+     * 收下会变成一份永远没人读、也不会被任何清理链路命中的表。
+     */
+    private static boolean validDimension(String dimension) {
+        return dimension != null && !dimension.isEmpty();
+    }
+
+    /**
+     * 区块区域卸载之后，同步收掉那片区域对应的远端实体。
+     *
+     * <h2>为什么必须按 {@code radiusChunks} 分两种情形</h2>
+     * <p>服务端 {@code PortalViewStreamer#unloadUnused} 有两条出口，半径就是它们的区分信号：
+     * <ul>
+     *   <li>{@code radius = STREAM_RADIUS_CHUNKS}：<b>整片退休</b>——这名玩家在这个方向上已经
+     *       没有任何仍在用的目标，客户端整片区域都不要了；</li>
+     *   <li>{@code radius = 0}：<b>逐块差集</b>——同一片区域里还有别的门（或新目标）要保留一部分，
+     *       于是只把差集里的单个区块逐个释放。{@link RemoteChunkStorage#clearRegion} 对 0
+     *       的处理就是"只删中心那一块"。</li>
+     * </ul>
+     *
+     * <p>实体是按"维度 + 坐标"记账的，不按区块记账，所以只有整片退休才谈得上"这片区域不要了"。
+     * 跟着逐块差集去清维度会把另一扇门里还在动的生物一起抹掉，而服务端的追踪表并不知道客户端
+     * 清过，要等实体离开再回来才会重发 spawn——实机表现就是"旁边的门里生物集体消失一段时间"。
+     *
+     * <h2>为什么还要再判一次"这个维度还有没有远端区块"</h2>
+     * <p>实体表按维度存，粒度比区块粗一层：整片退休时，同维度完全可能还有另一扇门的区块活着
+     * （玩家的两个目标分处不同区域）。此时清维度同样是过度清理。远端区块全部清空是
+     * "这个维度对客户端已经没有意义"的充分条件，拿它当闸门比按门 id 记账便宜，
+     * 也不需要客户端知道服务端的订阅表。
+     */
+    private static void clearEntitiesForUnload(PortalChunkUnloadPayload payload, ResourceKey<Level> dimension) {
+        if (payload.radiusChunks() <= 0) {
+            return;
+        }
+        if (RemoteChunkStorage.size(dimension) != 0) {
+            return;
+        }
+        if (!validDimension(payload.dimension())) {
+            return;
+        }
+        RemoteEntityStore.clearDimension(payload.dimension());
+    }
+
     @SubscribeEvent
     public static void register(RegisterPayloadHandlersEvent event) {
         PayloadRegistrar registrar = event.registrar("1").optional();
@@ -77,8 +129,14 @@ public final class AeroPortalsNetwork {
         // 门被移除：客户端摘列表 + 按引用计数释放远端区块/网格/维度状态 + 作废渲染宽限期。
         // 与全量列表同步包并存，理由见 PortalRemovalPayload 的类注释。
         registrar.playToClient(PortalRemovalPayload.TYPE, PortalRemovalPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(
-                        () -> PortalRemovalCleanup.apply(payload.linkIds())));
+                (payload, context) -> context.enqueueWork(() -> {
+                    // 顺序不能反：RemoteEntityStore 的清理要读"被删的那扇门的 dimB"，
+                    // 而 PortalRemovalCleanup.apply 一执行，客户端缓存里就再没有这些门了。
+                    // 口径与 PortalRemovalCleanup 完全一致（只按 dimB 收集维度 + 剩余门仍引用就不清），
+                    // 理由见 ClientPortalSubscription#onPortalsRemoved 的注释。
+                    ClientPortalSubscription.onPortalsRemoved(payload.linkIds());
+                    PortalRemovalCleanup.apply(payload.linkIds());
+                }));
 
         registrar.playToClient(PortalSuppressLoadingPayload.TYPE, PortalSuppressLoadingPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(
@@ -97,9 +155,12 @@ public final class AeroPortalsNetwork {
                 }));
 
         registrar.playToClient(PortalChunkUnloadPayload.TYPE, PortalChunkUnloadPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() ->
-                        RemoteChunkStorage.clearRegion(dimensionKey(payload.dimension()), payload.centerChunkX(),
-                                payload.centerChunkZ(), payload.radiusChunks())));
+                (payload, context) -> context.enqueueWork(() -> {
+                    ResourceKey<Level> dimension = dimensionKey(payload.dimension());
+                    RemoteChunkStorage.clearRegion(dimension, payload.centerChunkX(),
+                            payload.centerChunkZ(), payload.radiusChunks());
+                    clearEntitiesForUnload(payload, dimension);
+                }));
         registrar.playToClient(PortalTerrainPayload.TYPE, PortalTerrainPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() -> RemoteTerrainCache.put(payload)));
         registrar.playToClient(PortalDimensionStatePayload.TYPE, PortalDimensionStatePayload.STREAM_CODEC,
@@ -118,6 +179,37 @@ public final class AeroPortalsNetwork {
         registrar.playToClient(CrossPortalSoundPayload.TYPE, CrossPortalSoundPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(
                         () -> com.aeroportal.client.CrossPortalSoundClient.play(payload)));
+
+        // 远端实体：门内可见的对侧生物。三条包与远端区块/方块同一条口径——服务端权威，
+        // 客户端只把它们放进 RemoteEntityStore，绝不写回原版实体表（那是玩家真正所在维度的）。
+        //
+        // 三条 handler 都先判 context.player()：连接建立前与断开后仍可能收到排队中的包，
+        // 此时 ClientPacketListener 还没有玩家，写进去的东西会在下一次 clearAll 里被抹掉，
+        // 而 spawn 包的解码要过实体类型查表 + 装备物品栈反序列化，白做一次不便宜。
+        // 丢掉是安全的：服务端按 tick 差分重发，下一 tick 就会补上。
+        registrar.playToClient(RemoteEntitySpawnPayload.TYPE, RemoteEntitySpawnPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> {
+                    if (context.player() == null || !validDimension(payload.dimension())) {
+                        return;
+                    }
+                    RemoteEntityStore.onSpawn(payload);
+                }));
+
+        registrar.playToClient(RemoteEntityUpdatePayload.TYPE, RemoteEntityUpdatePayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> {
+                    if (context.player() == null || !validDimension(payload.dimension())) {
+                        return;
+                    }
+                    RemoteEntityStore.onUpdate(payload);
+                }));
+
+        registrar.playToClient(RemoteEntityRemovePayload.TYPE, RemoteEntityRemovePayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> {
+                    if (context.player() == null || !validDimension(payload.dimension())) {
+                        return;
+                    }
+                    RemoteEntityStore.onRemove(payload);
+                }));
 
         // 跨门交互：客户端把"透过门看到的对侧方块 + 命中点"报给服务端，由服务端用自己的
         // 门几何再校验一次（不信任客户端坐标）。place 区分"使用方块"与"贴面放置"。

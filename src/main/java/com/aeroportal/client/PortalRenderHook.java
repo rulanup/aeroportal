@@ -1160,6 +1160,19 @@ public final class PortalRenderHook {
                             RemoteTerrainRenderer.render(minecraft, targetDimension, targetState,
                                     mirrorTarget, renderEye, view, projection, baseProjection);
                         }
+                        // **远端实体的唯一补画点（跨维度）。**
+                        //
+                        // 跨维度分支刻意不重入 `LevelRenderer#renderLevel`（远端地形是自绘网格），
+                        // 所以原版那段 `for (Entity : level.entitiesForRendering())` 根本不存在——
+                        // 门内一个实体都看不到，正是本缺陷的直接成因。
+                        //
+                        // 必须在 `RemoteTerrainRenderer.render` 之后、FBO 仍绑定时画：实体要叠在地形上。
+                        // `standardFrustum` 已按虚拟相机 prepare 过（上面 1109-1110），不能换成主相机视锥。
+                        RemoteEntityRenderer.renderIntoOffscreen(minecraft,
+                                targetDimension.location().toString(), camera, view, projection,
+                                minecraft.renderBuffers().bufferSource(),
+                                event.getPartialTick().getGameTimeDeltaPartialTick(false),
+                                standardFrustum);
                         crossDimensionFrames++;
                         crossDimensionDrawnChunks = RemoteTerrainRenderer.lastDrawnChunks();
                         reentrantRenders++;
@@ -1182,6 +1195,15 @@ public final class PortalRenderHook {
                                     minecraft.level.dimension(),
                                     mirrorTarget, renderEye, view, projection, baseProjection);
                         }
+                        // 同维度的远端实体：重入的 `renderLevel` 只画**本地已追踪**的实体，
+                        // 出口超出原版追踪距离时那些实体根本不在 `ClientLevel` 里，同样看不到。
+                        // 去重由 `RemoteEntityPolicy.shouldDrawMirror` 负责——本地已有的同 UUID 实体
+                        // 已经被上面那次 renderLevel 画过，这里必须跳过，否则就是像素级完全重合的重影。
+                        RemoteEntityRenderer.renderIntoOffscreen(minecraft,
+                                minecraft.level.dimension().location().toString(), camera, view, projection,
+                                minecraft.renderBuffers().bufferSource(),
+                                event.getPartialTick().getGameTimeDeltaPartialTick(false),
+                                standardFrustum);
                         supplementOffscreenLocalPlayer(
                                 minecraft, portalFb, event.getPartialTick(), camera, ghost,
                                 virtual.position(), angles, poseExact, view, projection, isOuterDepth);
