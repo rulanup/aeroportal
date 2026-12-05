@@ -111,7 +111,7 @@ public final class RemoteEntityStore {
         Map<Integer, RemoteEntity> bucket = ENTITIES.computeIfAbsent(dimension, ignored -> new ConcurrentHashMap<>());
         RemoteEntity existing = bucket.get(p.entityId());
         if (existing != null) {
-            existing.shiftTo(p.x(), p.y(), p.z(), p.yRot(), p.xRot(), p.yHeadRot());
+            existing.shiftTo(p.x(), p.y(), p.z(), p.yRot(), p.xRot(), p.yHeadRot(), p.yBodyRot(), tickCounter);
             existing.pose = p.pose();
             existing.flags = p.flags();
             existing.livingFlags = p.livingFlags();
@@ -138,7 +138,7 @@ public final class RemoteEntityStore {
         remote.health = p.health();
         // 首次没有"上一次"，xo 直接取当前值：否则第一帧会从 (0,0,0) 插值到目标位置，
         // 表现为一具残影从世界原点划过屏幕。
-        remote.initializeMotion(p.x(), p.y(), p.z(), p.yRot(), p.xRot(), p.yHeadRot());
+        remote.initializeMotion(p.x(), p.y(), p.z(), p.yRot(), p.xRot(), p.yHeadRot(), p.yBodyRot(), tickCounter);
         remote.lastUpdateTick = tickCounter;
         RemoteEntityFactory.applyState(entity, p.pose(), p.flags(), p.livingFlags(), p.health());
         remote.syncEntity();
@@ -167,7 +167,7 @@ public final class RemoteEntityStore {
             return;
         }
         // 收包只替换目标；*O/current 在后续每个客户端 tick 一起步进，避免网络回调突变角度。
-        remote.shiftTo(p.x(), p.y(), p.z(), p.yRot(), p.xRot(), p.yHeadRot());
+        remote.shiftTo(p.x(), p.y(), p.z(), p.yRot(), p.xRot(), p.yHeadRot(), p.yBodyRot(), tickCounter);
         remote.pose = p.pose();
         remote.flags = p.flags();
         remote.livingFlags = p.livingFlags();
@@ -319,6 +319,8 @@ public final class RemoteEntityStore {
         public volatile float xRot;
         public volatile float yHeadRotO;
         public volatile float yHeadRot;
+        public volatile float yBodyRotO;
+        public volatile float yBodyRot;
 
         private double targetX;
         private double targetY;
@@ -326,6 +328,8 @@ public final class RemoteEntityStore {
         private float targetYRot;
         private float targetXRot;
         private float targetYHeadRot;
+        private float targetYBodyRot;
+        private long lastSnapshotTick;
         private int remainingSteps;
 
         /** {@code Pose#id()}：姿势没有直接的 setter 语义，按 id 存、由工厂翻译回枚举。 */
@@ -346,23 +350,29 @@ public final class RemoteEntityStore {
         }
 
         /** 设置网络目标值；当前值和 {@code *O} 由每客户端 tick 维护。 */
-        void shiftTo(double nx, double ny, double nz, float nyRot, float nxRot, float nyHeadRot) {
+        void shiftTo(double nx, double ny, double nz, float nyRot, float nxRot, float nyHeadRot,
+                     float nyBodyRot, long nowTick) {
             this.targetX = nx;
             this.targetY = ny;
             this.targetZ = nz;
             this.targetYRot = nyRot;
             this.targetXRot = nxRot;
             this.targetYHeadRot = nyHeadRot;
-            this.remainingSteps = 2;
+            this.targetYBodyRot = nyBodyRot;
+            this.remainingSteps = RemoteEntitySyncPolicy.interpolationSteps(nowTick, lastSnapshotTick);
+            this.lastSnapshotTick = nowTick;
         }
 
-        void initializeMotion(double px, double py, double pz, float yaw, float pitch, float headYaw) {
+        void initializeMotion(double px, double py, double pz, float yaw, float pitch, float headYaw,
+                              float bodyYaw, long nowTick) {
             this.xo = this.x = this.targetX = px;
             this.yo = this.y = this.targetY = py;
             this.zo = this.z = this.targetZ = pz;
             this.yRotO = this.yRot = this.targetYRot = yaw;
             this.xRotO = this.xRot = this.targetXRot = pitch;
             this.yHeadRotO = this.yHeadRot = this.targetYHeadRot = headYaw;
+            this.yBodyRotO = this.yBodyRot = this.targetYBodyRot = bodyYaw;
+            this.lastSnapshotTick = nowTick;
             this.remainingSteps = 0;
         }
 
@@ -377,12 +387,14 @@ public final class RemoteEntityStore {
             this.yRotO = this.yRot;
             this.xRotO = this.xRot;
             this.yHeadRotO = this.yHeadRot;
+            this.yBodyRotO = this.yBodyRot;
             this.x = RemoteEntitySyncPolicy.advanceValue(this.x, targetX, steps);
             this.y = RemoteEntitySyncPolicy.advanceValue(this.y, targetY, steps);
             this.z = RemoteEntitySyncPolicy.advanceValue(this.z, targetZ, steps);
             this.yRot = RemoteEntitySyncPolicy.advanceAngle(this.yRot, targetYRot, steps);
-            this.xRot = RemoteEntitySyncPolicy.advanceAngle(this.xRot, targetXRot, steps);
+            this.xRot = RemoteEntitySyncPolicy.advanceLinearAngle(this.xRot, targetXRot, steps);
             this.yHeadRot = RemoteEntitySyncPolicy.advanceAngle(this.yHeadRot, targetYHeadRot, steps);
+            this.yBodyRot = RemoteEntitySyncPolicy.advanceAngle(this.yBodyRot, targetYBodyRot, steps);
             this.remainingSteps--;
         }
 
@@ -409,9 +421,8 @@ public final class RemoteEntityStore {
             entity.xRotO = xRotO;
             if (entity instanceof LivingEntity living) {
                 living.yHeadRotO = yHeadRotO;
-                // 身体朝向没有单独的同步字段：用 yaw 兜底，否则身体永远朝一个方向、只有头在转。
-                living.yBodyRot = yRot;
-                living.yBodyRotO = yRotO;
+                living.yBodyRot = yBodyRot;
+                living.yBodyRotO = yBodyRotO;
             }
         }
 
@@ -443,6 +454,10 @@ public final class RemoteEntityStore {
 
         public float lerpYHeadRot(float pt) {
             return RemoteEntitySyncPolicy.lerpAngle(yHeadRotO, yHeadRot, pt);
+        }
+
+        public float lerpYBodyRot(float pt) {
+            return RemoteEntitySyncPolicy.lerpAngle(yBodyRotO, yBodyRot, pt);
         }
     }
 }

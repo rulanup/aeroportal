@@ -63,7 +63,7 @@ import java.util.UUID;
  * 不影响实体存在性，属于最温和的降级。
  */
 public record RemoteEntitySpawnPayload(String dimension, int entityId, UUID uuid, String name, String typeId,
-                                       double x, double y, double z, float yRot, float xRot, float yHeadRot,
+                                       double x, double y, double z, float yRot, float xRot, float yHeadRot, float yBodyRot,
                                        int pose, byte flags, byte livingFlags, float health,
                                        List<ItemStack> equipment) implements CustomPacketPayload {
 
@@ -94,6 +94,7 @@ public record RemoteEntitySpawnPayload(String dimension, int entityId, UUID uuid
                         buf.writeFloat(payload.yRot());
                         buf.writeFloat(payload.xRot());
                         buf.writeFloat(payload.yHeadRot());
+                        buf.writeFloat(payload.yBodyRot());
                         ByteBufCodecs.VAR_INT.encode(buf, payload.pose());
                         // 共享 flags（着火/潜行/疾跑/游泳/隐身/发光/鞘翅）与 LivingEntity flags 各一字节：
                         // 两者都是 8 位以内的位集，定长写死比 varint 更省也更好读。
@@ -120,6 +121,7 @@ public record RemoteEntitySpawnPayload(String dimension, int entityId, UUID uuid
                         float yRot = buf.readFloat();
                         float xRot = buf.readFloat();
                         float yHeadRot = buf.readFloat();
+                        float yBodyRot = buf.readFloat();
                         int pose = ByteBufCodecs.VAR_INT.decode(buf);
                         byte flags = buf.readByte();
                         byte livingFlags = buf.readByte();
@@ -132,7 +134,7 @@ public record RemoteEntitySpawnPayload(String dimension, int entityId, UUID uuid
                             equipment.add(ItemStack.OPTIONAL_STREAM_CODEC.decode(buf));
                         }
                         return new RemoteEntitySpawnPayload(dimension, entityId, new UUID(most, least), name, typeId,
-                                x, y, z, yRot, xRot, yHeadRot, pose, flags, livingFlags, health, equipment);
+                                x, y, z, yRot, xRot, yHeadRot, yBodyRot, pose, flags, livingFlags, health, equipment);
                     });
 
     /**

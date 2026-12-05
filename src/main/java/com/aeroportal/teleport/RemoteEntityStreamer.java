@@ -152,7 +152,7 @@ public final class RemoteEntityStreamer {
      * 下一次就再也比不出差异，实体在门内会永久停在旧位置。
      */
     private record Snapshot(UUID uuid, double x, double y, double z,
-                            float yRot, float xRot, float yHeadRot,
+                            float yRot, float xRot, float yHeadRot, float yBodyRot,
                             int pose, byte flags, byte livingFlags, float health,
                             int equipmentHash, long lastSentTick, long lastSpawnTick) {
     }
@@ -286,7 +286,7 @@ public final class RemoteEntityStreamer {
                     PacketDistributor.sendToPlayer(subscription.player(), new RemoteEntitySpawnPayload(
                             dimension, entityId, entity.getUUID(), name(entity), typeId,
                             entity.getX(), entity.getY(), entity.getZ(),
-                            entity.getYRot(), entity.getXRot(), entity.getYHeadRot(),
+                            entity.getYRot(), entity.getXRot(), entity.getYHeadRot(), bodyRot(entity),
                             pose, flags, livingFlags, health, equipment(entity)));
                     entries.put(entityId, snapshot(entity, pose, flags, livingFlags, health, equipmentHash, now, now));
                     spawned++;
@@ -300,9 +300,10 @@ public final class RemoteEntityStreamer {
                 double dy = entity.getY() - previous.y();
                 double dz = entity.getZ() - previous.z();
                 boolean moved = dx * dx + dy * dy + dz * dz > POSITION_EPSILON_SQR
-                        || Math.abs(entity.getYRot() - previous.yRot()) > ROTATION_EPSILON_DEGREES
+                        || rotationDelta(entity.getYRot(), previous.yRot()) > ROTATION_EPSILON_DEGREES
                         || Math.abs(entity.getXRot() - previous.xRot()) > ROTATION_EPSILON_DEGREES
-                        || Math.abs(entity.getYHeadRot() - previous.yHeadRot()) > ROTATION_EPSILON_DEGREES;
+                        || rotationDelta(entity.getYHeadRot(), previous.yHeadRot()) > ROTATION_EPSILON_DEGREES
+                        || rotationDelta(bodyRot(entity), previous.yBodyRot()) > ROTATION_EPSILON_DEGREES;
                 // **心跳**：静止且状态不变的实体也要定期发一次。
                 //
                 // 客户端的镜像表有 100 tick 过期清理（服务端漏发 remove 时的兜底）。
@@ -317,7 +318,7 @@ public final class RemoteEntityStreamer {
                     PacketDistributor.sendToPlayer(subscription.player(), new RemoteEntitySpawnPayload(
                             dimension, entityId, entity.getUUID(), name(entity), typeId,
                             entity.getX(), entity.getY(), entity.getZ(),
-                            entity.getYRot(), entity.getXRot(), entity.getYHeadRot(),
+                            entity.getYRot(), entity.getXRot(), entity.getYHeadRot(), bodyRot(entity),
                             pose, flags, livingFlags, health, equipment(entity)));
                     entries.put(entityId, snapshot(entity, pose, flags, livingFlags, health, equipmentHash, now, now));
                     spawned++;
@@ -333,7 +334,7 @@ public final class RemoteEntityStreamer {
                 }
                 PacketDistributor.sendToPlayer(subscription.player(), new RemoteEntityUpdatePayload(
                         dimension, entityId, entity.getX(), entity.getY(), entity.getZ(),
-                        entity.getYRot(), entity.getXRot(), entity.getYHeadRot(),
+                        entity.getYRot(), entity.getXRot(), entity.getYHeadRot(), bodyRot(entity),
                         pose, flags, livingFlags, health));
                 entries.put(entityId, snapshot(entity, pose, flags, livingFlags, health, equipmentHash, now,
                         previous.lastSpawnTick()));
@@ -531,10 +532,24 @@ public final class RemoteEntityStreamer {
         return hash;
     }
 
+    private static float bodyRot(Entity entity) {
+        return entity instanceof LivingEntity living ? living.yBodyRot : entity.getYRot();
+    }
+
+    private static double rotationDelta(float current, float previous) {
+        float delta = (current - previous) % 360.0F;
+        if (delta >= 180.0F) {
+            delta -= 360.0F;
+        } else if (delta < -180.0F) {
+            delta += 360.0F;
+        }
+        return Math.abs(delta);
+    }
+
     private static Snapshot snapshot(Entity entity, int pose, byte flags, byte livingFlags, float health,
                                      int equipmentHash, long tick, long lastSpawnTick) {
         return new Snapshot(entity.getUUID(), entity.getX(), entity.getY(), entity.getZ(),
-                entity.getYRot(), entity.getXRot(), entity.getYHeadRot(),
+                entity.getYRot(), entity.getXRot(), entity.getYHeadRot(), bodyRot(entity),
                 pose, flags, livingFlags, health, equipmentHash, tick, lastSpawnTick);
     }
 

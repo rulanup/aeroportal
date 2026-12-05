@@ -34,7 +34,7 @@ import net.minecraft.resources.ResourceLocation;
  * 与 {@link PortalChunkPayload} / {@link RemoteBlockUpdatePayload} 的写法保持一致。
  */
 public record RemoteEntityUpdatePayload(String dimension, int entityId,
-                                        double x, double y, double z, float yRot, float xRot, float yHeadRot,
+                                        double x, double y, double z, float yRot, float xRot, float yHeadRot, float yBodyRot,
                                         int pose, byte flags, byte livingFlags, float health)
         implements CustomPacketPayload {
 
@@ -51,6 +51,7 @@ public record RemoteEntityUpdatePayload(String dimension, int entityId,
                 buf.writeFloat(payload.yRot());
                 buf.writeFloat(payload.xRot());
                 buf.writeFloat(payload.yHeadRot());
+                buf.writeFloat(payload.yBodyRot());
                 ByteBufCodecs.VAR_INT.encode(buf, payload.pose());
                 // 位集字段各占一字节，见类注释：定长比 varint 更省也更好读。
                 buf.writeByte(payload.flags());
@@ -63,6 +64,7 @@ public record RemoteEntityUpdatePayload(String dimension, int entityId,
                     buf.readDouble(),
                     buf.readDouble(),
                     buf.readDouble(),
+                    buf.readFloat(),
                     buf.readFloat(),
                     buf.readFloat(),
                     buf.readFloat(),

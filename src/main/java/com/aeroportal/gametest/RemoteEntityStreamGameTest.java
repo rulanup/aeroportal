@@ -375,6 +375,9 @@ public class RemoteEntityStreamGameTest {
                 scenario + "：spawn 包的维度必须是出口维度（客户端按维度把镜像放进对应的远端视图，"
                         + "写成本地维度会让镜像落进玩家自己的世界）：期望 " + rig.exitDimensionId()
                         + "，实际 " + spawn.dimension());
+        check(Math.abs(spawn.yBodyRot() - observed.yBodyRot) < 0.001F,
+                scenario + "：spawn 必须传递服务端 yBodyRot，不能用 yRot 伪代：期望 " + observed.yBodyRot
+                        + "，实际 " + spawn.yBodyRot());
         check(Math.abs(spawn.x() - observed.getX()) < COORD_EPSILON
                         && Math.abs(spawn.y() - observed.getY()) < COORD_EPSILON
                         && Math.abs(spawn.z() - observed.getZ()) < COORD_EPSILON,
@@ -717,6 +720,7 @@ public class RemoteEntityStreamGameTest {
         }
 
         private void beginHeartbeatWindow() {
+            // forceSpawn 前置的那条 spawn 已经断言过；清空后窗口计数只认可 80 tick 周期自愈包。
             observer.connection().packets().clear();
             this.windowStart = helper.getTick();
             this.windowAnchor = observed.player().position();

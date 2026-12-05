@@ -400,6 +400,16 @@ class PayloadCodecTest {
         assertEquals(obs, obsDecoded);
     }
 
+    @Test
+    void remoteEntityUpdateRoundTripsIndependentBodyYaw() {
+        RemoteEntityUpdatePayload payload = new RemoteEntityUpdatePayload(
+                "minecraft:the_nether", 37, 100.0, 64.0, -20.0, 15.0F, -8.0F, 75.0F, 21.0F,
+                0, (byte) 0, (byte) 0, 20.0F);
+        RemoteEntityUpdatePayload decoded = roundTrip(RemoteEntityUpdatePayload.STREAM_CODEC, payload);
+        assertEquals(75.0F, decoded.yHeadRot(), 0.0F);
+        assertEquals(21.0F, decoded.yBodyRot(), 0.0F, "头部与身体朝向必须分开编码");
+    }
+
     // ------------------------------------------------------------ 协议 id
 
     @Test

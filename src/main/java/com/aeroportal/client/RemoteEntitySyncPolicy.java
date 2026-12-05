@@ -14,12 +14,29 @@ public final class RemoteEntitySyncPolicy {
         return nowTick - lastUpdateTick > (long) timeoutTicks;
     }
 
+    /** Elapsed client ticks between snapshots, clamped to the protocol's two-tick update cadence. */
+    public static int interpolationSteps(long nowTick, long previousSnapshotTick) {
+        long elapsed = nowTick - previousSnapshotTick;
+        if (elapsed <= 1L) {
+            return 1;
+        }
+        return 2;
+    }
+
     /** Move one evenly-sized step toward a target, taking the shortest route for angles. */
     public static float advanceAngle(float current, float target, int remainingSteps) {
         if (remainingSteps <= 1) {
             return current + wrapDegrees(target - current);
         }
         return current + wrapDegrees(target - current) / remainingSteps;
+    }
+
+    /** Pitch is bounded, not circular: advance it linearly rather than wrapping at 360 degrees. */
+    public static float advanceLinearAngle(float current, float target, int remainingSteps) {
+        if (remainingSteps <= 1) {
+            return target;
+        }
+        return current + (target - current) / remainingSteps;
     }
 
     public static double advanceValue(double current, double target, int remainingSteps) {
