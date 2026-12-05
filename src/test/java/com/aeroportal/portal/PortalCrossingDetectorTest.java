@@ -19,9 +19,14 @@ class PortalCrossingDetectorTest {
         var centerCrossing = PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
                 new Vector3d(1, 64.5, 1), new Vector3d(1, 61.5, 1), 1.62, 0.6, 1.8);
         assertTrue(centerCrossing.isPresent(), "falling through a horizontal aperture must use the projected width, not world height along local up");
-        var clippedAtRim = PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+        // 水平门的语义是"开口"不是"洞"（对齐 Immersive Portals）：AABB 与孔径只要有重叠就算进入。
+        // 要求整只装进去会把"从坑边迈步、AABB 边缘擦框"的玩家判成门外——他掉进坑里却收不到传送。
+        var grazeAtRim = PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
                 new Vector3d(0.2, 65, 1), new Vector3d(0.2, 63, 1), 1.62, 0.6, 1.8);
-        assertTrue(clippedAtRim.isEmpty(), "a vertical AABB whose 0.3 support extends beyond the floor aperture must be rejected");
+        assertTrue(grazeAtRim.isPresent(), "an AABB overlapping the floor aperture must still cross");
+        var fullyOutside = PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                new Vector3d(9.0, 65, 1), new Vector3d(9.0, 63, 1), 1.62, 0.6, 1.8);
+        assertTrue(fullyOutside.isEmpty(), "an AABB entirely outside the floor aperture must be rejected");
     }
 
     @Test
@@ -78,6 +83,31 @@ class PortalCrossingDetectorTest {
         assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
                         new Vector3d(9.0, 64.0, 1.0), new Vector3d(9.0, 64.0, -0.5), 1.62, 0.6, 1.8).isEmpty(),
                 "孔径外的接触不应触发");
+    }
+
+    /**
+     * 门下挖坑：玩家自由落体，{@code d_feet} 一帧从 {@code +0.15} 掉到 {@code -0.12}。
+     *
+     * <p>回归点：旧判据只认 {@code |d| <= 1e-4} 的静态窄缝，两端都不在窄缝里 → 漏判 →
+     * 玩家穿过门面继续掉到坑底。IP 用的是轨迹扫掠，这里补上同一条语义。
+     */
+    @Test
+    void freeFallThroughAPitGateCrossesByTrajectoryNotByNarrowContact() {
+        PortalGeometry floor = flatFloorGate();
+        Vector3d above = new Vector3d(1.0, 64.15, -0.5);    // d = +0.15
+        Vector3d below = new Vector3d(1.0, 63.88, -0.5);    // d = -0.12
+
+        var hit = PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                above, below, 1.62, 0.6, 1.8);
+        assertTrue(hit.isPresent(), "一帧跌穿水平门必须按轨迹扫掠命中，不能因为两端都不在窄缝里而漏判");
+        assertTrue(hit.get().t() > 0.4 && hit.get().t() < 0.7,
+                "穿越点应落在两个采样之间（实测 t=" + hit.get().t() + "）");
+        assertEquals(0.0, hit.get().local().z, 1e-9, "交点必须落在门平面上");
+
+        // 同样一帧位移，但横向落在孔径外：不能触发。
+        assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                        new Vector3d(9.0, 64.15, -0.5), new Vector3d(9.0, 63.88, -0.5), 1.62, 0.6, 1.8).isEmpty(),
+                "孔径外的自由落体不得触发");
     }
 
     @Test

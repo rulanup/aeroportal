@@ -16,8 +16,19 @@ public final class PortalExitPlacement {
         return resolveMapped(dst, raw, exitSign, safeWidth, safeHeight, collisionFree);
     }
 
-    /** True iff a world-vertical entity AABB centered at the given feet lies wholly inside the door. */
+    /**
+     * 出口孔径归属：竖直墙门要求整只 AABB 装得进去；水平门只要 AABB 与孔径<b>有重叠</b>。
+     *
+     * <p>水平门的语义是"开口"而不是"洞"。要求整只装进去会把从坑边迈步、AABB 边缘擦框的玩家
+     * 判成门外：源侧检测明明命中了，却在出口孔径校验这一步被静默拒绝
+     * （sweep 走 {@code rejectSweep(GEOMETRY)} → 源侧恢复，实机表现仍是"没传送"）。
+     *
+     * <p>判定与 {@link PortalCrossingDetector#isLocalFeetOverAperture} 共用同一份实现，避免两处漂移。
+     */
     public static boolean isPlayerApertureFit(PortalGeometry door, Vector3d feet, double width, double height) {
+        if (PortalCrossingDetector.isHorizontalDoor(door)) {
+            return PortalCrossingDetector.isFeetOverAperture(door, feet, width, height);
+        }
         double safeWidth = width > 0.0 && Double.isFinite(width) ? width : 0.0;
         double safeHeight = height > 0.0 && Double.isFinite(height) ? height : 0.0;
         double halfHeight = safeHeight * 0.5;

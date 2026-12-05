@@ -413,45 +413,109 @@ public final class PortalCrossingDetector {
     }
 
     /**
-     * 水平门的"踩上/接触平面即触发"判据。
+     * 水平门的脚位扫掠判据：<b>踩上</b>与<b>一帧跌穿</b>两种进入方式都要接住。
      *
-     * <p>触发条件全部满足：
+     * <p>旧实现只认 {@code |d| <= 1e-4} 的静态窄缝，等于要求"脚恰好停在平面上"。
+     * 平地嵌门时脚确实压在平面上，所以它能过；但<b>门下挖坑</b>时玩家是自由落体，
+     * {@code d_feet} 一帧从 {@code +0.15} 掉到 {@code -0.12}，两端都不在窄缝里 →
+     * 判据直接漏判，玩家穿过门面继续掉到坑底。这正是 IP 用"轨迹扫掠"而不是"点接触"的原因。
+     *
+     * <p>触发条件（{@code d0 = 上一 tick 脚位、d1 = 当前脚位}）：
      * <ol>
-     *   <li>当前脚位与门平面的有符号距离在 {@link #HORIZONTAL_CONTACT_EPSILON} 之内（脚底压在平面上）；</li>
-     *   <li>整只世界竖直 AABB 落在孔径内（{@link #isInsidePlayerAperture}）；</li>
-     *   <li>上一 tick <b>尚未</b>处于"平面内 + 孔径内"状态——保证一次进入只触发一次，
-     *       否则站着不动会每 tick 重新触发（冷却只能挡住 10 tick）。</li>
+     *   <li>{@code d0 > eps}（上一 tick 还在平面上方，含"站在门面上"的 {@code d0 == 0} 之外的所有情形）；</li>
+     *   <li>{@code d1 <= eps}（本 tick 踩到平面或已经跌到平面下方）；</li>
+     *   <li>按 {@code t = d0 / (d0 - d1)} 插值出的<b>穿越点</b>落在孔径投影内
+     *       （{@link #isLocalFeetOverAperture}，水平门按"AABB 与孔径有重叠"判，不是"整只装进去"）。</li>
      * </ol>
      *
-     * <p>返回的 {@code t = 1}：这次接触就是本 tick 的当前样本，
-     * 上层用 {@link #feetAtCrossing} 取插值脚位时正好落在当前帧。
+     * <p>第 1 条同时承担幂等：{@code d0 <= eps} 说明上一 tick 就已经在平面上/下方（例如站着不动、
+     * 或刚被传送进来），本 tick 不再重复触发——冷却只有 10 tick，靠它挡不住每 tick 重触发。
      */
-    private static Optional<Crossing> detectHorizontalContact(PortalGeometry previousDoor,
+    private static Optional<Crossing> detectHorizontalCrossing(PortalGeometry previousDoor,
             PortalGeometry currentDoor, Vector3d previousFeet, Vector3d currentFeet,
             double width, double height) {
-        Vector3d currentLocal = currentDoor.toLocal(currentFeet);
-        if (!Double.isFinite(currentLocal.z) || Math.abs(currentLocal.z) > HORIZONTAL_CONTACT_EPSILON) {
-            return Optional.empty();
-        }
-        if (!isInsidePlayerAperture(currentDoor, currentLocal, width, height)) {
-            return Optional.empty();
-        }
         Vector3d previousLocal = previousDoor.toLocal(previousFeet);
-        boolean alreadyOnPlane = Double.isFinite(previousLocal.z)
-                && Math.abs(previousLocal.z) <= HORIZONTAL_CONTACT_EPSILON
-                && isInsidePlayerAperture(previousDoor, previousLocal, width, height);
-        if (alreadyOnPlane) {
+        Vector3d currentLocal = currentDoor.toLocal(currentFeet);
+        if (!Double.isFinite(previousLocal.z) || !Double.isFinite(currentLocal.z)) {
             return Optional.empty();
         }
-        return Optional.of(new Crossing(currentDoor.fromLocal(currentLocal), new Vector3d(currentLocal), 1.0));
+        final double d0 = previousLocal.z;
+        final double d1 = currentLocal.z;
+        final double t;
+        if (d0 > HORIZONTAL_CONTACT_EPSILON && d1 < -HORIZONTAL_CONTACT_EPSILON
+                || d0 < -HORIZONTAL_CONTACT_EPSILON && d1 > HORIZONTAL_CONTACT_EPSILON) {
+            // 一帧跌穿 / 一帧顶穿：两端各在平面一侧，按轨迹插值取真正的穿越点。
+            // 自由落体每 tick 位移远大于 1e-4，只认"窄缝接触"的旧实现就是在这里漏判的。
+            t = d0 / (d0 - d1);
+            if (!(t >= 0.0 && t <= 1.0)) {
+                return Optional.empty();
+            }
+        } else if (Math.abs(d1) <= HORIZONTAL_CONTACT_EPSILON
+                && Math.abs(d0) > HORIZONTAL_CONTACT_EPSILON) {
+            // 从任意一侧停在/踩到平面上。
+            t = 1.0;
+        } else if (Math.abs(d0) <= HORIZONTAL_CONTACT_EPSILON) {
+            // 上一 tick 就压在平面上（平地嵌门）：只能靠"横向走进孔径"进入，
+            // 且上一 tick 必须还在孔径外，否则站着不动会每 tick 重触发。
+            if (isLocalFeetOverAperture(previousDoor, previousLocal, width, height)
+                    || !isLocalFeetOverAperture(currentDoor, currentLocal, width, height)) {
+                return Optional.empty();
+            }
+            t = 1.0;
+        } else {
+            return Optional.empty();                   // 已经在平面下方
+        }
+        Vector3d crossingLocal = new Vector3d(previousLocal).lerp(currentLocal, t);
+        crossingLocal.z = 0.0;
+        if (!isLocalFeetOverAperture(currentDoor, crossingLocal, width, height)) {
+            return Optional.empty();
+        }
+        return Optional.of(new Crossing(currentDoor.fromLocal(crossingLocal),
+                new Vector3d(crossingLocal), t));
+    }
+
+    /**
+     * 水平门的孔径归属判据：<b>实体投影与孔径有重叠</b>即算在内，而不是"整只装得进去"。
+     *
+     * <p>IP 的语义是"门是一个开口"：只要 AABB 与门面矩形相交、且确实跨过了门平面，就传送。
+     * 要求整只装进去会把"从坑边迈步、AABB 边缘擦框"的玩家判成门外——他掉进坑里却收不到传送。
+     *
+     * <p>竖直墙门仍走 {@link #isInsidePlayerAperture} 的整只装进去判据：那是"能不能从这个洞挤过去"，
+     * 放宽会让半个人卡在门框里的情形也被传送。
+     */
+    public static boolean isLocalFeetOverAperture(PortalGeometry door, Vector3d local,
+                                                  double width, double height) {
+        if (!isHorizontalDoor(door)) {
+            return isInsidePlayerAperture(door, local, width, height);
+        }
+        double safeWidth = width > 0.0 && Double.isFinite(width) ? width : 0.0;
+        double safeHeight = height > 0.0 && Double.isFinite(height) ? height : 0.0;
+        double halfHeight = safeHeight * 0.5;
+        double centerU = local.x + halfHeight * door.axisW().y;
+        double centerV = local.y + halfHeight * door.axisH().y;
+        double supportU = PortalTransform.verticalAabbSupport(door.axisW(), safeWidth, safeHeight);
+        double supportV = PortalTransform.verticalAabbSupport(door.axisH(), safeWidth, safeHeight);
+        // 开口本身必须装得下实体投影：比脚掌还窄的"洞"物理上踩不进去（玩家会站在沿上），
+        // 只按重叠判会把这种门当成可穿越，和 {@code playerExitRejectsApertureTooNarrowForProjectedBox} 冲突。
+        if (supportU * 2.0 > door.width() || supportV * 2.0 > door.height()) {
+            return false;
+        }
+        return centerU + supportU > 0.0 && centerU - supportU < door.width()
+                && centerV + supportV > 0.0 && centerV - supportV < door.height();
+    }
+
+    /** 世界坐标版本的 {@link #isLocalFeetOverAperture}。 */
+    public static boolean isFeetOverAperture(PortalGeometry door, Vector3d feet,
+                                             double width, double height) {
+        return isLocalFeetOverAperture(door, door.toLocal(feet), width, height);
     }
 
     /** Visual swap uses interpolated eyes; body aperture uses the corresponding interpolated feet. */
     public static Optional<Crossing> detectEyeApertureCrossing(PortalGeometry previousDoor, PortalGeometry currentDoor,
             Vector3d previousFeet, Vector3d currentFeet, double eyeHeight, double width, double height) {
-        // 水平门先走"接触平面"判据：它的穿越锚点是脚，眼位符号变化在这里结构性不可达。
+        // 水平门先走脚位扫掠：它的穿越锚点是脚，眼位符号变化在这里结构性不可达。
         if (isHorizontalDoor(currentDoor)) {
-            Optional<Crossing> contact = detectHorizontalContact(previousDoor, currentDoor,
+            Optional<Crossing> contact = detectHorizontalCrossing(previousDoor, currentDoor,
                     previousFeet, currentFeet, width, height);
             if (contact.isPresent()) {
                 return contact;

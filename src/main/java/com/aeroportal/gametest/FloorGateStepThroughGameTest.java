@@ -108,4 +108,64 @@ public final class FloorGateStepThroughGameTest {
             links.remove(link.id());
         });
     }
+
+    /**
+     * 门下挖坑：自由落体掉进门洞必须传送，不能穿过门面继续掉到坑底。
+     *
+     * <p>这条用例对应旧判据的漏判点：{@code |d_feet| <= 1e-4} 的"窄缝接触"要求脚恰好停在平面上，
+     * 而自由落体每 tick 位移约 0.5 格，两端都落在窄缝之外，检测层直接漏判。
+     * 这里刻意用每 tick {@code -0.5} 的竖直速度复现"一帧跌穿"，验证按轨迹扫掠取交点。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 120, batch = "floorgate2")
+    public static void fallingThroughAPitGateTeleportsInsteadOfHittingThePitFloor(GameTestHelper helper) {
+        PortalLinkManager links = AeroPortals.links();
+        helper.assertTrue(links != null, "portal link manager not initialised");
+
+        BlockPos base = helper.absolutePos(new BlockPos(1, 1, 1));
+        Vector3d entry = new Vector3d(base.getX() + 1, base.getY() + 2, base.getZ() + 1);
+        Vector3d exit = new Vector3d(base.getX() + 7, base.getY() + 8, base.getZ() + 1);
+        ResourceKey<Level> dimension = helper.getLevel().dimension();
+        PortalLink link = links.create(
+                PortalEndpoint.world(entry, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                PortalEndpoint.world(exit, AXIS_W, AXIS_H, WIDTH, HEIGHT), dimension, dimension);
+
+        ServerLevel level = helper.getLevel();
+        // 挖空：门平面下方整片清空，形成"坑"，脚不会被任何方块顶在 d == 0 上。
+        for (int x = -1; x <= 12; x++) {
+            for (int y = -8; y <= 12; y++) {
+                for (int z = -4; z <= 4; z++) {
+                    BlockPos pos = new BlockPos(base.getX() + x, base.getY() + y, base.getZ() + z);
+                    if (!level.getBlockState(pos).isAir()) {
+                        level.setBlockAndUpdate(pos, Blocks.AIR.defaultBlockState());
+                    }
+                }
+            }
+        }
+        level.getChunk(BlockPos.containing(entry.x, entry.y, entry.z));
+        level.getChunk(BlockPos.containing(exit.x, exit.y, exit.z));
+
+        ItemEntity item = helper.spawnItem(Items.STONE, .5f, .5f, .5f);
+        // 起点：门平面上方 0.6 格、孔径正中，随后自由落体（一帧约 -0.5 格）穿过门面。
+        item.setPos(entry.x + 1.0, entry.y + 0.6, entry.z - 1.0);
+        item.setNoGravity(true);
+        UUID id = item.getUUID();
+        helper.onEachTick(() -> {
+            if (item.isRemoved()) {
+                throw new net.minecraft.gametest.framework.GameTestAssertException(
+                        "pit gate entity was removed before the teleport; uuid=" + id);
+            }
+            item.setDeltaMovement(0, -0.5, 0);
+        });
+
+        helper.succeedWhen(() -> {
+            helper.assertTrue(item.getX() > base.getX() + 4.0,
+                    "falling through a pit gate must teleport instead of dropping to the pit floor: "
+                            + item.position() + " entry=" + entry);
+            helper.assertTrue(item.getY() > entry.y + 3.0,
+                    "the exit must be on the destination side of the mapped plane: " + item.position());
+            helper.assertTrue(level.noCollision(item, item.getBoundingBox()),
+                    "the exit must not leave the entity embedded in blocks: " + item.position());
+            links.remove(link.id());
+        });
+    }
 }
