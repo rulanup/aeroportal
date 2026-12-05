@@ -170,10 +170,18 @@ final class ClientPortalPredictionV3 {
         // 超远门对的目标区块在客户端从未加载：净空无从判定，但门对几何由链接包完整携带，
         // 刚体映射本身就是服务端在净空成立时采用的落点。按它预测，把"能不能站"留给服务端裁决。
         boolean exitChunkLoaded=mc.level.hasChunkAt(BlockPos.containing(mapped.current().x,mapped.current().y,mapped.current().z));
-        var exit=exitChunkLoaded
-                ? PortalExitPlacement.resolveMapped(dst,mapped.current(),sign,p.getBbWidth(),p.getBbHeight(),
-                    point->mc.level.noCollision(p,p.getBoundingBox().move(point.x-current.x,point.y-current.y,point.z-current.z)))
-                : Optional.of(new Vector3d(mapped.current()));
+        Vector3d sourceCrossFeet=PortalCrossingDetector.feetAtCrossing(previousSource,src,
+                candidate.sweep().previous().feet(),visual,hit.get().t());
+        Vector3d exitCrossEye=PortalTransform.mapPosition(src,dst,
+                new Vector3d(sourceCrossFeet).add(0,p.getEyeHeight(),0));
+        Vector3d exitCrossFeet=new Vector3d(exitCrossEye).sub(0,p.getEyeHeight(),0);
+        boolean destinationApertureFits=PortalExitPlacement.isPlayerApertureFit(dst,exitCrossFeet,p.getBbWidth(),p.getBbHeight());
+        var exit=destinationApertureFits
+                ? (exitChunkLoaded
+                    ? PortalExitPlacement.resolveMapped(dst,mapped.current(),sign,p.getBbWidth(),p.getBbHeight(),
+                        point->mc.level.noCollision(p,p.getBoundingBox().move(point.x-current.x,point.y-current.y,point.z-current.z)))
+                    : Optional.of(new Vector3d(mapped.current())))
+                : Optional.<Vector3d>empty();
         if(exit.isEmpty()) { queued=null;return; }
         Vector3d collisionShift=new Vector3d(exit.get()).sub(mapped.current());
         long next=++sequence;
@@ -196,21 +204,24 @@ final class ClientPortalPredictionV3 {
     }
     private static void writeState(LocalPlayer p,Vector3d current,Vector3d xo,Vector3d xOld,Vector3d velocity,
             PortalGeometry oldSrc,PortalGeometry oldDst,PortalGeometry src,PortalGeometry dst) {
-        var look=p.getLookAngle();Vector3d mappedLook=PortalTransform.rotateDirection(src,dst,new Vector3d(look.x,look.y,look.z));
-        float yaw=(float)Math.toDegrees(Math.atan2(-mappedLook.x,mappedLook.z));
-        float pitch=(float)Math.toDegrees(-Math.asin(Math.max(-1,Math.min(1,mappedLook.y))));
-        var head=ClientPortalTeleportPrediction.mapPreviousRotation(src,dst,p.getYHeadRot(),p.getXRot(),yaw);
-        var body=ClientPortalTeleportPrediction.mapPreviousRotation(src,dst,p.yBodyRot,p.getXRot(),yaw);
+        var look=p.getLookAngle();
+        PortalTransform.YawPitch rotation=PortalTransform.lookAngles(
+                PortalTransform.rotateDirection(src,dst,new Vector3d(look.x,look.y,look.z)),p.getYRot());
+        float yaw=rotation.yaw(),pitch=rotation.pitch();
+        float head=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
+                PortalTransform.lookVector(p.getYHeadRot(),p.getXRot())),p.getYHeadRot()).yaw();
+        float body=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
+                PortalTransform.lookVector(p.yBodyRot,0.0F)),p.yBodyRot).yaw();
         var oldRot=ClientPortalTeleportPrediction.mapPreviousRotation(oldSrc,oldDst,p.yRotO,p.xRotO,yaw);
-        var oldHead=ClientPortalTeleportPrediction.mapPreviousRotation(oldSrc,oldDst,p.yHeadRotO,p.xRotO,yaw);
-        var oldBody=ClientPortalTeleportPrediction.mapPreviousRotation(oldSrc,oldDst,p.yBodyRotO,p.xRotO,yaw);
+        var oldHead=ClientPortalTeleportPrediction.mapPreviousRotation(oldSrc,oldDst,p.yHeadRotO,p.xRotO,head);
+        var oldBody=ClientPortalTeleportPrediction.mapPreviousRotation(oldSrc,oldDst,p.yBodyRotO,0.0F,body);
         var bob=ClientPortalTeleportPrediction.mapPreviousRotation(src,dst,p.yBob,p.xBob,yaw);
         var oldBob=ClientPortalTeleportPrediction.mapPreviousRotation(oldSrc,oldDst,p.yBobO,p.xBobO,yaw);
         p.setPos(current.x,current.y,current.z);
         p.xo=xo.x;p.yo=xo.y;p.zo=xo.z;p.xOld=xOld.x;p.yOld=xOld.y;p.zOld=xOld.z;
         p.setDeltaMovement(velocity.x,velocity.y,velocity.z);
         p.setYRot(yaw);p.setXRot(pitch);p.yRotO=oldRot.yaw();p.xRotO=oldRot.pitch();
-        p.setYHeadRot(head.yaw());p.yHeadRotO=oldHead.yaw();p.setYBodyRot(body.yaw());p.yBodyRotO=oldBody.yaw();
+        p.setYHeadRot(head);p.yHeadRotO=oldHead.yaw();p.setYBodyRot(body);p.yBodyRotO=oldBody.yaw();
         p.yBob=bob.yaw();p.xBob=bob.pitch();p.yBobO=oldBob.yaw();p.xBobO=oldBob.pitch();
     }
     static void result(PortalPredictionResultPayload result) {

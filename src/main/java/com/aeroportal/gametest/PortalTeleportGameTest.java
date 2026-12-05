@@ -38,6 +38,7 @@ import com.aeroportal.portal.FrameSpace;
 import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.PortalFrameProvider;
 import com.aeroportal.portal.PortalGeometry;
+import com.aeroportal.portal.PortalCrossingDetector;
 import com.aeroportal.portal.Pose;
 import com.aeroportal.portal.PortalLinkManager;
 import java.util.Comparator;
@@ -159,13 +160,61 @@ public class PortalTeleportGameTest {
         });
     }
 
-    /**
-     * 验证门只在矩形内触发：物品沿 -Z 穿过门所在的平面，但落点在矩形右侧（u = 3.5 &gt; WIDTH），
-     * 因此必须不被传送，位置始终留在 A 侧。
-     *
-     * <p>断言拆成两步是为了让失败原因可分辨：先断言 X 一点没动（被传送会跳到 B，即 +16 格），
-     * 再断言 Z 确实越过了门平面（否则"没被传送"可能只是因为它还没走到门，测试就是假绿）。
-     */
+    @GameTest(template = "portal_platform", timeoutTicks = 120, batch = "mixedOrientationLoop")
+    public static void testWallToFloorFallThroughReturnsThroughWallOnce(GameTestHelper helper) {
+        PortalLinkManager links = AeroPortals.links();
+        helper.assertTrue(links != null, "portal link manager not initialised");
+        BlockPos base = helper.absolutePos(new BlockPos(1, 1, 1));
+        Vector3d wall = new Vector3d(base.getX() + 1, base.getY() + 1, base.getZ() + 1);
+        Vector3d floor = new Vector3d(base.getX() + 8, base.getY() + 9, base.getZ() + 1);
+        ResourceKey<Level> dimension = helper.getLevel().dimension();
+        PortalLink link = links.create(PortalEndpoint.world(wall,new Vector3d(1,0,0),new Vector3d(0,1,0),2,3),
+                PortalEndpoint.world(floor,new Vector3d(1,0,0),new Vector3d(0,0,1),2,3),dimension,dimension);
+
+        // Ensure both local apertures and candidate exits are in ticking chunks and contain no unrelated solid blocks.
+        ServerLevel level=helper.getLevel();
+        for (int x=0;x<=12;x++) for(int y=-2;y<=15;y++) for(int z=-5;z<=7;z++) {
+            BlockPos pos=new BlockPos(base.getX()+x,base.getY()+y,base.getZ()+z);
+            if(!level.getBlockState(pos).isAir())level.setBlockAndUpdate(pos,Blocks.AIR.defaultBlockState());
+        }
+        level.getChunk(BlockPos.containing(wall.x,wall.y,wall.z));
+        level.getChunk(BlockPos.containing(floor.x,floor.y,floor.z));
+
+        ItemEntity item=helper.spawnItem(Items.STONE,.5f,.5f,.5f);
+        item.setPos(wall.x+1.0,wall.y+1.0,wall.z-0.5);
+        item.setDeltaMovement(0,0,0.12); // low upward exit apex returns through the floor while cooldown still holds
+        int[] phase={0},belowFloorTicks={0};long[] firstTeleportTick={-1};
+        helper.onEachTick(() -> {
+            if(item.isRemoved())throw new net.minecraft.gametest.framework.GameTestAssertException("loop entity was removed");
+            if(phase[0]==0 && item.getX()>base.getX()+5.0) {
+                helper.assertTrue(item.getY()>floor.y, "wall entry did not emerge above the floor plane: "+item.position());
+                helper.assertTrue(item.getDeltaMovement().y>0.0, "wall-forward velocity did not map upward: "+item.getDeltaMovement());
+                // Settle at the aperture center before the gravity leg so the returning box tests the 0.3 margin, not the side rim.
+                item.setPos(floor.x+1.0,floor.y+1.0,floor.z+1.0);
+                item.setDeltaMovement(0,-0.15,0);
+                firstTeleportTick[0]=helper.getTick();phase[0]=1;
+            } else if(phase[0]==1) {
+                if(item.getX()<base.getX()+5.0) {
+                    helper.assertTrue(item.getY()<floor.y-0.3,
+                            "the second wall-side exit did not follow a downward floor crossing: "+item.position());
+                    helper.assertTrue(level.noCollision(item,item.getBoundingBox()),
+                            "second exit left the entity embedded in blocks: "+item.position());
+                    links.remove(link.id());
+                    phase[0]=2;
+                    helper.succeed();
+                } else if(item.getY()<floor.y-0.3) {
+                    // GameTest's per-structure callback may run before ServerTickEvent.Post.
+                    // Give the production portal sampler two ticks to consume this sweep before failing.
+                    if(++belowFloorTicks[0]>=12) throw new net.minecraft.gametest.framework.GameTestAssertException(
+                            "gravity crossed the floor aperture but the floor-to-wall teleport was lost; uuid="+item.getUUID()+" first="
+                                    +firstTeleportTick[0]+" item="+item.getUUID()+" pos="+item.position());
+                } else {
+                    belowFloorTicks[0]=0;
+                }
+            }
+        });
+    }
+
     @GameTest(template = "portal_platform", timeoutTicks = 200)
     public static void testPortalDoesNotTeleportOutsideRect(GameTestHelper helper) {
         PortalLinkManager links = AeroPortals.links();
@@ -762,7 +811,8 @@ public class PortalTeleportGameTest {
     /** Reproduces the server scan running before the render-frame confirmation arrives. */
     @GameTest(template = "portal_platform", timeoutTicks = 100)
     public static void testServerTickBeforePredictionStillAvoidsPositionReset(GameTestHelper helper) {
-        PredictionFixture fixture = predictionFixture(helper, 0.3);
+        // Keep the mapped feet above the template's stone platform; this test intentionally exercises target collision.
+        PredictionFixture fixture = predictionFixture(helper, 0.3, 2.0, 32.0, 1.0);
         helper.runAfterDelay(1, () -> fixture.player().setPos(
                 fixture.sourceFeet().x, fixture.sourceFeet().y, fixture.sourceFeet().z));
         helper.runAfterDelay(2, () -> {
@@ -797,8 +847,20 @@ public class PortalTeleportGameTest {
 
     /** Exercise the complete detector: a feet point below the sill can still have its torso in the opening. */
     @GameTest(template = "portal_platform", timeoutTicks = 100)
-    public static void testDetectedBelowSillPayloadReachesRealServerAdmission(GameTestHelper helper) {
-        assertDetectedPayloadAccepted(helper, 1.0, -0.2, 0.2, 1.0, -0.2, -0.2);
+    public static void testDetectedBelowSillFullBoxIsRejected(GameTestHelper helper) {
+        PredictionFixture fixture = predictionFixture(helper, 0.2);
+        try {
+            PortalGeometry source=fixture.link().a().resolve(fixture.links().frameProvider());
+            Vector3d previous=source.fromLocal(new Vector3d(1.0,-0.2,0.2));
+            Vector3d current=source.fromLocal(new Vector3d(1.0,-0.2,-0.2));
+            helper.assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(
+                    source,source,previous,current,fixture.player().getEyeHeight(),
+                    fixture.player().getBbWidth(),fixture.player().getBbHeight()).isEmpty(),
+                    "a player whose feet are below the sill cannot cross when its complete upright AABB does not fit");
+            helper.succeed();
+        } finally {
+            fixture.close();
+        }
     }
 
     private static void assertDetectedPayloadAccepted(GameTestHelper helper,
@@ -1442,7 +1504,7 @@ public class PortalTeleportGameTest {
         double now=f.player().serverLevel().getGameTime();
         return new PortalPredictSweepPayload(sequence,f.link().id(),true,f.player().level().dimension().location(),
                 now-1.0,now,previous,current,current,previous,previous,1.0,hit.local(),
-                PortalTransform.mapPosition(src,dst,current).add(claimOffset),recovery);
+                PortalTransform.mapPlayerFeetViaEye(src,dst,current,f.player().getEyeHeight()).add(claimOffset),recovery);
     }
 
     private static PortalPredictionResultPayload submitSweep(PredictionFixture f,PortalPredictSweepPayload request) {
@@ -1787,9 +1849,8 @@ public class PortalTeleportGameTest {
                 new Vector3d(velocity.x, velocity.y, velocity.z));
         // Build a legitimate client claim; endpoint assertions below use the
         // independent, literal 32-block fixture layout rather than this function.
-        Vector3d claimedExit = PortalTransform.mapExitPosition(source, destination, fixture.sourceFeet(),
-                PortalTransform.exitSign(source, destination, fixture.sourceFeet(), mappedVelocity),
-                PortalTransform.DEFAULT_EXIT_CLEARANCE, fixture.player().getBbWidth(), fixture.player().getBbHeight());
+        Vector3d claimedExit = PortalTransform.mapPlayerFeetViaEye(
+                source,destination,fixture.sourceFeet(),fixture.player().getEyeHeight());
         PortalTeleportService.instance().handleClientPrediction(
                 fixture.player(), 1L, fixture.link().id(), true, fixture.sourceFeet(), claimedExit);
         helper.assertTrue(fixture.player().getX() > fixture.sourceFeet().x + 24.0,

@@ -121,6 +121,11 @@ public final class PortalTeleportService {
         private ReturnProbe(ExitReference exit) { this.exit=exit; }
     }
 
+    /** Whether a physically valid return sweep must be retained until teleport guards release. */
+    public static boolean shouldDeferReturnSweep(boolean cooldownBlocked, boolean exitHysteresisBlocked) {
+        return cooldownBlocked || exitHysteresisBlocked;
+    }
+
     private static boolean teleportDebugEnabled() {
         return Boolean.getBoolean("aeroportal.teleportDebug");
     }
@@ -300,7 +305,8 @@ public final class PortalTeleportService {
             Vector3d current = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
             cooldown.observePosition(entity.getUUID(), current, now);
             boolean exitBlocked=cooldown.isBlockedByExitHysteresis(entity.getUUID(),geometry,current,now);
-            boolean enabled = !cooldown.isOnCooldown(entity.getUUID(), now) && !exitBlocked;
+            boolean cooldownBlocked=cooldown.isOnCooldown(entity.getUUID(),now);
+            boolean enabled = !cooldownBlocked && !exitBlocked;
             SampleKey sampleKey = new SampleKey(entity.getUUID(), link.id(), sideA);
             SampleState previousState = samples.get(sampleKey);
             PortalPredictionSampler sampler = previousState == null
@@ -317,13 +323,14 @@ public final class PortalTeleportService {
                 returns=previousState!=null && previousState.returns()!=null && previousState.returns().exit==exit
                         ?previousState.returns():new ReturnProbe(exit);
                 Optional<PortalPredictionSampler.Sweep> deferred=observeExitReturn(returns,endpoint,geometry,observation,
-                        entity,link,sideA,enabled,exitBlocked);
+                        entity,link,sideA,enabled,shouldDeferReturnSweep(cooldownBlocked,exitBlocked));
                 if(sweep.isEmpty())sweep=deferred;
             }
             samples.put(sampleKey, new SampleState(sampler, now,returns));
-            if (teleportDebugEnabled() && entity instanceof LivingEntity) {
-                AeroPortals.LOGGER.info("[teleport-debug] observe entity={} link={} sideA={} tick={} local={} enabled={} crossing={}",
-                        entity.getUUID(), link.id(), sideA, now, geometry.toLocal(current), enabled,
+            if (teleportDebugEnabled()) {
+                AeroPortals.LOGGER.info("[teleport-debug] observe entity={} type={} link={} sideA={} tick={} pos={} local={} enabled={} cooldownBlocked={} exitBlocked={} crossing={}",
+                        entity.getUUID(),net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()),
+                        link.id(), sideA, now, current, geometry.toLocal(current), enabled, cooldownBlocked, exitBlocked,
                         sweep.map(value -> value.crossing().t()).orElse(null));
             }
             if (sweep.isEmpty()) {
@@ -341,8 +348,16 @@ public final class PortalTeleportService {
             PortalGeometry destination = dstEndpoint.resolve(links.frameProvider());
             // 只登记候选，不在遍历过程中立刻传送：跨门的长弦会同时命中多扇门，
             // 必须先收集、再按 t 排序取最小，否则遍历顺序会决定结果。
+            Vector3d sourceFeetAtCrossing=current;
+            if(sweep.isPresent()) {
+                PortalPredictionSampler.Sweep observedSweep=sweep.get();
+                Pose previousPose=observedSweep.previous().pose();
+                PortalGeometry previousDoor=endpoint.resolve(space->Optional.of(previousPose));
+                sourceFeetAtCrossing=PortalCrossingDetector.feetAtCrossing(previousDoor,geometry,
+                        observedSweep.previous().feet(),observedSweep.current().feet(),crossing.t());
+            }
             PendingTeleport candidate = new PendingTeleport(crossing.t(), entity, level, link, sideA,
-                    geometry, destination, destinationDim);
+                    geometry, destination, destinationDim, sourceFeetAtCrossing);
             pending.merge(entity.getUUID(), candidate,
                     (existing, incoming) -> incoming.t() < existing.t() ? incoming : existing);
         }
@@ -351,7 +366,7 @@ public final class PortalTeleportService {
     /** A real return may cross while exit hysteresis is locked; keep its full evidence, never stale feet. */
     private Optional<PortalPredictionSampler.Sweep> observeExitReturn(ReturnProbe probe,PortalEndpoint endpoint,
             PortalGeometry geometry,PortalPredictionSampler.Sample current,Entity entity,PortalLink link,boolean sideA,
-            boolean enabled,boolean exitBlocked) {
+            boolean enabled,boolean blockedByTeleportLock) {
         if(probe.lastObserved!=null && (current.time()-probe.lastObserved.time()!=1.0
                 || current.feet().distance(probe.lastObserved.feet())>MAX_CONTINUOUS_STEP)) {
             probe.deferred=null;
@@ -363,7 +378,7 @@ public final class PortalTeleportService {
         double orientation=geometry.normal().dot(probe.exit.geometry().normal())<0?-1.0:1.0;
         double exitSide=geometry.signedDistance(current.feet())*probe.exit.sign()*orientation;
         if(exitSide>=-SAMPLE_PLANE_EPSILON)probe.deferred=null; // Returned to the original exit side.
-        if(exitBlocked && crossing.isPresent() && exitSide<-SAMPLE_PLANE_EPSILON) {
+        if(blockedByTeleportLock && crossing.isPresent() && exitSide<-SAMPLE_PLANE_EPSILON) {
             PortalPredictionSampler.Sweep hit=crossing.get();
             PortalGeometry before=endpoint.resolve(space->Optional.of(hit.previous().pose()));
             double beforeOrientation=before.normal().dot(probe.exit.geometry().normal())<0?-1.0:1.0;
@@ -387,8 +402,9 @@ public final class PortalTeleportService {
      * <p>{@code t} 是交点在 {@code prev -> curr} 线段上的归一化位置：越小表示越早被碰到。
      */
     private record PendingTeleport(double t, Entity entity, ServerLevel level, PortalLink link, boolean sideA,
-                                   PortalGeometry geometry, PortalGeometry destination,
-                                   ResourceKey<Level> destinationDim) {
+                                   PortalGeometry geometry, PortalGeometry destination, ResourceKey<Level> destinationDim,
+                                   Vector3d crossingPoint) {
+        private PendingTeleport { crossingPoint=new Vector3d(crossingPoint); }
     }
 
     /**
@@ -445,7 +461,8 @@ public final class PortalTeleportService {
                 }
             }
             Vector3d exit = teleport(candidate.level(), entity, candidate.geometry(),
-                    candidate.destination(), candidate.destinationDim(), now);
+                    candidate.destination(), candidate.destinationDim(), now, vector(entity.position()), false,
+                    candidate.crossingPoint());
             if (exit != null) {
                 refreshSampleAfterTeleport(entity.getUUID(), candidate.link(), candidate.sideA(), exit, now);
             }
@@ -502,7 +519,16 @@ public final class PortalTeleportService {
         }
         Vector3d velocity=PortalTransform.mapRelativeVelocity(src,dst,vector(player.getDeltaMovement()));
         double sign=PortalTransform.exitSign(src,dst,current,velocity);
-        Vector3d mappedExit=PortalTransform.mapPosition(src,dst,current);
+        Vector3d mappedExit=PortalTransform.mapPlayerFeetViaEye(src,dst,current,player.getEyeHeight());
+        if(!PortalExitPlacement.isPlayerApertureFit(dst,mappedExit,player.getBbWidth(),player.getBbHeight())) {
+            PortalTraversalDiagnostics.event("server.witness_cancelled",0L,id,candidate.link().id(),"reason=destination aperture obstructed",
+                    "mappedExit="+mappedExit,"source="+current);
+            predictionHandshake.onFallbackApplied(id,candidate.link().id(),candidate.sideA(),now);
+            int recovery=hardRecoverCurrent(player);
+            consumedWitnesses.put(id,new ConsumedWitness(player,witness.connection(),candidate.link().id(),candidate.sideA(),now,true));
+            refreshSampleAfterTeleport(id,candidate.link(),candidate.sideA(),current,now);
+            return;
+        }
         var exit=PortalExitPlacement.resolveMapped(dst,mappedExit,sign,
                 player.getBbWidth(),player.getBbHeight(),point->canPlacePlayer(player,point));
         if(exit.isEmpty()) {
@@ -554,19 +580,22 @@ public final class PortalTeleportService {
     }
 
     /**
-     * 传送后把采样刷新到出口落点。
+     * Refresh the sample at the destination aperture after teleporting.
      *
-     * <p>清掉该实体残留的所有旧采样（它们还停在入口门那一侧），再写入一条"出口落点"样本：
-     * 下一 tick 的线段就从落点开始，不会把这次传送的位移当成新的过面。
+     * <p>Clear stale source-side samples, then seed the <b>opposite</b> side at the actual exit.
+     * This is essential for horizontal loops: if a player exits through floor side B but the
+     * seed remains keyed to entry side A, the next floor crossing is only a first observation
+     * on B and can never form a previous->current sweep.
      */
-    private void refreshSampleAfterTeleport(UUID entityId, PortalLink link, boolean sideA,
+    private void refreshSampleAfterTeleport(UUID entityId, PortalLink link, boolean entrySideA,
                                             Vector3d exitPos, long now) {
         clearSamplesFor(entityId);
-        PortalEndpoint endpoint = sideA ? link.a() : link.b();
+        boolean exitSideA = !entrySideA;
+        PortalEndpoint endpoint = exitSideA ? link.a() : link.b();
         Pose frame = links.frameProvider().poseOf(endpoint.space()).orElse(Pose.IDENTITY);
         PortalPredictionSampler sampler = new PortalPredictionSampler();
         sampler.observe(endpoint, new PortalPredictionSampler.Sample(exitPos, frame, now), 0.0, 0.0, false);
-        samples.put(new SampleKey(entityId, link.id(), sideA), new SampleState(sampler, now,null));
+        samples.put(new SampleKey(entityId, link.id(), exitSideA), new SampleState(sampler, now,null));
     }
 
     /** 预测落点与玩家当前位置的最大允许差距（格）。超过说明上报的源点/确认过期或已失步。 */
@@ -684,6 +713,13 @@ public final class PortalTeleportService {
                 payload.previousFeet(),payload.currentFeet(),player.getEyeHeight(),player.getBbWidth(),player.getBbHeight());
         if(crossing.isEmpty() || crossing.get().local().distance(payload.intersectionLocal())>1.0e-4)
             return rejectSweep(player,payload,session,Reason.GEOMETRY,now,true);
+        Vector3d sourceCrossFeet=PortalCrossingDetector.feetAtCrossing(previous.get().source(),src,
+                payload.previousFeet(),payload.currentFeet(),crossing.get().t());
+        Vector3d mappedCrossEye=PortalTransform.mapPosition(src,dst,
+                new Vector3d(sourceCrossFeet).add(0,player.getEyeHeight(),0));
+        Vector3d mappedCrossFeet=new Vector3d(mappedCrossEye).sub(0,player.getEyeHeight(),0);
+        if(!PortalExitPlacement.isPlayerApertureFit(dst,mappedCrossFeet,player.getBbWidth(),player.getBbHeight()))
+            return rejectSweep(player,payload,session,Reason.GEOMETRY,now,true);
         if(cooldown.isOnCooldown(player.getUUID(),now)
                 || cooldown.isBlockedByExitHysteresis(player.getUUID(),src,payload.mappingFeet(),now))
             return rejectSweep(player,payload,session,Reason.COOLDOWN,now,true);
@@ -694,7 +730,7 @@ public final class PortalTeleportService {
         Vector3d velocity=PortalTransform.mapRelativeVelocity(src,dst,vector(player.getDeltaMovement()));
         double exitSign=PortalTransform.exitSign(src,dst,payload.mappingFeet(),velocity);
         var placed=PortalExitPlacement.resolveMapped(dst,mapped.current(),exitSign,player.getBbWidth(),player.getBbHeight(),
-                point->canPlacePlayer(player,point));
+                point->canPlacePlayer(player.serverLevel(),player,point));
         if(placed.isEmpty()) {
             if(PortalTraversalDiagnostics.enabled()) {
                 BlockPos cell=BlockPos.containing(mapped.current().x,mapped.current().y,mapped.current().z);
@@ -711,19 +747,28 @@ public final class PortalTeleportService {
         Vector3d clearance=new Vector3d(exit).sub(mapped.current());
         // Our xo/xOld belong to the receive tick's previous simulation step, not the client's old tick.
         Vector3d endpointShift=new Vector3d(mapped.correction()).add(clearance);
-        Vector3d renderOld=PortalTransform.mapPosition(ownOld.get().source(),ownOld.get().destination(),
-                new Vector3d(player.xo,player.yo,player.zo)).add(endpointShift);
-        Vector3d entityOld=PortalTransform.mapPosition(ownOld.get().source(),ownOld.get().destination(),
-                new Vector3d(player.xOld,player.yOld,player.zOld)).add(endpointShift);
-        Vec3 look=player.getLookAngle();
-        Vector3d rotated=PortalTransform.rotateDirection(src,dst,vector(look));
-        float yaw=(float)Math.toDegrees(Math.atan2(-rotated.x,rotated.z));
-        float pitch=(float)Math.toDegrees(-Math.asin(Math.max(-1.0,Math.min(1.0,rotated.y))));
+        Vector3d renderOld=PortalTransform.mapPlayerFeetViaEye(ownOld.get().source(),ownOld.get().destination(),
+                new Vector3d(player.xo,player.yo,player.zo),player.getEyeHeight()).add(endpointShift);
+        Vector3d entityOld=PortalTransform.mapPlayerFeetViaEye(ownOld.get().source(),ownOld.get().destination(),
+                new Vector3d(player.xOld,player.yOld,player.zOld),player.getEyeHeight()).add(endpointShift);
+        PortalTransform.YawPitch rotation=PortalTransform.mapYawPitch(
+                src,dst,player.getYRot(),player.getXRot(),player.getYRot());
+        float yaw=rotation.yaw(),pitch=rotation.pitch();
+        float headYaw=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
+                PortalTransform.lookVector(player.getYHeadRot(),player.getXRot())),player.getYHeadRot()).yaw();
+        float bodyYaw=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
+                PortalTransform.lookVector(player.yBodyRot,0.0F)),player.yBodyRot).yaw();
+        var previousRotation=PortalTransform.mapYawPitch(src,dst,player.yRotO,player.xRotO,yaw);
+        float previousHeadYaw=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
+                PortalTransform.lookVector(player.yHeadRotO,player.xRotO)),headYaw).yaw();
+        float previousBodyYaw=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
+                PortalTransform.lookVector(player.yBodyRotO,0.0F)),bodyYaw).yaw();
         var confirmation=predictionHandshake.onClientConfirmation(player.getUUID(),payload.sequence(),payload.linkId(),payload.sideA(),now);
         if(confirmation!=PortalPredictionHandshake.Confirmation.ACCEPTED)
             return rejectSweep(player,payload,session,Reason.REPLAY,now,false);
         pendingWitnesses.remove(player.getUUID());
-        softTeleportSweep(player,exit,velocity,yaw,pitch,renderOld,entityOld);
+        softTeleportSweep(player,exit,velocity,yaw,pitch,headYaw,bodyYaw,
+                previousRotation.yaw(),previousRotation.pitch(),previousHeadYaw,previousBodyYaw,renderOld,entityOld);
         com.aeroportal.compat.SableCompat.clearPlotPosition(player);
         refreshSampleAfterTeleport(player.getUUID(),link,payload.sideA(),exit,now);
         recordCooldown(player,dst,exitSign,now);
@@ -759,8 +804,10 @@ public final class PortalTeleportService {
     }
     private static Vector3d vector(Vec3 value) { return new Vector3d(value.x,value.y,value.z); }
     private static boolean canPlacePlayer(ServerPlayer player,Vector3d point) {
+        return canPlacePlayer(player.serverLevel(), player, point);
+    }
+    private static boolean canPlacePlayer(ServerLevel level, ServerPlayer player, Vector3d point) {
         if(!isFinite(point))return false;
-        ServerLevel level=player.serverLevel();
         BlockPos cell=BlockPos.containing(point.x,point.y,point.z);
         // 超远门对的目标区块平时不在内存里：按需加载一次再判净空，而不是"没加载就直接拒绝"。
         if(!level.hasChunkAt(cell) && !ensureChunkForPlacement(level,cell))return false;
@@ -826,13 +873,15 @@ public final class PortalTeleportService {
         return ((ServerGamePacketListenerAccessor)player.connection).aeroportal$getAwaitingTeleport();
     }
     private static void softTeleportSweep(ServerPlayer player,Vector3d exit,Vector3d velocity,float yaw,float pitch,
+            float headYaw,float bodyYaw,float previousYaw,float previousPitch,float previousHeadYaw,float previousBodyYaw,
             Vector3d renderOld,Vector3d entityOld) {
         player.setPos(exit.x,exit.y,exit.z);
         player.setDeltaMovement(velocity.x,velocity.y,velocity.z);
-        player.setYRot(yaw); player.setXRot(pitch); player.setYHeadRot(yaw); player.setYBodyRot(yaw);
+        player.setYRot(yaw); player.setXRot(pitch); player.setYHeadRot(headYaw); player.setYBodyRot(bodyYaw);
         player.xo=renderOld.x; player.yo=renderOld.y; player.zo=renderOld.z;
         player.xOld=entityOld.x; player.yOld=entityOld.y; player.zOld=entityOld.z;
-        player.yRotO=yaw; player.xRotO=pitch; player.yHeadRotO=yaw; player.yBodyRotO=yaw;
+        player.yRotO=previousYaw; player.xRotO=previousPitch;
+        player.yHeadRotO=previousHeadYaw; player.yBodyRotO=previousBodyYaw;
         player.connection.resetPosition();
         player.serverLevel().getChunkSource().move(player);
     }
@@ -888,13 +937,16 @@ public final class PortalTeleportService {
                 new Vector3d(player.getDeltaMovement().x, player.getDeltaMovement().y,
                         player.getDeltaMovement().z));
         double exitSign = PortalTransform.exitSign(src, dst, feetBefore, mappedVelocity);
-        Vector3d expectedExit = PortalTransform.mapExitPosition(src, dst, feetBefore, exitSign,
-                PortalTransform.DEFAULT_EXIT_CLEARANCE, player.getBbWidth(), player.getBbHeight());
+        Vector3d expectedExit = PortalTransform.mapPlayerFeetViaEye(src,dst,feetBefore,player.getEyeHeight());
+        boolean destinationAperture=PortalExitPlacement.isPlayerApertureFit(dst,expectedExit,player.getBbWidth(),player.getBbHeight());
         double playerDistance = current.distanceTo(new Vec3(feetBefore.x, feetBefore.y, feetBefore.z));
         double distanceToPredictedExit = current.distanceTo(new Vec3(expectedExit.x, expectedExit.y, expectedExit.z));
         boolean accepted = shouldAcceptPrediction(true, playerDistance,
-                Math.abs(src.signedDistance(feetBefore)), insideAperture, blocked, distanceToPredictedExit)
+                Math.abs(src.signedDistance(feetBefore)), insideAperture && destinationAperture, blocked, distanceToPredictedExit)
                 && claimedExit.distance(new Vector3d(expectedExit)) <= PREDICTION_MAX_CLAIMED_EXIT_ERROR;
+        if(teleportDebugEnabled()) AeroPortals.LOGGER.info("[teleport-debug] v2-claim player={} link={} sideA={} source={} local={} playerDistance={} portalDistance={} sourceFit={} targetFit={} blocked={} exitDistance={} claimError={} accepted={}",
+                player.getUUID(),linkId,sideA,feetBefore,srcLocal,playerDistance,Math.abs(src.signedDistance(feetBefore)),
+                insideAperture,destinationAperture,blocked,distanceToPredictedExit,claimedExit.distance(new Vector3d(expectedExit)),accepted);
         if (!accepted) {
             return;
         }
@@ -905,6 +957,7 @@ public final class PortalTeleportService {
             return;
         }
         Vector3d exit = teleport(level, player, src, dst, toDim, now, feetBefore, true);
+        if(teleportDebugEnabled()) AeroPortals.LOGGER.info("[teleport-debug] v2-result player={} exit={} current={}",player.getUUID(),exit,player.position());
         if (exit != null) {
             pendingWitnesses.remove(player.getUUID());
             // 客户端已经先把自己挪到了门后；服务端这里必须立刻把采样对齐到出口落点，
@@ -1052,21 +1105,25 @@ public final class PortalTeleportService {
      * 其他客户端看到的也是同一幅位移，不会出现一条横跨两扇门的长拖影。
      */
     private static void softTeleport(ServerPlayer player, Vector3d pos, Vector3d vel,
-                                     float yaw, float pitch, Vector3d mappedPrevious) {
+                                     float yaw, float pitch, float headYaw, float bodyYaw,
+                                     float previousYaw, float previousPitch, float previousHeadYaw, float previousBodyYaw,
+                                     Vector3d mappedPrevious) {
         player.setPos(pos.x, pos.y, pos.z);
         player.setDeltaMovement(vel.x, vel.y, vel.z);
         player.setYRot(yaw);
         player.setXRot(pitch);
-        player.setYHeadRot(yaw);
-        player.setYBodyRot(yaw);
+        player.setYHeadRot(headYaw);
+        player.setYBodyRot(bodyYaw);
         player.xo = mappedPrevious.x;
         player.yo = mappedPrevious.y;
         player.zo = mappedPrevious.z;
         player.xOld = mappedPrevious.x;
         player.yOld = mappedPrevious.y;
         player.zOld = mappedPrevious.z;
-        player.yRotO = yaw;
-        player.xRotO = pitch;
+        player.yRotO = previousYaw;
+        player.xRotO = previousPitch;
+        player.yHeadRotO = previousHeadYaw;
+        player.yBodyRotO = previousBodyYaw;
         // Vanilla resets only movement validation bases here; this does not clear awaitingPositionFromClient.
         player.connection.resetPosition();
         // 刻意不调用 connection.teleport(...)：它才是"卡一下"的来源。
@@ -1074,12 +1131,18 @@ public final class PortalTeleportService {
 
     private Vector3d teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
                               ResourceKey<Level> destinationDim, long gameTime, Vector3d sourcePos) {
-        return teleport(level, entity, src, dst, destinationDim, gameTime, sourcePos, false);
+        return teleport(level, entity, src, dst, destinationDim, gameTime, sourcePos, false, null);
     }
 
     private Vector3d teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
                               ResourceKey<Level> destinationDim, long gameTime, Vector3d sourcePos,
                               boolean clientPredicted) {
+        return teleport(level,entity,src,dst,destinationDim,gameTime,sourcePos,clientPredicted,null);
+    }
+
+    private Vector3d teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
+                              ResourceKey<Level> destinationDim, long gameTime, Vector3d sourcePos,
+                              boolean clientPredicted, Vector3d crossingPoint) {
         Vector3d pos = new Vector3d(sourcePos);
 
         // 速度用**相对语义**：getDeltaMovement() 在 Sable 载具上只含实体自身运动，
@@ -1092,9 +1155,34 @@ public final class PortalTeleportService {
         Vector3d newVel = PortalTransform.mapRelativeVelocity(src, dst,
                 new Vector3d(delta.x, delta.y, delta.z));
         double exitSign = PortalTransform.exitSign(src, dst, pos, newVel);
-        Vector3d newPos = PortalTransform.mapExitPosition(
-                src, dst, pos, exitSign, PortalTransform.DEFAULT_EXIT_CLEARANCE,
-                entity.getBbWidth(), entity.getBbHeight());
+        ServerLevel target = level.getServer().getLevel(destinationDim);
+        if (target == null) {
+            return null;
+        }
+        Vector3d newPos;
+        if (entity instanceof ServerPlayer player) {
+            Vector3d sourceCrossFeet = crossingPoint != null ? crossingPoint : pos;
+            Vector3d destinationCrossFeet = PortalTransform.mapPlayerFeetViaEye(src,dst,sourceCrossFeet,player.getEyeHeight());
+            if (!PortalExitPlacement.isPlayerApertureFit(dst,destinationCrossFeet,player.getBbWidth(),player.getBbHeight()))
+                return null;
+            Vector3d mappedFeet = PortalTransform.mapPlayerFeetViaEye(src, dst, pos, player.getEyeHeight());
+            BlockPos mappedCell = BlockPos.containing(mappedFeet.x, mappedFeet.y, mappedFeet.z);
+            if (!target.hasChunkAt(mappedCell) && !ensureChunkForPlacement(target, mappedCell)) {
+                return null;
+            }
+            var placed = PortalExitPlacement.resolvePlayer(src, dst, pos, player.getEyeHeight(), exitSign,
+                    player.getBbWidth(), player.getBbHeight(), point -> canPlacePlayer(target, player, point));
+            if (placed.isEmpty()) {
+                if(teleportDebugEnabled()) AeroPortals.LOGGER.info("[teleport-debug] player-placement-failed player={} target={} raw={} chunkLoaded={} {}",
+                        player.getUUID(),destinationDim,mappedFeet,target.hasChunkAt(mappedCell),describePlacementCollision(player,mappedFeet));
+                return null;
+            }
+            newPos = placed.get();
+        } else {
+            newPos = PortalTransform.mapExitPosition(
+                    src, dst, pos, exitSign, PortalTransform.DEFAULT_EXIT_CLEARANCE,
+                    entity.getBbWidth(), entity.getBbHeight());
+        }
 
         // 孤儿乘客兜底：正常情况下列表里根本不会有"载具在范围内的乘客"（循环开头已经跳过），
         // 能走到这里的乘客说明它的载具不在本门附近——那就不存在"被载具带走"这回事，
@@ -1124,10 +1212,24 @@ public final class PortalTeleportService {
                     com.aeroportal.gametest.VelocityDiagnostics.Source.WORLD));
         }
 
-        Vec3 look = entity.getLookAngle();
-        Vector3d newLook = PortalTransform.rotateDirection(src, dst, new Vector3d(look.x, look.y, look.z));
-        float yaw = (float) Math.toDegrees(Math.atan2(-newLook.x, newLook.z));
-        float pitch = (float) Math.toDegrees(-Math.asin(Math.max(-1.0, Math.min(1.0, newLook.y))));
+        PortalTransform.YawPitch rotation = PortalTransform.mapYawPitch(
+                src, dst, entity.getYRot(), entity.getXRot(), entity.getYRot());
+        float yaw = rotation.yaw();
+        float pitch = rotation.pitch();
+        float headYaw = entity instanceof LivingEntity living
+                ? PortalTransform.mapYawPitch(src, dst, living.getYHeadRot(), entity.getXRot(), living.getYHeadRot()).yaw()
+                : yaw;
+        float bodyYaw = entity instanceof LivingEntity living
+                ? PortalTransform.mapYawPitch(src, dst, living.yBodyRot, 0.0F, living.yBodyRot).yaw()
+                : yaw;
+        PortalTransform.YawPitch previousRotation = PortalTransform.mapYawPitch(
+                src, dst, entity.yRotO, entity.xRotO, yaw);
+        float previousHeadYaw = entity instanceof LivingEntity living
+                ? PortalTransform.mapYawPitch(src, dst, living.yHeadRotO, entity.xRotO, headYaw).yaw()
+                : previousRotation.yaw();
+        float previousBodyYaw = entity instanceof LivingEntity living
+                ? PortalTransform.mapYawPitch(src, dst, living.yBodyRotO, 0.0F, bodyYaw).yaw()
+                : previousRotation.yaw();
 
         BlockPos anchor = BlockPos.containing(newPos.x, newPos.y, newPos.z);
         if (destinationDim.equals(level.dimension())) {
@@ -1139,16 +1241,21 @@ public final class PortalTeleportService {
             // teleportTo 下发权威位置，让客户端被纠正，避免两边长期错位。
             boolean soft = shouldUseSoftTeleport(clientPredicted, true, entity instanceof ServerPlayer);
             if (soft) {
-                softTeleport((ServerPlayer) entity, newPos, newVel, yaw, pitch,
-                        PortalTransform.mapPosition(src, dst, sourcePos));
+                softTeleport((ServerPlayer) entity, newPos, newVel, yaw, pitch, headYaw, bodyYaw,
+                        previousRotation.yaw(), previousRotation.pitch(), previousHeadYaw, previousBodyYaw,
+                        PortalTransform.mapPlayerFeetViaEye(src, dst, sourcePos, ((ServerPlayer) entity).getEyeHeight()));
             } else {
                 entity.teleportTo(newPos.x, newPos.y, newPos.z);
                 entity.setDeltaMovement(newVel.x, newVel.y, newVel.z);
                 entity.setYRot(yaw);
                 entity.setXRot(pitch);
+                entity.yRotO = previousRotation.yaw();
+                entity.xRotO = previousRotation.pitch();
                 if (entity instanceof LivingEntity living) {
-                    living.setYHeadRot(yaw);
-                    living.setYBodyRot(yaw);
+                    living.setYHeadRot(headYaw);
+                    living.setYBodyRot(bodyYaw);
+                    living.yHeadRotO = previousHeadYaw;
+                    living.yBodyRotO = previousBodyYaw;
                 }
             }
             // Sable 可能在这个实体上记着"我在哪艘船的 plot 坐标"；同维度传送后它仍指向旧船，
@@ -1160,10 +1267,6 @@ public final class PortalTeleportService {
             return newPos;
         }
 
-        ServerLevel target = level.getServer().getLevel(destinationDim);
-        if (target == null) {
-            return null;
-        }
         target.getChunkSource().addRegionTicket(TicketType.PORTAL, new ChunkPos(anchor), 3, anchor);
         // 在切维数据包发出前先激活客户端抑制窗口，保证 SuppressLoading 包先于 Respawn 包抵达
         notifySuppressLoading(entity);
@@ -1174,6 +1277,14 @@ public final class PortalTeleportService {
         // changeDimension 在实体无法迁移时返回 null（例如实体已被移除/该维度拒绝），
         // 那种情况不能给反馈——否则玩家会听到"传过去了"的声音却还在原地。
         if (moved != null) {
+            if (moved instanceof LivingEntity living) {
+                living.setYHeadRot(headYaw);
+                living.setYBodyRot(bodyYaw);
+                living.yHeadRotO = previousHeadYaw;
+                living.yBodyRotO = previousBodyYaw;
+            }
+            moved.yRotO = previousRotation.yaw();
+            moved.xRotO = previousRotation.pitch();
             // 跨维度天然安全（新维度查不到旧船的 plot），但清一下更稳：
             // 万一 changeDimension 保留了实体的 Sable 扩展状态，也不会被拉回。
             com.aeroportal.compat.SableCompat.clearPlotPosition(moved);

@@ -147,23 +147,22 @@ public final class PortalCrossingDetector {
         return hit;
     }
 
+    /**
+     * Tests whether the complete world-vertical entity AABB fits the portal rectangle.
+     * The local point is the entity feet at the plane-crossing phase.
+     */
     public static boolean isInsidePlayerAperture(PortalGeometry portal, Vector3d local,
                                                   double entityWidth, double entityHeight) {
         Objects.requireNonNull(portal, "portal");
         Objects.requireNonNull(local, "local");
-        double marginU = PortalTransform.safeHorizontalMargin(entityWidth);
+        double width = entityWidth > 0.0 && Double.isFinite(entityWidth) ? entityWidth : 0.0;
         double height = entityHeight > 0.0 && Double.isFinite(entityHeight) ? entityHeight : 0.0;
-        if (local.x < marginU || local.x > portal.width() - marginU) {
-            return false;
-        }
-        if (height > portal.height()) {
-            // 整体比门洞还高：不可能完整穿过，不能因为躯干中心恰好落在洞里就放行。
-            return false;
-        }
-        // 采样点是**脚底**。飞行时脚底可能已低于门槛，而躯干才正对门洞，
-        // 因此按"躯干中心是否落在门洞竖直范围内"判定；脚底接地行走时中心是 height/2，同样通过。
-        double bodyCenter = local.y + height * 0.5;
-        return bodyCenter >= 0.0 && bodyCenter <= portal.height();
+        double centerU = local.x + height * 0.5 * portal.axisW().y;
+        double centerV = local.y + height * 0.5 * portal.axisH().y;
+        double supportU = PortalTransform.verticalAabbSupport(portal.axisW(), width, height);
+        double supportV = PortalTransform.verticalAabbSupport(portal.axisH(), width, height);
+        return centerU - supportU >= 0.0 && centerU + supportU <= portal.width()
+                && centerV - supportV >= 0.0 && centerV + supportV <= portal.height();
     }
 
     public static Optional<Crossing> detectApertureCrossing(PortalEndpoint portal, PortalFrameProvider frames,
@@ -312,10 +311,10 @@ public final class PortalCrossingDetector {
 
         Vector3d hit = new Vector3d(previous).lerp(current, t);
         Vector3d local = portal.toLocal(hit);
-        // A sized sweep is a feet trajectory. Apply the torso aperture here, before
-        // the point-only rectangle can discard a feet point just below the sill.
-        double centerY = local.y + (Double.isFinite(bodyHeight) && bodyHeight > 0.0 ? bodyHeight * 0.5 : 0.0);
-        if (!portal.containsLocal(local.x, centerY)) {
+        // A point-only sweep retains the legacy rectangle check. A sized sweep defers the
+        // aperture decision to isInsidePlayerAperture, which projects the full world-vertical AABB.
+        if (!(Double.isFinite(bodyHeight) && bodyHeight > 0.0)
+                && !portal.containsLocal(local.x, local.y)) {
             return Optional.empty();
         }
         return Optional.of(new Crossing(hit, local, t));
@@ -378,6 +377,19 @@ public final class PortalCrossingDetector {
      * 真要容错非单位姿态，该在 {@link Pose} 那一层统一修，而不是在这里只修一半 ——
      * 单侧归一化会把「正变换放大 |q|²」变成「净放大 |q|²」，看起来像好了，实际只是换了个错法。
      */
+    /** Interpolate feet in each sample's portal-local frame, then return them in the current frame. */
+    public static Vector3d feetAtCrossing(PortalGeometry previousDoor,PortalGeometry currentDoor,
+            Vector3d previousFeet,Vector3d currentFeet,double t) {
+        Objects.requireNonNull(previousDoor,"previousDoor");
+        Objects.requireNonNull(currentDoor,"currentDoor");
+        Objects.requireNonNull(previousFeet,"previousFeet");
+        Objects.requireNonNull(currentFeet,"currentFeet");
+        if(!Double.isFinite(t)||t<0.0||t>1.0)throw new IllegalArgumentException("crossing t must be finite and in [0,1]");
+        Vector3d previousLocal=previousDoor.toLocal(previousFeet);
+        Vector3d currentLocal=currentDoor.toLocal(currentFeet);
+        return currentDoor.fromLocal(previousLocal.lerp(currentLocal,t));
+    }
+
     /** Visual swap uses interpolated eyes; body aperture uses the corresponding interpolated feet. */
     public static Optional<Crossing> detectEyeApertureCrossing(PortalGeometry previousDoor, PortalGeometry currentDoor,
             Vector3d previousFeet, Vector3d currentFeet, double eyeHeight, double width, double height) {
@@ -389,7 +401,8 @@ public final class PortalCrossingDetector {
         PortalGeometry localDoor=new PortalGeometry(new Vector3d(),new Vector3d(1,0,0),new Vector3d(0,1,0),
                 currentDoor.width(),currentDoor.height());
         Vector3d feet=new Vector3d(previousDoor.toLocal(previousFeet)).lerp(currentDoor.toLocal(currentFeet),t);
-        if(!isInsidePlayerAperture(localDoor,feet,width,height))return Optional.empty();
+        // feet is in the door's local coordinates, while support axes are from the resolved world door.
+        if(!isInsidePlayerAperture(currentDoor,feet,width,height))return Optional.empty();
         var hit=filterApertureMotion(localDoor,p0,p1,Optional.of(new Crossing(new Vector3d(eye),new Vector3d(eye),t)));
         return hit.map(h->new Crossing(currentDoor.fromLocal(eye),new Vector3d(eye),t));
     }

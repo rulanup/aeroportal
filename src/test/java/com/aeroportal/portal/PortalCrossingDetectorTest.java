@@ -13,6 +13,29 @@ class PortalCrossingDetectorTest {
     }
 
     @Test
+    void uprightPlayerAabbProjectsOntoFloorApertureRatherThanLocalHeight() {
+        PortalGeometry floor = new PortalGeometry(new Vector3d(0, 64, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, 1), 2, 2);
+        var centerCrossing = PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                new Vector3d(1, 64.5, 1), new Vector3d(1, 61.5, 1), 1.62, 0.6, 1.8);
+        assertTrue(centerCrossing.isPresent(), "falling through a horizontal aperture must use the projected width, not world height along local up");
+        var clippedAtRim = PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                new Vector3d(0.2, 65, 1), new Vector3d(0.2, 63, 1), 1.62, 0.6, 1.8);
+        assertTrue(clippedAtRim.isEmpty(), "a vertical AABB whose 0.3 support extends beyond the floor aperture must be rejected");
+    }
+
+    @Test
+    void uprightPlayerAabbCanPassThroughCenteredOneByOneFloorGate() {
+        PortalGeometry oneByOneFloor = new PortalGeometry(new Vector3d(0, 64, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, 1), 1, 1);
+        assertTrue(PortalCrossingDetector.isInsidePlayerAperture(oneByOneFloor, new Vector3d(0.5, 0.5, 0.0), 0.6, 1.8),
+                "direct projected box should fit centered 1x1 floor plane");
+        assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(oneByOneFloor, oneByOneFloor,
+                new Vector3d(0.5, 64.5, 0.5), new Vector3d(0.5, 61.5, 0.5), 1.62, 0.6, 1.8).isPresent(),
+                "the 0.3 half-width projections fit a centered 1x1 horizontal aperture");
+    }
+
+    @Test
     void testSimpleCrossing() {
         Optional<PortalCrossingDetector.Crossing> hit =
                 PortalCrossingDetector.detect(unit(), new Vector3d(1, 1, 2), new Vector3d(1, 1, -2));
@@ -134,18 +157,35 @@ class PortalCrossingDetectorTest {
     }
 
     @Test
-    void flyingBodyCenterStillPassesTheApertureWhileTallEntitiesAreRejected() {
+    void fullUprightBoxMustFitVerticalAperture() {
         PortalGeometry door = new PortalGeometry(new Vector3d(0, 64, 0),
                 new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
-        // 飞行时脚底低于门槛 0.6 格，躯干中心仍在门洞内：必须放行
         assertTrue(PortalCrossingDetector.isInsidePlayerAperture(
-                door, new Vector3d(1.0, -0.6, 0.0), 0.6, 1.8));
-        // 躯干中心已高出门顶：拒绝
+                door, new Vector3d(1.0, 0.2, 0.0), 0.6, 1.8));
         assertFalse(PortalCrossingDetector.isInsidePlayerAperture(
-                door, new Vector3d(1.0, 2.2, 0.0), 0.6, 1.8));
-        // 整体比门洞高的实体不可能完整穿过
+                door, new Vector3d(1.0, -0.01, 0.0), 0.6, 1.8),
+                "feet below the sill means the full vertical box does not fit, even if its torso center is in the aperture");
+        assertFalse(PortalCrossingDetector.isInsidePlayerAperture(
+                door, new Vector3d(1.0, 1.3, 0.0), 0.6, 1.8),
+                "head extending above the lintel must be rejected");
         assertFalse(PortalCrossingDetector.isInsidePlayerAperture(
                 door, new Vector3d(1.0, 0.0, 0.0), 0.6, 3.2));
+    }
+
+    @Test
+    void crossingFeetAreInterpolatedInEachSamplesPortalFrame() {
+        PortalGeometry previousDoor=new PortalGeometry(new Vector3d(0,0,0),
+                new Vector3d(1,0,0),new Vector3d(0,1,0),2,3);
+        PortalGeometry currentDoor=new PortalGeometry(new Vector3d(10,0,0),
+                new Vector3d(0,0,1),new Vector3d(0,1,0),2,3);
+        Vector3d previousFeet=previousDoor.fromLocal(new Vector3d(1,1,.5));
+        Vector3d currentFeet=currentDoor.fromLocal(new Vector3d(1,1,-.5));
+
+        Vector3d atCrossing=PortalCrossingDetector.feetAtCrossing(
+                previousDoor,currentDoor,previousFeet,currentFeet,.5);
+        assertEquals(0.0,currentDoor.toLocal(atCrossing).distance(new Vector3d(1,1,0)),1e-12);
+        assertNotEquals(new Vector3d(previousFeet).lerp(currentFeet,.5).x,atCrossing.x,1e-6,
+                "world-space interpolation is wrong when the portal frame translates and rotates");
     }
 
     @Test

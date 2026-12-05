@@ -10,6 +10,24 @@ class PortalEndpointMappingTest {
         return new PortalGeometry(new Vector3d(x,0,z),new Vector3d(1,0,0),new Vector3d(0,1,0),2,3);
     }
     @ParameterizedTest(name="{displayName} [{index}] alpha={0}") @ValueSource(doubles={.05,.5,.95})
+    void horizontalDestinationKeepsMappedEyeExactAtEveryRenderPhase(double alpha) {
+        PortalGeometry wall = new PortalGeometry(new Vector3d(0, 64, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        PortalGeometry floor = new PortalGeometry(new Vector3d(40, 70, -12),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, 1), 2, 3);
+        Vector3d oldFeet = new Vector3d(1, 64.2, -0.1);
+        Vector3d feet = new Vector3d(1, 64.5, 0.2);
+        double eyeHeight = 1.62;
+        var state = PortalEndpointMapping.map(wall, floor, wall, floor, feet, oldFeet,
+                new Vector3d(0.7, 64.1, 0.4), alpha, eyeHeight);
+        Vector3d sourceEye = new Vector3d(oldFeet).lerp(feet, alpha).add(0, eyeHeight, 0);
+        Vector3d renderedEye = new Vector3d(state.renderPrevious()).lerp(state.current(), alpha).add(0, eyeHeight, 0);
+        Vector3d mappedEye = PortalTransform.mapPosition(wall, floor, sourceEye);
+        assertEquals(0.0, mappedEye.distance(renderedEye), 1e-10, "floor exit must retain the rigidly mapped eye position");
+        assertEquals(0.0, state.current().distance(PortalTransform.mapPlayerFeetViaEye(wall, floor, feet, eyeHeight)), 1e-10);
+    }
+
+    @ParameterizedTest(name="{displayName} [{index}] alpha={0}") @ValueSource(doubles={.05,.5,.95})
     void staticDoorPreservesRealDifferentXoAndXOldInsteadOfLastFrameSample(double alpha) {
         var state=PortalEndpointMapping.map(door(0,0),door(32,0),door(0,0),door(32,0),
                 new Vector3d(1,.2,-.2),new Vector3d(.8,.1,.3),new Vector3d(.7,.05,.4),alpha,1.62);

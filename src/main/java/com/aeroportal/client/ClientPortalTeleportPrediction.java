@@ -5,6 +5,7 @@ import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.net.PortalPredictTeleportPayload;
 import com.aeroportal.portal.PortalCrossingDetector;
 import com.aeroportal.portal.PortalEndpoint;
+import com.aeroportal.portal.PortalExitPlacement;
 import com.aeroportal.portal.PortalFrameProvider;
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
@@ -17,6 +18,7 @@ import java.util.Optional;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -350,20 +352,31 @@ public final class ClientPortalTeleportPrediction {
             return false;
         }
         PortalGeometry dst = link.b().resolve(frames);
+        Vector3d sourceCrossFeet=PortalCrossingDetector.feetAtCrossing(src,src,lastFeet,feet,crossing.t());
+        Vector3d destinationCrossFeet=PortalTransform.mapPlayerFeetViaEye(src,dst,sourceCrossFeet,player.getEyeHeight());
+        if(!PortalExitPlacement.isPlayerApertureFit(dst,destinationCrossFeet,player.getBbWidth(),player.getBbHeight()))
+            return false;
 
         var delta = player.getDeltaMovement();
         Vector3d velocity = PortalTransform.mapRelativeVelocity(src, dst,
                 new Vector3d(delta.x, delta.y, delta.z));
         double exitSign = PortalTransform.exitSign(src, dst, feet, velocity);
-        Vector3d newFeet = PortalTransform.mapExitPosition(
-                src, dst, feet, exitSign, PortalTransform.DEFAULT_EXIT_CLEARANCE,
-                player.getBbWidth(), player.getBbHeight());
-        Vector3d rawMappedFeet = PortalTransform.mapPosition(src, dst, feet);
+        Vector3d eyeMappedFeet = PortalTransform.mapPlayerFeetViaEye(src,dst,feet,player.getEyeHeight());
+        boolean destinationLoaded=Minecraft.getInstance().level.hasChunkAt(BlockPos.containing(
+                eyeMappedFeet.x,eyeMappedFeet.y,eyeMappedFeet.z));
+        Optional<Vector3d> placed=destinationLoaded
+                ? PortalExitPlacement.resolvePlayer(src,dst,feet,player.getEyeHeight(),exitSign,
+                    player.getBbWidth(),player.getBbHeight(),point->Minecraft.getInstance().level.noCollision(player,
+                            player.getBoundingBox().move(point.x-feet.x,point.y-feet.y,point.z-feet.z)))
+                : Optional.of(eyeMappedFeet);
+        if(placed.isEmpty())return false;
+        Vector3d newFeet=placed.get();
+        Vector3d rawMappedFeet = eyeMappedFeet;
         Vector3d clearanceShift = new Vector3d(newFeet).sub(rawMappedFeet);
-        Vector3d newPreviousFeet = PortalTransform.mapPosition(src, dst,
-                new Vector3d(player.xo,player.yo,player.zo)).add(clearanceShift);
-        Vector3d newEntityPreviousFeet = PortalTransform.mapPosition(src, dst,
-                new Vector3d(player.xOld,player.yOld,player.zOld)).add(clearanceShift);
+        Vector3d newPreviousFeet = PortalTransform.mapPlayerFeetViaEye(src,dst,
+                new Vector3d(player.xo,player.yo,player.zo),player.getEyeHeight()).add(clearanceShift);
+        Vector3d newEntityPreviousFeet = PortalTransform.mapPlayerFeetViaEye(src,dst,
+                new Vector3d(player.xOld,player.yOld,player.zOld),player.getEyeHeight()).add(clearanceShift);
         var look = player.getLookAngle();
         Vector3d newLook = PortalTransform.rotateDirection(src, dst,
                 new Vector3d(look.x, look.y, look.z));
@@ -403,11 +416,16 @@ public final class ClientPortalTeleportPrediction {
      */
     static void apply(LocalPlayer player, Vector3d newFeet, Vector3d newPreviousFeet,
                       Vector3d newEntityPreviousFeet, Vector3d velocity, Vector3d look, PortalGeometry src, PortalGeometry dst) {
-        float yaw = (float) Math.toDegrees(Math.atan2(-look.x, look.z));
-        float pitch = (float) Math.toDegrees(-Math.asin(Math.max(-1.0, Math.min(1.0, look.y))));
+        PortalTransform.YawPitch rotation=PortalTransform.lookAngles(look,player.getYRot());
+        float yaw=rotation.yaw();
+        float pitch=rotation.pitch();
+        float headYaw=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
+                PortalTransform.lookVector(player.getYHeadRot(),player.getXRot())),player.getYHeadRot()).yaw();
+        float bodyYaw=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
+                PortalTransform.lookVector(player.yBodyRot,0.0F)),player.yBodyRot).yaw();
         Rotation previous = mapPreviousRotation(src, dst, player.yRotO, player.xRotO, yaw);
-        Rotation previousHead = mapPreviousRotation(src, dst, player.yHeadRotO, player.xRotO, yaw);
-        Rotation previousBody = mapPreviousRotation(src, dst, player.yBodyRotO, player.xRotO, yaw);
+        Rotation previousHead = mapPreviousRotation(src, dst, player.yHeadRotO, player.xRotO, headYaw);
+        Rotation previousBody = mapPreviousRotation(src, dst, player.yBodyRotO, 0.0F, bodyYaw);
 
         player.setPos(newFeet.x, newFeet.y, newFeet.z);
         player.xo = newPreviousFeet.x;
@@ -423,9 +441,9 @@ public final class ClientPortalTeleportPrediction {
         player.setXRot(pitch);
         player.yRotO = previous.yaw();
         player.xRotO = previous.pitch();
-        player.setYHeadRot(yaw);
+        player.setYHeadRot(headYaw);
         player.yHeadRotO = previousHead.yaw();
-        player.setYBodyRot(yaw);
+        player.setYBodyRot(bodyYaw);
         player.yBodyRotO = previousBody.yaw();
     }
 
@@ -449,9 +467,8 @@ public final class ClientPortalTeleportPrediction {
         Vector3d oldLook = new Vector3d(-Math.sin(yawRadians) * Math.cos(pitchRadians),
                 -Math.sin(pitchRadians), Math.cos(yawRadians) * Math.cos(pitchRadians));
         Vector3d mapped = PortalTransform.rotateDirection(src, dst, oldLook);
-        float mappedYaw = (float) Math.toDegrees(Math.atan2(-mapped.x, mapped.z));
-        float mappedPitch = (float) Math.toDegrees(-Math.asin(Math.max(-1.0, Math.min(1.0, mapped.y))));
-        return new Rotation(unwrapPreviousYaw(currentYaw, mappedYaw), mappedPitch);
+        PortalTransform.YawPitch mappedAngles = PortalTransform.lookAngles(mapped, currentYaw);
+        return new Rotation(unwrapPreviousYaw(currentYaw, mappedAngles.yaw()), mappedAngles.pitch());
     }
 
     static float unwrapPreviousYaw(float current, float previous) {

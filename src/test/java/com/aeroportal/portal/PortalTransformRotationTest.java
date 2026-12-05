@@ -22,6 +22,25 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class PortalTransformRotationTest {
 
+    @Test
+    void verticalAndHorizontalDoorPairingsMapEveryBasisAndInvert() {
+        PortalGeometry wall = new PortalGeometry(new Vector3d(3, 70, -4),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        PortalGeometry floor = new PortalGeometry(new Vector3d(20, 64, 5),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, 1), 2, 3);
+        PortalGeometry ceiling = new PortalGeometry(new Vector3d(-7, 80, 9),
+                new Vector3d(-1, 0, 0), new Vector3d(0, 0, 1), 2, 3);
+        assertBasisMapping(wall, floor, "wall-to-floor");
+        assertBasisMapping(floor, wall, "floor-to-wall");
+        assertBasisMapping(wall, ceiling, "wall-to-ceiling");
+        assertBasisMapping(ceiling, wall, "ceiling-to-wall");
+        assertBasisMapping(floor, ceiling, "floor-to-ceiling");
+        assertBasisMapping(ceiling, floor, "ceiling-to-floor");
+        assertRigid(wall, floor);
+        assertRigid(wall, ceiling);
+        assertRigid(floor, ceiling);
+    }
+
     /**
      * 决定性断言：{@code rotationBetween(src, dst)} 必须把 src 的基底映射成
      * W→-W′、H→H′、N→-N′（这正是 {@code mapPosition} 线性部分要求的）。
@@ -233,6 +252,32 @@ class PortalTransformRotationTest {
         assertEquals(0.0, up.z, 1e-9);
 
         assertRigid(a, b);
+    }
+
+    @Test
+    void lookAnglesMapByTheSameRotationForHorizontalPairsAndKeepYawAtVerticalPole() {
+        PortalGeometry wall = new PortalGeometry(new Vector3d(), new Vector3d(1, 0, 0),
+                new Vector3d(0, 1, 0), 2, 3);
+        PortalGeometry floor = new PortalGeometry(new Vector3d(10, 64, 0), new Vector3d(1, 0, 0),
+                new Vector3d(0, 0, 1), 2, 3);
+        PortalTransform.YawPitch straightThrough = PortalTransform.mapYawPitch(wall, floor, 0.0F, 0.0F, 27.0F);
+        assertEquals(-90.0F, straightThrough.pitch(), 1.0e-4F, "wall-forward +Z maps to floor-normal upward +Y");
+        assertEquals(27.0F, straightThrough.yaw(), 1.0e-4F, "yaw is underdetermined at the vertical pole and must stay stable");
+
+        PortalTransform.YawPitch incoming = new PortalTransform.YawPitch(38.0F, 31.0F);
+        PortalTransform.YawPitch mapped = PortalTransform.mapYawPitch(wall, floor,
+                incoming.yaw(), incoming.pitch(), incoming.yaw());
+        Vector3d expected = PortalTransform.rotateDirection(wall, floor, look(incoming.yaw(), incoming.pitch()));
+        Vector3d actual = look(mapped.yaw(), mapped.pitch());
+        assertEquals(0.0, expected.distance(actual), 1.0e-6, "mapped yaw/pitch must reconstruct rotated look");
+        PortalTransform.YawPitch restored = PortalTransform.mapYawPitch(floor, wall,
+                mapped.yaw(), mapped.pitch(), mapped.yaw());
+        assertEquals(0.0, look(incoming.yaw(), incoming.pitch()).distance(look(restored.yaw(), restored.pitch())), 1.0e-6);
+    }
+
+    private static Vector3d look(float yaw, float pitch) {
+        double y = Math.toRadians(yaw), p = Math.toRadians(pitch);
+        return new Vector3d(-Math.sin(y) * Math.cos(p), -Math.sin(p), Math.cos(y) * Math.cos(p));
     }
 
     @Test

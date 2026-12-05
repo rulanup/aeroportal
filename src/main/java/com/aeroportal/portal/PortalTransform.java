@@ -28,6 +28,24 @@ public final class PortalTransform {
     }
 
     /**
+     * Radius of a world-vertical, axis-aligned entity box projected onto a unit direction.
+     * The box width contributes along world X/Z and its height along world Y.
+     */
+    public static double verticalAabbSupport(Vector3d unitAxis, double entityWidth, double entityHeight) {
+        double halfWidth = Double.isFinite(entityWidth) && entityWidth > 0.0 ? entityWidth * 0.5 : 0.0;
+        double halfHeight = Double.isFinite(entityHeight) && entityHeight > 0.0 ? entityHeight * 0.5 : 0.0;
+        return halfWidth * (Math.abs(unitAxis.x) + Math.abs(unitAxis.z))
+                + halfHeight * Math.abs(unitAxis.y);
+    }
+
+    /** Map a player using its eye as the rigid anchor while keeping its collision box world-vertical. */
+    public static Vector3d mapPlayerFeetViaEye(PortalGeometry src, PortalGeometry dst, Vector3d sourceFeet,
+                                               double eyeHeight) {
+        Vector3d eye = new Vector3d(sourceFeet).add(0.0, eyeHeight, 0.0);
+        return mapPosition(src, dst, eye).sub(0.0, eyeHeight, 0.0);
+    }
+
+    /**
      * 位置映射：{@code p} 经门 {@code src} 进、从门 {@code dst} 出。
      *
      * <p><b>它与 {@link #rotationBetween} 是同一个刚体变换</b>，这一点是整个渲染链路的地基：
@@ -170,7 +188,7 @@ public final class PortalTransform {
         return mapped.add(dstFrame.at(mapPosition(src, dst, p)));
     }
 
-    /**
+    /*
      * 相对速度映射：把「实体相对出发侧参考系的速度」旋转成「相对目标侧参考系的速度」。
      *
      * <p>这是船载门场景下该用的速度映射。它与 {@link #mapVelocity} 的差别不在算法，而在
@@ -203,6 +221,43 @@ public final class PortalTransform {
      *                 世界轴、单位「每 tick 格」，与 deltaMovement 同制
      * @return 相对目标侧参考系的速度，可直接交给 {@code Entity#setDeltaMovement}
      */
+    public record YawPitch(float yaw, float pitch) { }
+
+    /** Minecraft yaw/pitch view direction in world axes. */
+    public static Vector3d lookVector(float yaw, float pitch) {
+        double yawRadians = Math.toRadians(yaw);
+        double pitchRadians = Math.toRadians(pitch);
+        return new Vector3d(-Math.sin(yawRadians) * Math.cos(pitchRadians),
+                -Math.sin(pitchRadians), Math.cos(yawRadians) * Math.cos(pitchRadians));
+    }
+
+    /** Map a view vector through the portal rotation and recover stable Minecraft yaw/pitch angles. */
+    public static YawPitch mapYawPitch(PortalGeometry src, PortalGeometry dst,
+                                       float yaw, float pitch, float fallbackYaw) {
+        return lookAngles(rotateDirection(src, dst, lookVector(yaw, pitch)), fallbackYaw);
+    }
+
+    /** Recover Minecraft yaw/pitch from a look vector; preserve fallback yaw at the vertical pole. */
+    public static YawPitch lookAngles(Vector3d look, float fallbackYaw) {
+        Vector3d normalized = new Vector3d(look).normalize();
+        double horizontal = Math.hypot(normalized.x, normalized.z);
+        float yaw = horizontal > 1.0e-7
+                ? (float) Math.toDegrees(Math.atan2(-normalized.x, normalized.z))
+                : fallbackYaw;
+        yaw = unwrapYawNear(fallbackYaw, yaw);
+        float pitch = (float) Math.toDegrees(-Math.asin(Math.max(-1.0, Math.min(1.0, normalized.y))));
+        return new YawPitch(yaw, pitch);
+    }
+
+    /** Choose the equivalent yaw nearest a stable previous yaw value. */
+    public static float unwrapYawNear(float referenceYaw, float yaw) {
+        float delta = (yaw - referenceYaw) % 360.0F;
+        if (delta >= 180.0F) delta -= 360.0F;
+        if (delta < -180.0F) delta += 360.0F;
+        return referenceYaw + delta;
+    }
+
+    /** Map relative velocity through the same rigid rotation used by positions and look vectors. */
     public static Vector3d mapRelativeVelocity(PortalGeometry src, PortalGeometry dst, Vector3d relative) {
         // 只剩一次旋转。用 rotateDirection 而不是在这里另算一遍矩阵，是为了让"速度映射与位置映射
         // 共用同一个 R"这件事只有一处实现（rotationBetween）——两套旋转各说各话是这类 bug 的温床。

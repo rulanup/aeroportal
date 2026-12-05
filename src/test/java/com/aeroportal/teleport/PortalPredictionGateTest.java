@@ -128,6 +128,16 @@ class PortalPredictionGateTest {
     }
 
     @Test
+    void cooldownAndExitHysteresisAreIndependentTeleportLocks() {
+        assertTrue(PortalTeleportService.shouldDeferReturnSweep(true, false),
+                "a real return crossing during cooldown-only lock must be retained");
+        assertTrue(PortalTeleportService.shouldDeferReturnSweep(false, true),
+                "a real return crossing during exit-distance hysteresis must be retained");
+        assertFalse(PortalTeleportService.shouldDeferReturnSweep(false, false),
+                "when no teleport lock blocks execution the sweep should execute immediately");
+    }
+
+    @Test
     void continuousStepLimitCoversCreativeFlight() {
         // 创造模式疾跑飞行（含速度药水）实测 1.1~4.5 格/tick；上限必须留足余量，
         // 否则一步跨过门面会被当成 /tp 跳变而丢弃跨面判定。
