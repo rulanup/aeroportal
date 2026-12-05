@@ -275,6 +275,102 @@ class PortalTransformRotationTest {
         assertEquals(0.0, look(incoming.yaw(), incoming.pitch()).distance(look(restored.yaw(), restored.pitch())), 1.0e-6);
     }
 
+    /**
+     * 竖直门对的 yaw 数值契约。
+     *
+     * <p>这是此前唯一的测试盲区：竖直门对之间只有位置往返 / 等距 / det=+1 断言，
+     * 而这三条对"多转 180°"零区分力（任何旋转都满足）。这里直接断言<b>角度数值</b>，
+     * 不满足于"映射后的 look 向量一致"——后者对 yaw 的等价类（±360）无约束力。
+     *
+     * <p>契约（{@code R} 的基底映射 W→-W′、H→H′、N→-N′ 的直接后果）：
+     * <ul>
+     *   <li><b>同向门对</b>（{@code N_dst == N_src}）：R 退化为绕 axisH 的 180°，出射 yaw = 入射 yaw + 180°；</li>
+     *   <li><b>面对面门对</b>（{@code N_dst == -N_src}）：R 为恒等，出射 yaw 与入射 yaw 相同。</li>
+     * </ul>
+     */
+    @Test
+    void verticalPortalPairFlipsYawBy180ForSameNormalAndKeepsItForFacingNormals() {
+        PortalGeometry src = new PortalGeometry(new Vector3d(), new Vector3d(1, 0, 0),
+                new Vector3d(0, 1, 0), 2, 3);
+        PortalGeometry sameNormal = new PortalGeometry(new Vector3d(20, 0, 0), new Vector3d(1, 0, 0),
+                new Vector3d(0, 1, 0), 2, 3);
+        // 面对面：axisW 取反后 normal = (-1,0,0)×(0,1,0) = (0,0,-1) = -N_src
+        PortalGeometry facingNormal = new PortalGeometry(new Vector3d(0, 0, 20), new Vector3d(-1, 0, 0),
+                new Vector3d(0, 1, 0), 2, 3);
+
+        assertEquals(0.0, sameNormal.normal().dot(src.normal()) - 1.0, 1e-9, "同向门对的法向必须相同");
+        assertEquals(0.0, facingNormal.normal().dot(src.normal()) + 1.0, 1e-9, "面对面门对的法向必须相反");
+
+        for (float yaw : new float[]{0.0F, 30.0F, 90.0F, -135.0F, 179.0F}) {
+            for (float pitch : new float[]{-60.0F, 0.0F, 60.0F}) {
+                PortalTransform.YawPitch same = PortalTransform.mapYawPitch(src, sameNormal, yaw, pitch, yaw);
+                assertEquals(0.0, wrapDegrees(same.yaw() - (yaw + 180.0F)), 1.0e-3,
+                        "同向竖直门对必须转 180°; yaw=" + yaw + " pitch=" + pitch);
+                assertEquals(pitch, same.pitch(), 1.0e-3, "同向竖直门对不应改变 pitch");
+
+                PortalTransform.YawPitch facing = PortalTransform.mapYawPitch(src, facingNormal, yaw, pitch, yaw);
+                assertEquals(0.0, wrapDegrees(facing.yaw() - yaw), 1.0e-3,
+                        "面对面竖直门对必须保持 yaw; yaw=" + yaw + " pitch=" + pitch);
+                assertEquals(pitch, facing.pitch(), 1.0e-3, "面对面竖直门对不应改变 pitch");
+
+                // 数值契约之外再锁一条向量契约：yaw/pitch 反解出来的方向必须等于 R·look。
+                Vector3d expectedSame = PortalTransform.rotateDirection(src, sameNormal,
+                        PortalTransform.lookVector(yaw, pitch));
+                assertEquals(0.0, expectedSame.distance(PortalTransform.lookVector(same.yaw(), same.pitch())), 1.0e-6);
+                Vector3d expectedFacing = PortalTransform.rotateDirection(src, facingNormal,
+                        PortalTransform.lookVector(yaw, pitch));
+                assertEquals(0.0, expectedFacing.distance(PortalTransform.lookVector(facing.yaw(), facing.pitch())), 1.0e-6);
+            }
+        }
+    }
+
+    /**
+     * 眼锚定脚位映射的契约：<b>眼位严格刚体、脚位沿世界竖直回退</b>。
+     *
+     * <p>这条用例是给后来者的"别乱改"护栏。对法向竖直的门（地板/天花板），
+     * {@code R(up)} 与世界 up 反向，于是脚位比"脚位刚体映射"多出 {@code 2·eyeHeight = 3.24} 格。
+     * 那看起来像 bug（落点比预期低 3.24 格），其实是眼位连续性的必然代价：渲染侧的虚拟相机
+     * 用的正是映射后的<b>眼位</b>，把脚位改成刚体映射就会让穿门瞬间画面跳一下。
+     * 要改必须连渲染侧一起改，单改这里属于"位置对、朝向反"的同类错误。
+     */
+    @Test
+    void eyeAnchoredFeetMappingKeepsTheEyeRigidAndAcceptsTheVerticalOffset() {
+        double eyeHeight = 1.62;
+        PortalGeometry floorA = new PortalGeometry(new Vector3d(0, 64, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2, 2);
+        PortalGeometry floorB = new PortalGeometry(new Vector3d(10, 70, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2, 2);
+        Vector3d feet = floorA.fromLocal(new Vector3d(1.0, 0.0, 0.5));
+        Vector3d eye = new Vector3d(feet).add(0, eyeHeight, 0);
+
+        Vector3d mappedFeet = PortalTransform.mapPlayerFeetViaEye(floorA, floorB, feet, eyeHeight);
+        Vector3d mappedEye = new Vector3d(mappedFeet).add(0, eyeHeight, 0);
+
+        assertEquals(0.0, mappedEye.distance(PortalTransform.mapPosition(floorA, floorB, eye)), 1e-9,
+                "眼位必须严格落在刚体映射上（虚拟相机与它同源）");
+        assertEquals(2.0 * eyeHeight,
+                mappedFeet.distance(PortalTransform.mapPosition(floorA, floorB, feet)), 1e-9,
+                "法向竖直门上，脚位与脚位刚体映射必须恰好相差 2·eyeHeight（已知取舍，不是 bug）");
+
+        // 墙↔墙：R(up) == up，两者必须逐位相同。
+        PortalGeometry wallA = new PortalGeometry(new Vector3d(), new Vector3d(1, 0, 0),
+                new Vector3d(0, 1, 0), 2, 3);
+        PortalGeometry wallB = new PortalGeometry(new Vector3d(20, 0, 0), new Vector3d(1, 0, 0),
+                new Vector3d(0, 1, 0), 2, 3);
+        Vector3d wallFeet = wallA.fromLocal(new Vector3d(1.0, 0.0, 0.5));
+        assertEquals(0.0, PortalTransform.mapPlayerFeetViaEye(wallA, wallB, wallFeet, eyeHeight)
+                .distance(PortalTransform.mapPosition(wallA, wallB, wallFeet)), 1e-9,
+                "墙↔墙的眼锚定脚位必须与脚位刚体映射逐位相同");
+    }
+
+    /** 把角度差归一到 (-180, 180]，避免 ±360 的等价代表元造成假失败。 */
+    private static double wrapDegrees(double degrees) {
+        double wrapped = degrees % 360.0;
+        if (wrapped > 180.0) wrapped -= 360.0;
+        if (wrapped <= -180.0) wrapped += 360.0;
+        return wrapped;
+    }
+
     private static Vector3d look(float yaw, float pitch) {
         double y = Math.toRadians(yaw), p = Math.toRadians(pitch);
         return new Vector3d(-Math.sin(y) * Math.cos(p), -Math.sin(p), Math.cos(y) * Math.cos(p));

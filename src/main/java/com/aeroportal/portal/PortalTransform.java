@@ -38,7 +38,22 @@ public final class PortalTransform {
                 + halfHeight * Math.abs(unitAxis.y);
     }
 
-    /** Map a player using its eye as the rigid anchor while keeping its collision box world-vertical. */
+    /**
+     * Map a player using its eye as the rigid anchor while keeping its collision box world-vertical.
+     *
+     * <p><b>这是眼位连续性契约，不是"脚位刚体映射"</b>：眼位严格落在 {@link #mapPosition} 上，
+     * 脚位再由眼位沿<b>世界竖直</b>轴下移 {@code eyeHeight} 得到。渲染侧虚拟相机用的正是映射后的眼位，
+     * 两者一旦不是同一个点，穿门瞬间画面就会跳。
+     *
+     * <p><b>由此产生的"竖直偏移"是设计后果，不要当成 bug 修掉</b>：对法向竖直的门（地板/天花板）
+     * {@code R(up)} 与世界 up 反向，眼位映射后位于目标平面另一侧，脚位因此比"脚位刚体映射"
+     * 多出 {@code 2·eyeHeight}（=3.24 格）的竖直距离。该行为由
+     * {@code PortalExitPlacementTest#playerFeetMappedViaEyePreserveEyeAcrossWallFloorAndCeiling} 与
+     * {@code PortalEndpointMappingTest#horizontalDestinationKeepsMappedEyeExactAtEveryRenderPhase} 钉死。
+     * 若将来要改成脚位锚定，必须同时改渲染侧的虚拟眼位，否则"位置对、朝向反"。
+     *
+     * <p>墙↔墙（{@code R(up) == up}）时它与 {@code mapPosition(feet)} 逐位相同；往返仍是恒等。
+     */
     public static Vector3d mapPlayerFeetViaEye(PortalGeometry src, PortalGeometry dst, Vector3d sourceFeet,
                                                double eyeHeight) {
         Vector3d eye = new Vector3d(sourceFeet).add(0.0, eyeHeight, 0.0);

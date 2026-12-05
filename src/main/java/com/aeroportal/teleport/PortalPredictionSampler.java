@@ -35,12 +35,16 @@ public final class PortalPredictionSampler {
         }
         PortalGeometry beforeDoor = door.resolve(space -> Optional.of(before.pose()));
         PortalGeometry nowDoor = door.resolve(space -> Optional.of(current.pose()));
-        double d0 = beforeDoor.signedDistance(before.feet().add(0,eyeHeight,0));
-        double d1 = nowDoor.signedDistance(current.feet().add(0,eyeHeight,0));
-        if (Math.abs(d1) <= 1e-7 && Math.abs(d0) > 1e-7) {
-            // Preserve the whole nonzero-side observation, including its old pose/time.
-            // lastObservedTime alone tracks that the intervening plane observation was continuous.
-            return Optional.empty();
+        // 水平门（法向竖直）的穿越锚点是脚：眼位平面守卫在这里既没有意义，又会在"脚压在平面上"
+        // 时把 previous 冻住，使接触判据永远看不到"进入前"的样本。竖直墙门保持原语义不变。
+        if (!PortalCrossingDetector.isHorizontalDoor(nowDoor)) {
+            double d0 = beforeDoor.signedDistance(before.feet().add(0,eyeHeight,0));
+            double d1 = nowDoor.signedDistance(current.feet().add(0,eyeHeight,0));
+            if (Math.abs(d1) <= 1e-7 && Math.abs(d0) > 1e-7) {
+                // Preserve the whole nonzero-side observation, including its old pose/time.
+                // lastObservedTime alone tracks that the intervening plane observation was continuous.
+                return Optional.empty();
+            }
         }
         previous = current;
         return PortalCrossingDetector.detectEyeApertureCrossing(beforeDoor,nowDoor,

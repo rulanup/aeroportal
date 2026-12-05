@@ -35,6 +35,63 @@ class PortalCrossingDetectorTest {
                 "the 0.3 half-width projections fit a centered 1x1 horizontal aperture");
     }
 
+    /** 平地嵌入的水平地板门：法向 +Y（axisW=(1,0,0) × axisH=(0,0,-1)），孔径 2×2。 */
+    private static PortalGeometry flatFloorGate() {
+        return new PortalGeometry(new Vector3d(0, 64, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2, 2);
+    }
+
+    /**
+     * 踩上水平地板门即触发。
+     *
+     * <p>回归点：玩家/实体从孔径外沿走进孔径时，脚底一直压在门平面上（{@code d == 0}），
+     * 眼位在平面上方 1.62 格且永不越过平面。旧实现只做眼位符号变化判定，
+     * 对这类门结构性不触发——实机表现就是"踩在门面上不动、不传送"。
+     */
+    @Test
+    void flatFloorGateTriggersWhenTheFeetReachTheAperturePlane() {
+        PortalGeometry floor = flatFloorGate();
+        Vector3d outsideFootprint = new Vector3d(1.0, 64.0, 1.0);   // 平面上，但在孔径外（v = -1）
+        Vector3d insideFootprint = new Vector3d(1.0, 64.0, -0.5);   // 平面上，孔径内（v = 0.5）
+
+        var hit = PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                outsideFootprint, insideFootprint, 1.62, 0.6, 1.8);
+        assertTrue(hit.isPresent(), "踩上水平地板门必须触发：眼位永远等不到符号变化，锚点必须是脚");
+        assertEquals(1.0, hit.get().t(), 1e-9, "接触平面就是当前样本，t 必须为 1");
+        assertEquals(0.0, hit.get().local().z, 1e-9, "交点的局部 d 必须落在门平面上");
+    }
+
+    @Test
+    void standingOnTheFlatFloorGateTriggersOnlyOnce() {
+        PortalGeometry floor = flatFloorGate();
+        Vector3d insideFootprint = new Vector3d(1.0, 64.0, -0.5);
+        assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                        insideFootprint, insideFootprint, 1.62, 0.6, 1.8).isEmpty(),
+                "站在门面上不动不能每 tick 重复触发（一次进入只触发一次）");
+
+        // 脚还在平面上方（d = +0.5）时不触发：接触判据要求真的踩到平面。
+        assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                        new Vector3d(1.0, 64.5, 1.0), new Vector3d(1.0, 64.5, -0.5), 1.62, 0.6, 1.8).isEmpty(),
+                "脚底未接触门平面时不应触发");
+
+        // 孔径外的接触同样不触发。
+        assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                        new Vector3d(9.0, 64.0, 1.0), new Vector3d(9.0, 64.0, -0.5), 1.62, 0.6, 1.8).isEmpty(),
+                "孔径外的接触不应触发");
+    }
+
+    @Test
+    void wallDoorStillRequiresARealSignChange() {
+        PortalGeometry wall = unit();
+        // 竖直门的锚点是眼，脚贴在平面上不等于眼越过平面：贴面不得触发。
+        assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(wall, wall,
+                        new Vector3d(1.0, 1.0, 0.0), new Vector3d(1.0, 1.0, -0.2), 1.62, 0.6, 1.8).isEmpty(),
+                "竖直门不能因为贴面而触发；水平门的新判据不得外溢到竖直门");
+        assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(wall, wall,
+                        new Vector3d(1.0, 1.0, 0.5), new Vector3d(1.0, 1.0, -0.5), 1.62, 0.6, 1.8).isPresent(),
+                "竖直门真正跨面时必须仍然触发");
+    }
+
     @Test
     void testSimpleCrossing() {
         Optional<PortalCrossingDetector.Crossing> hit =

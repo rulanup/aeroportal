@@ -67,6 +67,18 @@ public final class PortalCrossingDetector {
     public static final double RIM_GRAZE_HALF_WIDTH = 0.30;
     public static final double MIN_RIM_CROSSING_NORMAL_RATIO = 0.25;
 
+    /** 法向竖直判据：{@code |normal.y|} 超过该阈值即视为水平门（地板门 / 天花板门）。 */
+    public static final double HORIZONTAL_NORMAL_Y = 0.99;
+
+    /**
+     * 脚位与门平面重合判据（格）。
+     *
+     * <p>水平地板门嵌在平地里时，脚底就<b>压在</b>门平面上，永远不会出现负的 {@code d}——
+     * 指望符号变化等于永远不触发。1e-4 格（0.1 毫米）远小于方块尺度，又足以吸收
+     * {@code toLocal} 的浮点误差（门被旋转后约 1e-16 量级）。
+     */
+    public static final double HORIZONTAL_CONTACT_EPSILON = 1.0e-4;
+
     private PortalCrossingDetector() {
     }
 
@@ -390,9 +402,61 @@ public final class PortalCrossingDetector {
         return currentDoor.fromLocal(previousLocal.lerp(currentLocal,t));
     }
 
+    /**
+     * 法向竖直的判据（地板门 / 天花板门）。
+     *
+     * <p>这类门的孔径平面是<b>水平</b>的，穿越锚点必须是脚而不是眼：玩家站在门面上时脚在平面上、
+     * 眼在其上方 {@code eyeHeight} 处，眼永远等不到符号变化。竖直墙门不受影响（眼与脚的 {@code d} 相同）。
+     */
+    public static boolean isHorizontalDoor(PortalGeometry door) {
+        return door != null && Math.abs(door.normal().y) > HORIZONTAL_NORMAL_Y;
+    }
+
+    /**
+     * 水平门的"踩上/接触平面即触发"判据。
+     *
+     * <p>触发条件全部满足：
+     * <ol>
+     *   <li>当前脚位与门平面的有符号距离在 {@link #HORIZONTAL_CONTACT_EPSILON} 之内（脚底压在平面上）；</li>
+     *   <li>整只世界竖直 AABB 落在孔径内（{@link #isInsidePlayerAperture}）；</li>
+     *   <li>上一 tick <b>尚未</b>处于"平面内 + 孔径内"状态——保证一次进入只触发一次，
+     *       否则站着不动会每 tick 重新触发（冷却只能挡住 10 tick）。</li>
+     * </ol>
+     *
+     * <p>返回的 {@code t = 1}：这次接触就是本 tick 的当前样本，
+     * 上层用 {@link #feetAtCrossing} 取插值脚位时正好落在当前帧。
+     */
+    private static Optional<Crossing> detectHorizontalContact(PortalGeometry previousDoor,
+            PortalGeometry currentDoor, Vector3d previousFeet, Vector3d currentFeet,
+            double width, double height) {
+        Vector3d currentLocal = currentDoor.toLocal(currentFeet);
+        if (!Double.isFinite(currentLocal.z) || Math.abs(currentLocal.z) > HORIZONTAL_CONTACT_EPSILON) {
+            return Optional.empty();
+        }
+        if (!isInsidePlayerAperture(currentDoor, currentLocal, width, height)) {
+            return Optional.empty();
+        }
+        Vector3d previousLocal = previousDoor.toLocal(previousFeet);
+        boolean alreadyOnPlane = Double.isFinite(previousLocal.z)
+                && Math.abs(previousLocal.z) <= HORIZONTAL_CONTACT_EPSILON
+                && isInsidePlayerAperture(previousDoor, previousLocal, width, height);
+        if (alreadyOnPlane) {
+            return Optional.empty();
+        }
+        return Optional.of(new Crossing(currentDoor.fromLocal(currentLocal), new Vector3d(currentLocal), 1.0));
+    }
+
     /** Visual swap uses interpolated eyes; body aperture uses the corresponding interpolated feet. */
     public static Optional<Crossing> detectEyeApertureCrossing(PortalGeometry previousDoor, PortalGeometry currentDoor,
             Vector3d previousFeet, Vector3d currentFeet, double eyeHeight, double width, double height) {
+        // 水平门先走"接触平面"判据：它的穿越锚点是脚，眼位符号变化在这里结构性不可达。
+        if (isHorizontalDoor(currentDoor)) {
+            Optional<Crossing> contact = detectHorizontalContact(previousDoor, currentDoor,
+                    previousFeet, currentFeet, width, height);
+            if (contact.isPresent()) {
+                return contact;
+            }
+        }
         Vector3d p0=previousDoor.toLocal(new Vector3d(previousFeet).add(0,eyeHeight,0));
         Vector3d p1=currentDoor.toLocal(new Vector3d(currentFeet).add(0,eyeHeight,0));
         if(!Double.isFinite(p0.z)||!Double.isFinite(p1.z)||p0.z*p1.z>=0.0)return Optional.empty();
