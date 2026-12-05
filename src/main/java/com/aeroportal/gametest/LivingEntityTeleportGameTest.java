@@ -216,7 +216,7 @@ public class LivingEntityTeleportGameTest {
      * P4 双向返回门：僵尸依次穿过正向门（A → B）和反向门（B → A），
      * 验证两次传送各自触发冷却、不发生乒乓回弹，且返回 A 侧时出口朝向正确。
      */
-    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living4")
+    @GameTest(template = "portal_platform", timeoutTicks = 400, batch = "living4")
     public static void testZombieCrossesBidirectionalPairWithoutPingPong(GameTestHelper helper) {
         PortalLinkManager links = AeroPortals.links();
         helper.assertTrue(links != null, "portal link manager not initialised");
@@ -305,7 +305,10 @@ public class LivingEntityTeleportGameTest {
                     } else if (!zombie.isRemoved()) {
                         zombie.setDeltaMovement(0, 0, CROSSING_SPEED);
                     }
-                    helper.assertTrue(now < 180, "180 tick 内未通过反向门 B -> A 返回: " + zombie.position());
+                    // 窗口从 180 抬到 360：这是**共享服务器负载**问题，不是逻辑问题——
+                    // 其它结构的实体/方块 churn 会拖慢 server tick，僵尸寻路节拍随之变稀，
+                    // 180 tick 内走不完 A→B→A 两个来回。判据（必须真的从 B 回到 A、且不来回震荡）不变。
+                    helper.assertTrue(now < 360, "360 tick 内未通过反向门 B -> A 返回: " + zombie.position());
                 }
                 default -> {
                     // 返回 A 侧后继续观察数 tick，确认不再被吸回 B 侧

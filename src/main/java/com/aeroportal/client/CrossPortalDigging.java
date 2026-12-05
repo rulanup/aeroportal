@@ -231,6 +231,20 @@ public final class CrossPortalDigging {
         // <p>判据用 {@code minecraft.hitResult} 与到门面的距离做比较：任何比门面更近的命中
         // （实体或方块）都说明玩家真实意图是眼前那个东西。这与右键路径
         // {@code CrossPortalInteraction#vanillaPickIsCloser} 是同一条让位规则。
+        // **流体不是可挖目标。**
+        //
+        // `CrossPortalPick` 现在会在手持空桶时用 `ClipContext.Fluid.SOURCE_ONLY` 拾取液体源
+        // （舀水需要它），而原版 `Minecraft#pick` 用的是 `NONE`——水永远不是左键目标。
+        // 不加这道守卫的话，「手持空桶 + 隔着门瞄水源 + 左键」会登记一次挖掘会话：
+        // `estimateBreakTicks` 会因 `LiquidBlock` 的硬度被夹到上限（永远挖不完），
+        // 裂纹层还会尝试给水画破坏贴图。
+        //
+        // 判据必须是「这一格**本身是液体方块**」，不能写成 `getFluidState().isEmpty()`：
+        // 含水台阶/楼梯（WATERLOGGED）与海带/海草/珊瑚的 `getFluidState()` 都返回水源，
+        // 那样会把「隔门挖含水台阶」一并禁掉——而它们本来就是合法可挖的方块。
+        if (target.remoteState().getBlock() instanceof net.minecraft.world.level.block.LiquidBlock) {
+            return false;
+        }
         if (vanillaPickIsCloser(mc, target)) {
             return false;
         }

@@ -68,7 +68,7 @@ public final class RemoteViewBlockWatcher {
     private static int pendingEntries;
 
     /**
-     * 需要**整块重发**才能刷新光照的区块 → 最早可发的 gameTime。
+     * 需要**整块重发**才能刷新光照的区块 → 该区块最早可发的 tick 与首次入表的 tick。
      *
      * <p>增量通道只带 blockStateId，客户端的光照数组永远停在快照时刻，所以「放火把」
      * 会出现「火把本体亮、周围地面黑」。这里记下受影响的区块，延迟几 tick 后整块重发。
@@ -76,11 +76,49 @@ public final class RemoteViewBlockWatcher {
      * <p>为什么延迟：光照引擎的收敛是异步的——{@code LevelChunk#setBlockState} 只是把坐标
      * {@code checkBlock} 进队列，真正的计算在 light mailbox 上跑，变更当 tick 读到的
      * {@code DataLayer} 一定是旧值。实测 2 tick 足够（1 tick 常还在 sorterMailbox 里）。
+     *
+     * <p><b>为什么同一区块要保留「最早」而不是「最新」的到期 tick：</b>火焰蔓延、流体流动会让
+     * 同一区块每 tick 都冒出新变更。若每次变更都写 {@code now + DELAY}（覆盖式 put），只要还在
+     * 蔓延 deadline 就会被一直推后，flush 一次也轮不到——门内表现为「火苗本体可见，周围一片黑」，
+     * 而且蔓延得越久越黑。改成取更早的那个之后，deadline 钉在第一次变更上，蔓延期间照常每
+     * {@link #LIGHT_REFRESH_DELAY_TICKS} tick 刷一次。代价是同一区块会被反复重发（一个区块几十 KB），
+     * 这是「宁可多发包，也不能让门内一直黑」的取舍；若实测带宽吃紧，正确的下一步是给
+     * {@link #flushLightRefresh} 加「每区块最小重发间隔」，而<b>不是</b>把 deadline 往后推——
+     * 后者正是本条注释要防的退化。
      */
-    private static final Map<ChunkKey, Long> LIGHT_REFRESH = new LinkedHashMap<>();
+    private static final Map<ChunkKey, LightRefresh> LIGHT_REFRESH = new LinkedHashMap<>();
+
+    /**
+     * 一次待发起的区块光照刷新。
+     *
+     * @param dueTick       最早可发 tick；同一区块的多次变更取<b>更早</b>的那个
+     * @param firstSeenTick 该区块第一次进入本表的 tick，供 {@link #MAX_LIGHT_DELAY_TICKS} 硬上限使用
+     */
+    private record LightRefresh(long dueTick, long firstSeenTick) {
+
+        /** 合并两次请求：两个字段都取更早的（到期早 = 更早发出去；入表早 = 硬上限更早兜住）。 */
+        private LightRefresh earlier(LightRefresh other) {
+            return new LightRefresh(
+                    Math.min(this.dueTick, other.dueTick),
+                    Math.min(this.firstSeenTick, other.firstSeenTick));
+        }
+    }
 
     /** 光照收敛的保守等待（tick）。取 2 而不是 1：1 tick 时常还在 sorterMailbox 排队。 */
     private static final int LIGHT_REFRESH_DELAY_TICKS = 2;
+
+    /**
+     * 一条光照刷新在本表里允许存活的最大 tick 数，超过就<b>无条件</b>发送。
+     *
+     * <p><b>为什么除了「取最早到期」还要一道硬上限：</b>只把合并策略改对是不够的——火焰蔓延、
+     * 流体流动这类持续变化会不停制造新变更，任何「按最新变更重算 deadline」的实现
+     * （本轮修复前的覆盖式 put 就是）都能把条目永久钉在表里。硬上限把
+     * 「条目一旦入表，最多存活 {@link #MAX_LIGHT_DELAY_TICKS} tick」变成一条
+     * <b>与合并策略无关</b>的不变式：以后谁再改合并逻辑、或者给重发加速率限制，
+     * 都不会退化成「门内一直不亮」。它恒晚于 {@link #LIGHT_REFRESH_DELAY_TICKS} 触发，
+     * 所以只会兜底，不会让光照刷新比正常更早发出。
+     */
+    private static final int MAX_LIGHT_DELAY_TICKS = 20;
 
     private RemoteViewBlockWatcher() {
     }
@@ -122,17 +160,31 @@ public final class RemoteViewBlockWatcher {
         int chunkX = pos.getX() >> 4;
         int chunkZ = pos.getZ() >> 4;
         ChunkKey key = new ChunkKey(dimension, chunkX, chunkZ);
-        // 这次变更动了「发光量」或「是否遮挡」→ 该区块的光照需要整块刷新。
+        // 这次变更动了「发光量」或「透光量」→ 该区块的光照需要整块刷新。
         //
         // 判据必须用**新旧对比**：只看新状态识别不出「把火把挖掉」这种变暗。
         // `previous == null` 说明原版没给旧状态（理论上不会走到，因为无变化时 mixin 已提前 return），
         // 保守起见按「可能影响光照」处理。
+        //
+        // 为什么不再用 canOcclude()：那个布尔只回答「是否完全遮挡」，两片挡光程度不同的方块可以相等。
+        // 典型是水——LiquidBlock#propagatesSkylightDown 硬返回 false，getLightBlock()==1，
+        // 而 canOcclude()==false 与空气相同；台阶/半砖这类形状方块同理。于是「门口倒一桶水」
+        // 以前根本不触发刷新。getLightBlock 才是光照引擎真正消费的量
+        // （BlockBehaviour#getLightBlock：isSolidRender 时返回满级，否则
+        // propagatesSkylightDown ? 0 : 1），所以用它比较才对得上「门内亮度会变」。
+        //
+        // getLightBlock 需要 (level, pos)：它按位置取形状，而此刻 level 里已经是新状态，
+        // 旧状态借新世界来算属于近似——形状依赖邻居的方块（栅栏/墙/红石线）会略微偏一点，
+        // 但偏差的方向是「多刷一次」，不会漏刷。多数方块走 BlockStateBase 的缓存，
+        // 这两次调用基本是字段读取。
         if (previous == null
                 || previous.getLightEmission() != state.getLightEmission()
-                || previous.canOcclude() != state.canOcclude()) {
-            LIGHT_REFRESH.put(key, level.getServer() == null
-                    ? level.getGameTime() + LIGHT_REFRESH_DELAY_TICKS
-                    : level.getServer().getTickCount() + LIGHT_REFRESH_DELAY_TICKS);
+                || previous.getLightBlock(level, pos) != state.getLightBlock(level, pos)) {
+            // 同一 tick 的合并用 merge + 取更早：**不能**写成 put(now + DELAY)，
+            // 否则火焰蔓延期间每次新点燃都会把 deadline 推回 now + DELAY，只要还在蔓延就永不到期。
+            long now = serverLevel.getServer().getTickCount();
+            LIGHT_REFRESH.merge(key, new LightRefresh(now + LIGHT_REFRESH_DELAY_TICKS, now),
+                    LightRefresh::earlier);
         }
         LinkedHashMap<BlockPos, BlockState> blocks = PENDING.get(key);
         if (blocks == null) {
@@ -218,10 +270,16 @@ public final class RemoteViewBlockWatcher {
                     .add(subscription);
         }
         long now = server.getTickCount();
-        Iterator<Map.Entry<ChunkKey, Long>> due = LIGHT_REFRESH.entrySet().iterator();
+        Iterator<Map.Entry<ChunkKey, LightRefresh>> due = LIGHT_REFRESH.entrySet().iterator();
         while (due.hasNext()) {
-            Map.Entry<ChunkKey, Long> entry = due.next();
-            if (entry.getValue() > now) {
+            Map.Entry<ChunkKey, LightRefresh> entry = due.next();
+            LightRefresh refresh = entry.getValue();
+            // 到期判据两条，满足任一条就发：
+            // ① 到了约定的 dueTick（正常路径）；
+            // ② 已经在表里待满 MAX_LIGHT_DELAY_TICKS（硬上限，见该常量的注释）。
+            //    ② 保证「持续变化的区块」不会因为合并策略、或以后给重发加的速率限制被无限推后：
+            //    蔓延再久，最坏也只是多等 MAX_LIGHT_DELAY_TICKS。
+            if (refresh.dueTick() > now && now - refresh.firstSeenTick() <= MAX_LIGHT_DELAY_TICKS) {
                 continue;
             }
             due.remove();

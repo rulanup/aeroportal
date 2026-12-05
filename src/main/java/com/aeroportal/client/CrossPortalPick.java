@@ -4,6 +4,7 @@ import com.aeroportal.AeroPortals;
 import com.aeroportal.net.PortalViewSubscribePayload;
 import com.aeroportal.portal.CrossPortalRay;
 import com.aeroportal.portal.CrossPortalReach;
+import com.aeroportal.portal.CrossPortalUsePolicy;
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalTransform;
@@ -15,9 +16,13 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.BucketItem;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
@@ -38,6 +43,13 @@ import org.joml.Vector3d;
  * 跨门射线照样会穿过门打到门后的方块——玩家会发现自己隔着一堵墙在挖东西。
  * 这里额外跑一次原版 {@code player.pick}：若它命中的方块<b>比门面更近</b>，说明视线先撞上了实体方块，
  * 直接放弃跨门目标，把这一击交还给原版。
+ *
+ * <h2>为什么「空桶」要单独换流体模式</h2>
+ * <p>远端 clip 的流体模式取自手里那件物品（见 {@link #isEmptyBucket(ItemStack)}）：空桶按原版
+ * {@code BucketItem#use} 的做法换成 {@code ClipContext.Fluid.SOURCE_ONLY}，其余物品一律 {@code NONE}。
+ * 这不是可选项——{@code ClipContext.Fluid.NONE} 的谓词恒为 {@code false}，
+ * {@code ClipContext#getFluidShape} 因此永远返回 {@code Shapes.empty()}，射线会直接穿过水面打到水底。
+ * 表现为「隔着门舀水完全没反应」，而且看起来像服务端拒了，实际是客户端压根没把水面算作目标。
  *
  * <h2>为什么两侧几何都要按观察者归一化</h2>
  * <p>{@link PortalGeometry#normal()} 是 {@code axisW × axisH}，符号完全取决于建门时 {@code axisW}
@@ -96,7 +108,7 @@ public final class CrossPortalPick {
      * @param remotePos       远端命中的方块坐标（<b>远端世界的坐标</b>，不是源世界的镜像坐标）
      * @param remoteFace      远端命中面（远端世界坐标系）
      * @param remoteHitLocation 远端射线与方块形状的交点（远端世界坐标）
-     * @param remoteState     远端方块状态
+     * @param remoteState     远端方块状态（持空桶时可能是水/岩浆这类<b>流体方块</b>，见 {@link #isEmptyBucket(ItemStack)}）
      * @param srcGeometry     玩家这一侧（进入侧）的门几何，<b>已按观察者归一化</b>：{@code normal()} 指向眼睛
      * @param dstGeometry     出口侧的门几何，与 {@code srcGeometry} 由同一个判据一起翻转（见类注释）
      * @param entryDistance   眼睛到源门面的距离（格）
@@ -354,8 +366,13 @@ public final class CrossPortalPick {
         RemoteBlockView view = RemoteViewFactory.create(remoteDimension);
         Vec3 from = toVec(hit.exitPoint());
         Vec3 to = from.add(toVec(hit.exitDirection()).scale(remaining));
+        // 流体模式必须跟着「这次点击真正会用到的那件物品」走（理由见 isEmptyBucket / stackInUseHand）：
+        // 玩家透过门能看见什么，本来就取决于手里那件物品——空桶看得见水面，方块看不见。
+        // 后续的 remote-air 判定不受影响：液体源本身就是方块（water/lava），isAir() 为 false。
+        ClipContext.Fluid fluidMode = isEmptyBucket(stackInUseHand(player))
+                ? ClipContext.Fluid.SOURCE_ONLY : ClipContext.Fluid.NONE;
         BlockHitResult clip = view.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE,
-                ClipContext.Fluid.NONE, player));
+                fluidMode, player));
         if (clip == null || clip.getType() != HitResult.Type.BLOCK) {
             // 两种"没打中"必须分开归因（理由见类注释）：出口区块压根没在本地缓存里 → 数据还没到，
             // 值得等/值得补要；区块在、只是这一格是空气 → 真的没打中。
@@ -407,6 +424,52 @@ public final class CrossPortalPick {
                 remoteHitLocation, remoteState, srcGeometry, dstGeometry,
                 budget.entryDistance(), budget.exitDistance(), budget.total(),
                 highlightPos, highlightFace);
+    }
+
+    /**
+     * 手里这件物品是不是<b>空桶</b>（1.21.1 里「往里装液体」的那一支）。
+     *
+     * <h2>为什么判据是 {@code content == Fluids.EMPTY}</h2>
+     * <p>原版 {@code BucketItem#use} 自己就是拿这个字段分流的：
+     * {@code getPlayerPOVHitResult(level, player, this.content == Fluids.EMPTY
+     * ? ClipContext.Fluid.SOURCE_ONLY : ClipContext.Fluid.NONE)}——空桶要「舀」、装过的桶要「倒」，
+     * 两者对射线的要求正好相反。只判 {@code instanceof BucketItem} 会把水桶/岩浆桶/鱼桶一并算进来，
+     * 于是拿着水桶瞄门内水面时远端射线会停在液体源上，而服务端 {@code emptyContents} 只肯往
+     * 空气/可替换格倒，结果是「准星锁住了水面、右键却什么都没发生」。
+     *
+     * <p>牛奶桶不会被误判：1.21.1 的 {@code MilkBucketItem} 直接继承 {@code Item}，不是 {@code BucketItem}；
+     * 鱼桶 {@code MobBucketItem} 虽然继承 {@code BucketItem}，但 {@code content} 是 {@code Fluids.WATER}。
+     *
+     * <h2>为什么放在本类，而不是放进 {@code CrossPortalUsePolicy}</h2>
+     * <p>这是<b>拾取</b>自己的需求（只决定远端 clip 的流体模式），与「这次右键该不该接管」的策略判断
+     * 是两个职责，混在一起会让策略层被迫依赖拾取层的细节。现实约束是这两个文件正在被并行改动，
+     * 任何跨文件引用都会让两侧都无法单独编译通过。两条改动合并后，这个方法可以整体上移进 policy 复用。
+     */
+    private static boolean isEmptyBucket(ItemStack stack) {
+        return stack != null && stack.getItem() instanceof BucketItem bucket && bucket.content == Fluids.EMPTY;
+    }
+
+    /**
+     * 这次点击真正会用到的那件物品（主手优先，主手空才看副手）。
+     *
+     * <p>为什么必须在这里重算一次「用哪只手」：远端射线只有一条，它得按<b>点击那一刻会被拿去执行
+     * 的那件物品</b>选流体模式，否则「主手拿方块 + 副手空桶」会按空桶的模式算出「命中了水面」，
+     * 再拿方块去处理这个水面命中——而原版此时走的是方块那条路，射线本该穿过水打到水底。
+     * 反过来漏判也一样糟：主手空桶、副手方块时若只认副手，水面又会被射线穿过去。
+     *
+     * <p>判据<b>必须</b>与 {@code CrossPortalInteraction#onUseItem} 取手的那一段是同一个来源，
+     * 所以这里直接转调 {@link CrossPortalUsePolicy#firstHand(boolean, boolean)}（主手非空就主手；
+     * 主手空、副手非空才副手；两手都空仍报主手＝空手，于是退化成 {@code Fluid.NONE}）。
+     * 自己再写一份"主手优先"看似等价，但那条规则已经因为双手段循环改动过一次——
+     * 两份拷贝漂移的后果是「射线按副手算、发包按主手发」，而它不会有任何异常，只表现为
+     * 「拿着空桶瞄水面，准星亮着却什么都没发生」。
+     *
+     * <p>刻意只返回 {@code ItemStack}：本类不需要知道是哪只手，只需要知道「哪件物品」。
+     */
+    private static ItemStack stackInUseHand(LocalPlayer player) {
+        InteractionHand hand = CrossPortalUsePolicy.firstHand(
+                !player.getMainHandItem().isEmpty(), !player.getOffhandItem().isEmpty());
+        return player.getItemInHand(hand);
     }
 
     /**

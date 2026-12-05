@@ -4,6 +4,7 @@ import com.aeroportal.AeroPortals;
 import com.aeroportal.net.CrossPortalInteractPayload;
 import com.aeroportal.portal.CrossPortalRay;
 import com.aeroportal.portal.CrossPortalReach;
+import com.aeroportal.portal.CrossPortalUsePolicy;
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalLinkManager;
@@ -20,8 +21,10 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.ItemInteractionResult;
 import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.BucketItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
@@ -59,6 +62,14 @@ import org.joml.Vector3d;
  * 客户端在本地已经知道原版会走哪条（它手上有对侧方块的 BlockState），上报 {@code place} 让服务端
  * 只跑对应那一条，避免"服务端重跑一遍原版分支后得出不同结论"的静默分歧。
  *
+ * <h2>为什么交互要按 MAIN → OFF 顺序试两只手</h2>
+ * <p>原版 {@code Minecraft#startUseItem} 是一个 {@code for (InteractionHand : values())} 循环：
+ * {@code useItemOn} 返回 {@code PASS} 时<b>不 return</b>，继续用另一只手再试一次；只有 {@code FAIL} 才终止。
+ * 我们每次只收到一只手（客户端上报 {@code offhand}），少了这一圈回退，
+ * 「主手拿方块、副手拿骨粉」这类常见组合隔门时就会完全没有反应。
+ * 换手只发生在 {@code PASS} 上（判据见 {@link CrossPortalUsePolicy#shouldTryOffHand}）——
+ * {@code FAIL} 表示"这个世界拒绝这次交互"，换手重试只会把一次明确的拒绝变成一次静默的越权尝试。
+ *
  * <h2>为什么放置要用 {@link CrossPortalPlaceContext}</h2>
  * <p>放置时的朝向必须来自"穿过门之后"的视线，否则楼梯、箱子、活塞的方向会稳定地差一个门的旋转。
  * 注意 {@code BlockItem#useOn(UseOnContext)} 内部会执行
@@ -67,6 +78,14 @@ import org.joml.Vector3d;
  * {@code BlockItem#place(BlockPlaceContext)}；代价是跳过 NeoForge 的
  * {@code BlockEvent.EntityPlaceEvent} 链路（保护类模组看不到这次放置），
  * 这是"朝向正确"与"事件完整"之间的取舍，取朝向。
+ *
+ * <h2>为什么非方块物品反而<b>不能</b>用放置上下文</h2>
+ * <p>{@code BlockPlaceContext#getClickedPos()} 在 {@code replaceClicked == false} 时返回
+ * {@code hit.getBlockPos().relative(hit.getDirection())}，而原版第 4 步传的是 plain
+ * {@link UseOnContext}（{@code getClickedPos()} = 命中格本身）。两者差一格：
+ * 骨粉会撒到相邻的草方块上、斧头给相邻原木去皮、锹去灭相邻的火、刷怪蛋生成在相邻格——
+ * 全部失败或落在错误位置。所以第 4 步的上下文选择必须<b>按物品类型分流</b>：
+ * 方块物品要 {@code relativePos} 语义（"往这一格的哪一面放"），其余物品要命中格语义。
  *
  * <h2>为什么交互后要登记容器会话</h2>
  * <p>原版每个菜单的 {@code stillValid} 都是"玩家离方块不超过 4 格"，跨门时必然超限，
@@ -393,8 +412,30 @@ public final class CrossPortalInteractionService {
                                        Direction face) {
         Vec3 from = toVec(hit.exitPoint());
         Vec3 to = from.add(toVec(hit.exitDirection()).scale(Math.max(0.0, hit.remainingReach())));
+        // 第一遍必须仍然是 NONE：绝大多数物品的语义就是它，而且「水下方块」能被选中也靠它
+        // （液体方块的 outline 是空形状，NONE 时射线直接穿过去打到水底）。
         BlockHitResult real = level.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE,
                 ClipContext.Fluid.NONE, player));
+        if (real.getType() != HitResult.Type.BLOCK || !real.getBlockPos().equals(pos)) {
+            // **水面宽容：第二遍只在第一遍没落在上报格时才跑。**
+            //
+            // 手持空桶时客户端 `CrossPortalPick` 会用 `SOURCE_ONLY` 拾取液体源，上报的是水面那一格；
+            // 服务端若只按 NONE 复核，这条射线会穿过水打到水底 → realPos != pos → 整条交互被
+            // 静默丢弃（实机表现：隔着门舀水毫无反应，只有开 crossPortalDebug 才看得到
+            // ray-target-mismatch）。
+            //
+            // 但**不能**把第一遍直接换成 SOURCE_ONLY：那样「瞄着水底那格沙」会变成命中水，
+            // 把现在已经可用的浅水舀取一起打断。所以只能是**追加**一个候选，不是替换模式。
+            //
+            // 安全性：第二遍仍是同一条射线（同 from/to/长度），SOURCE_ONLY 只在「射线最先遇到的
+            // 就是液体源」时才返回它；中间隔着任何实心方块时两遍给出的都是那个实心方块。
+            // 换句话说接受面是原来那个集合的**超集**，新增的部分只可能是液体源方块。
+            BlockHitResult fluid = level.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE,
+                    ClipContext.Fluid.SOURCE_ONLY, player));
+            if (fluid.getType() == HitResult.Type.BLOCK && fluid.getBlockPos().equals(pos)) {
+                real = fluid;
+            }
+        }
         if (real.getType() != HitResult.Type.BLOCK) {
             return false;
         }
@@ -447,6 +488,11 @@ public final class CrossPortalInteractionService {
      */
     private static void execute(ServerPlayer player, CrossPortalInteractPayload payload, Resolved resolved) {
         ServerLevel target = resolved.level();
+        CrossPortalRay.Hit hit = resolved.hit();
+        // 出口方向只取一次：CrossPortalRay.Hit 的访问器每次返回副本，
+        // 这条路径每 tick 都可能被调到，反复取会在热路径上白分配。
+        // 它同时充当"过门之后"的朝向来源与桶支持类重算视线的输入。
+        Vector3d exitDirection = hit.exitDirection();
         BlockPos pos = payload.pos();
         // 命中点来自 payload（已夹到 [0,1]）：方块内部位置决定半砖朝向、告示牌贴哪一面等细节，
         // 只用方块坐标会让服务端永远按"方块中心"处理，表现为过门后放置朝向偏一格。
@@ -462,7 +508,7 @@ public final class CrossPortalInteractionService {
                 // 上下文必须在这里建：幂等闸要读的 replaceClicked 就是构造期算出来的那一个，
                 // 而下面 place(...) 用的也正是同一份上下文（真实落点与朝向都取自它）。
                 CrossPortalPlaceContext context = new CrossPortalPlaceContext(target, player, hand, stack,
-                        hitResult, resolved.hit().exitDirection());
+                        hitResult, exitDirection);
                 // 真实落点：replaceClicked 为 false 时它是 pos.relative(face)，与 payload.pos() 不是同一格。
                 BlockPos landing = context.getClickedPos();
                 // 幂等闸 1：客户端以为「往这一格放」，服务端却看到这一格**已经被实心方块占住** ——
@@ -489,7 +535,7 @@ public final class CrossPortalInteractionService {
                             AeroPortals.MODID, player.getUUID(), landing, target.getGameTime());
                     return;
                 }
-                boolean placed = place(target, player, stack, context);
+                boolean placed = place(target, stack, context);
                 if (placed) {
                     // 只记「真的放下去了」的那一次：被 canPlace / 碰撞 / 附着条件挡回来的失败点击
                     // （火把贴不住、花种在石头上）必须允许玩家立刻重试同一格同一面。
@@ -500,10 +546,34 @@ public final class CrossPortalInteractionService {
                 }
                 acted = placed;
             } else {
-                acted = interact(target, player, hand, stack, hitResult, resolved.hit().exitDirection());
+                InteractionResult result = interact(target, player, hand, stack, hitResult, hit, exitDirection);
+                // **双手回退**（原版 Minecraft#startUseItem 的 for 循环）。
+                //
+                // 原版对两只手各调一次 useItemOn：返回 PASS 时**不 return**，继续试另一只手；
+                // 只有 FAIL 才终止。我们每次只收到一只手（客户端上报 offhand），
+                // 少了这一圈，「主手拿方块、副手拿骨粉」这类组合隔门时就是完全没反应。
+                // 放置分支刻意不换手：BlockItem#place 只返回 FAIL 或 sidedSuccess，
+                // 原版在那条路上也不会换手重试。
+                if (CrossPortalUsePolicy.shouldTryOffHand(result,
+                        !player.getItemInHand(InteractionHand.OFF_HAND).isEmpty())) {
+                    InteractionHand offHand = InteractionHand.OFF_HAND;
+                    ItemStack offStack = player.getItemInHand(offHand);
+                    InteractionResult offResult = interact(target, player, offHand, offStack, hitResult, hit,
+                            exitDirection);
+                    debug("{} cross-portal offhand-fallback: player={} item={} mainResult={} offResult={}",
+                            AeroPortals.MODID, player.getUUID(), offStack.getItem(), result, offResult);
+                    if (offResult.consumesAction()) {
+                        // 只有副手真的做成了才换：挥手要挥"真正成功的那只手"，
+                        // 副手 PASS 时 acted 本来就是 false，换不换都不挥手。
+                        result = offResult;
+                        hand = offHand;
+                        stack = offStack;
+                    }
+                }
+                acted = result.consumesAction();
                 if (acted) {
-                    debug("{} cross-portal interact ok: player={} pos={} face={} stack={} dim={} tick={}",
-                            AeroPortals.MODID, player.getUUID(), pos, payload.face(), stack.getItem(),
+                    debug("{} cross-portal interact ok: player={} pos={} face={} stack={} hand={} dim={} tick={}",
+                            AeroPortals.MODID, player.getUUID(), pos, payload.face(), stack.getItem(), hand,
                             target.dimension().location(), target.getGameTime());
                 }
             }
@@ -537,6 +607,7 @@ public final class CrossPortalInteractionService {
             }
             // 挥手是给<b>其他玩家</b>看的表现：原版只在 consumesAction 时挥，
             // 这里把"打开了容器"也算上，否则隔门开箱子在别人眼里完全没有动作。
+            // 用的是**真正做成事的那只手**（可能是副手）。
             if (acted || menuOpened) {
                 player.swing(hand, true);
             }
@@ -558,22 +629,21 @@ public final class CrossPortalInteractionService {
      * {@code sendBlockUpdated} 也不会发，表现为「门内画面里那一格没变」。
      * 上下文由调用方建好传进来，是为了让幂等闸与真正的 {@code place} 读同一份 {@code replaceClicked}。
      *
+     * <p>创造模式的数量复原<b>不在本方法里</b>：{@link #useOnBlock} 的 try/finally 已经覆盖了整段，
+     * 两处都写会在嵌套调用里互相覆盖上一层的复原值，反而更脆。
+     *
      * @return 是否真的做了事（决定要不要挥手）
      */
-    private static boolean place(ServerLevel level, ServerPlayer player, ItemStack stack,
-                                 CrossPortalPlaceContext context) {
+    private static boolean place(ServerLevel level, ItemStack stack, CrossPortalPlaceContext context) {
         if (stack.isEmpty()) {
             return false;
         }
         BlockPos pos = context.getClickedPos();
         BlockState before = level.getBlockState(pos);
-        // 创造模式下原版会先记下数量再复原（ServerPlayerGameMode#useItemOn 的做法）：
-        // 不复原的话，隔着门放方块会真的消耗掉物品，而创造背包不会自动补回来。
-        int creativeCount = player.isCreative() ? stack.getCount() : -1;
+        // 消耗前先记下物品：`consume`/`shrink` 之后 `stack.getItem()` 会变成 AIR。
+        Item itemBefore = stack.getItem();
         InteractionResult result = useOnBlock(context, stack);
-        if (creativeCount >= 0) {
-            stack.setCount(creativeCount);
-        }
+        swapSolidBucketIfNeeded(context, stack, itemBefore, result);
         BlockState after = level.getBlockState(pos);
         if (!after.equals(before)) {
             // 交给原版广播（ServerLevel 会发 ClientboundBlockUpdatePacket，同时喂给
@@ -584,40 +654,87 @@ public final class CrossPortalInteractionService {
     }
 
     /**
-     * 「把手里的物品用在这一格上」的唯一入口（放置分支与交互分支的最后一步共用）。
+     * 「把手里的物品用在这一格上」的唯一入口（放置分支与交互分支的第 4 步共用）。
      *
-     * <p>两个理由让它必须传 {@link CrossPortalPlaceContext}：
-     * <ul>
-     *   <li>方块物品：只有直接调 {@code BlockItem#place(BlockPlaceContext)} 才能保住我们的朝向覆写
-     *       ——{@code BlockItem#useOn} 会执行 {@code place(new BlockPlaceContext(context))}，
-     *       把上下文换回普通实现；</li>
-     *   <li>普通物品：{@code UseOnContext} 的 {@code getHorizontalDirection()} / {@code getRotation()}
-     *       会被告示牌、床、刷子这类实现读走，同样需要"过门之后"的朝向。</li>
-     * </ul>
-     * 非方块物品再兜一次 {@code Item#useOn}：{@code ItemStack#useOn} 在服务端会转进 NeoForge 的
-     * {@code onPlaceItemIntoWorld}，正常路径已经覆盖；这一行只防"某个实现只覆写了 Item 侧"。
-     * {@code PASS} 的语义是"什么都没发生"，重复调用不会产生副作用。
+     * <h2>为什么参数类型是 {@link UseOnContext} 而不是放置上下文</h2>
+     * <p>两条分支需要的上下文语义<b>相反</b>：方块物品要 {@link BlockPlaceContext}
+     * （{@code getClickedPos()} 在 {@code replaceClicked == false} 时是命中格的相邻格，即真实落点），
+     * 其余物品要 plain {@link UseOnContext}（{@code getClickedPos()} = 命中格本身）。
+     * 用父类型接住两者、再在方法内按 {@code instanceof} 分流，可以让"创造模式数量复原"这一段只写一次，
+     * 而不是在每个调用点各抄一份 try/finally。
+     *
+     * <h2>为什么不再兜一次 {@code Item#useOn}</h2>
+     * <p>旧实现里 {@code stack.useOn} 返回 {@code PASS} 之后又调了一次 {@code item.useOn}，
+     * 理由是"某个实现只覆写了 Item 侧"。但原版从不重复调用，而重复会让 PASS 型实现被求值<b>两次</b>：
+     * PASS 型实现内部通常要先做判定（读方块状态、试生成实体、算流体范围），
+     * 求值两次最坏的结果是"第一次已经改了一半、第二次再改一遍"。
+     * 而 {@code ItemStack#useOn} 在服务端本来就会转进 NeoForge 的
+     * {@code CommonHooks#onPlaceItemIntoWorld}，那里最终调用的就是 {@code item.useOn(context)}——
+     * 这层覆盖早就存在，兜底那一行是纯粹的重复。
+     *
+     * <h2>为什么数量复原用 hasInfiniteMaterials</h2>
+     * <p>原版 {@code ServerPlayerGameMode#useItemOn} 在创造模式下会先记数量再复原
+     * （{@code int i = stack.getCount(); ...; stack.setCount(i);}），否则隔门放置会真的消耗物品，
+     * 而创造背包不会自动补回来。判据取 {@code hasInfiniteMaterials()} 而不是 {@code isCreative()}：
+     * 前者是原版"无限材料"的统一判据，后者只是它的一种常见来源。
+     *
+     * <p>耐久<b>不</b>在这里复原，调用方也绝不该复原：{@code ItemStack#hurtAndBreak} 内部
+     * 已经用 {@code hasInfiniteMaterials()} 挡住了伤害值累加，外层再"补"一次会把玩家
+     * 本来就该掉的耐久一并抹掉。真正需要外层兜的只有 {@code count}
+     * （{@code BoneMealItem} / {@code HoneycombItem} / {@code SpawnEggItem} 用的是裸 {@code shrink(1)}）。
      */
-    private static InteractionResult useOnBlock(CrossPortalPlaceContext context, ItemStack stack) {
-        // 创造模式的数量复原必须放在**这里**而不是只放在放置分支：交互分支的第 4 步也会走到
-        // BlockItem#place（隔着门点「已有方块的表面」时 place=false，但 useOn 照样会把方块放出去），
-        // 不复原的话创造背包会真少一块（原版 ServerPlayerGameMode#useItemOn 在整段外面统一复原）。
+    private static InteractionResult useOnBlock(UseOnContext context, ItemStack stack) {
         ServerPlayer player = context.getPlayer() instanceof ServerPlayer serverPlayer ? serverPlayer : null;
-        int creativeCount = player != null && player.isCreative() ? stack.getCount() : -1;
+        int infiniteCount = player != null && player.hasInfiniteMaterials() ? stack.getCount() : -1;
         try {
-            Item item = stack.getItem();
-            if (item instanceof BlockItem blockItem) {
-                return blockItem.place(context);
+            if (context instanceof BlockPlaceContext placeContext && stack.getItem() instanceof BlockItem blockItem) {
+                return blockItem.place(placeContext);
             }
-            InteractionResult result = stack.useOn(context);
-            if (result == InteractionResult.PASS) {
-                result = item.useOn(context);
-            }
-            return result;
+            // 非方块物品走原版 ItemStack#useOn：服务端会转进 onPlaceItemIntoWorld，
+            // 顺带保住 UseItemOnBlockEvent 与冒险模式的 CAN_PLACE_ON 判定。
+            // 方块物品却拿到非放置上下文时也落在这里：不会崩，只是朝向退回原版语义。
+            return stack.useOn(context);
         } finally {
-            if (creativeCount >= 0) {
-                stack.setCount(creativeCount);
+            if (infiniteCount >= 0) {
+                stack.setCount(infiniteCount);
             }
+        }
+    }
+
+    /**
+     * **SolidBucketItem 的「换空桶」要在这里补一次。**
+     *
+     * <p>那段逻辑写在 {@code SolidBucketItem#useOn} 里（{@code super.useOn(ctx)} 之后调
+     * {@code BucketItem.getEmptySuccessItem}），而我们两条分支调的都是 {@code BlockItem#place}
+     * 或 {@code ItemStack#useOn}（对 BlockItem 会走 {@code place}）——那段被绕过。
+     * 生存模式的后果是「细雪放出去了、桶凭空消失、手上没有空桶」。
+     *
+     * <p><b>为什么放在这里而不是某一条分支里</b>：{@code payload.place()} 为 true 时走
+     * {@code place(...)}，为 false 时走 {@code interact(...)} 的第 ④ 步——对着<b>实心面</b>
+     * 右键细雪桶时恰恰是后者（那一格不可替换，{@code isPlacement} 为 false）。
+     * 只补在 {@code place(...)} 里会漏掉实心面这一半。
+     *
+     * <p><b>为什么必须在 {@code useOnBlock} 之外</b>：它内部的 finally 会 {@code setCount}
+     * 复原创造模式的数量，而换桶会把 {@code stack} 换成一个新堆——两者作用在同一对象上会互相踩。
+     * 也不能放进 finally：那样 FAIL 时也会换桶。
+     *
+     * <p>创造模式不需要特判：{@code getEmptySuccessItem} 在 {@code hasInfiniteMaterials()} 时
+     * 原样返回手里的堆，{@code setItemInHand} 是同一对象的空操作。
+     */
+    private static void swapSolidBucketIfNeeded(UseOnContext context, ItemStack stack,
+                                               Item itemBefore, InteractionResult result) {
+        // **必须用调用前捕获的 item，不能读 stack.getItem()。**
+        // 生存模式下 `BlockItem#place` 已经 `consume(1)` 把 count 打到 0，
+        // 而 `ItemStack#getItem()` 对空栈返回 `Items.AIR` —— 那时判 `instanceof SolidBucketItem`
+        // 恒为 false，于是「生存丢桶」这条根本没被修掉（创造模式因为 count 被复原才看起来正常）。
+        if (!result.consumesAction()
+                || !(itemBefore instanceof net.minecraft.world.item.SolidBucketItem)) {
+            return;
+        }
+        var contextPlayer = context.getPlayer();
+        if (contextPlayer != null) {
+            contextPlayer.setItemInHand(context.getHand(),
+                    net.minecraft.world.item.BucketItem.getEmptySuccessItem(stack, contextPlayer));
         }
     }
 
@@ -626,41 +743,148 @@ public final class CrossPortalInteractionService {
      *
      * <p>顺序不能改：
      * <ol>
-     *   <li>{@code onItemUseFirst}：物品优先（打火石、桶这类"先于方块"的物品）；</li>
+     *   <li>{@code onItemUseFirst}：物品优先（打火石、扳手这类"先于方块"的物品）；</li>
      *   <li>{@code BlockState#useItemOn}：方块自己的右键逻辑（工作台、熔炉、拉杆、门）；</li>
      *   <li>{@code useWithoutItem}：只在主手且方块把上一步"让回默认交互"时（箱子、告示牌）；</li>
      *   <li>{@code useOn}：方块没接住时交给物品（骨粉、锄头、刷子、方块物品的贴面放置）。</li>
      * </ol>
-     * 漏掉第 4 步的后果是"隔着门用打火石点不着火、用桶舀不到水"——这类交互全都落在物品侧。
+     * 漏掉第 4 步的后果是"隔着门用打火石点不着火"——这类交互全都落在物品侧。
      *
-     * @return 是否真的做了事（决定要不要挥手）
+     * <h2>为什么第 1 步必须换成目标维度上下文</h2>
+     * <p>{@link UseOnContext} 的 3 参构造器把 {@code level} 写死成 {@code player.level()}，
+     * 也就是<b>源维度</b>。第三方模组的 {@code onItemUseFirst} 普遍会拿 {@code context.getLevel()}
+     * 去读方块、取方块实体、生成实体——传源维度等于让它在<b>错误的世界</b>里操作同一组坐标：
+     * 读到的方块是门这边的，写下去的也落在门这边，而且不报错。所以第 1 步起就必须是
+     * {@link CrossPortalUseOnContext}（5 参，level = 目标维度）。
+     *
+     * <h2>为什么第 4 步对非方块物品反而不能用放置上下文</h2>
+     * <p>{@link BlockPlaceContext#getClickedPos()} 在 {@code replaceClicked == false} 时返回
+     * {@code relativePos = hit.getBlockPos().relative(hit.getDirection())}，而原版第 4 步传的是
+     * plain {@link UseOnContext}（{@code getClickedPos()} = 命中格本身）。两者<b>差一格</b>：
+     * 骨粉会撒到相邻的草方块上、斧头给相邻原木去皮、锹去灭相邻的火、刷怪蛋生成在相邻格——
+     * 全部失败或落在错误位置。方块物品相反，它要的正是 {@code relativePos} 语义
+     * （"往这一格的哪一面放"），所以只有它走 {@link CrossPortalPlaceContext}。
+     *
+     * <h2>为什么要有潜行让渡</h2>
+     * <p>原版 {@code ServerPlayerGameMode} 在「潜行 + 手上有物品 + 手上物品不声明
+     * {@code doesSneakBypassUse}」时跳过第 2/3 步，直接进第 4 步。少了它，
+     * 「隔门潜行右键箱子」会变成开箱，而不是"贴着箱子放方块"——
+     * 而潜行右键正是玩家表达"我要放置、不要交互"的唯一手势。
+     * 判定逐字照抄原版：{@code flag = 主手非空 || 副手非空}，
+     * {@code skip = isSecondaryUseActive() && flag && !(主手 bypass && 副手 bypass)}。
+     * 两只手都要看：原版读的是玩家<b>整副手</b>而不是"这次传入的那只手"。
+     *
+     * <h2>为什么桶要单独处理</h2>
+     * <p>{@code BucketItem} 在 1.21.1 <b>没有</b> {@code useOn}：它的全部逻辑在
+     * {@code use(Level, Player, InteractionHand)} 里，内部用
+     * {@code Item#getPlayerPOVHitResult} 按<b>玩家真实眼位</b>在<b>传入的 level</b> 里重新 clip。
+     * 也就是说：传源维度它舀门这边的水，传目标维度它按源维度眼位去 clip 目标维度——
+     * 两边都不对。真正的做法是按出口射线在目标维度重建一次命中（见 {@link CrossPortalBucketSupport}），
+     * 所以它既不属于第 4 步（{@code useOn} 对它恒为 PASS），也不能走原版 {@code useItem} 兜底。
+     *
+     * @return 原版语义的交互结果；调用方据此决定是否换手、是否挥手
      */
-    private static boolean interact(ServerLevel level, ServerPlayer player, InteractionHand hand, ItemStack stack,
-                                    BlockHitResult hitResult, Vector3d rotatedLook) {
-        UseOnContext context = new UseOnContext(player, hand, hitResult);
-        InteractionResult first = stack.onItemUseFirst(context);
+    private static InteractionResult interact(ServerLevel level, ServerPlayer player, InteractionHand hand,
+                                             ItemStack stack, BlockHitResult hitResult, CrossPortalRay.Hit hit,
+                                             Vector3d rotatedLook) {
+        // ① 目标维度上下文：第 1 步与第 4 步共用同一份，避免两处算出不同的 clickedPos。
+        CrossPortalUseOnContext useCtx = new CrossPortalUseOnContext(level, player, hand, stack, hitResult, rotatedLook);
+        InteractionResult first = stack.onItemUseFirst(useCtx);
         if (first != InteractionResult.PASS) {
-            return first.consumesAction();
+            return first;
         }
         BlockPos pos = hitResult.getBlockPos();
         BlockState state = level.getBlockState(pos);
-        ItemInteractionResult blockResult = state.useItemOn(stack, level, player, hand, hitResult);
-        if (blockResult.consumesAction()) {
-            return true;
-        }
-        if (blockResult == ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION && hand == InteractionHand.MAIN_HAND) {
-            InteractionResult withoutItem = state.useWithoutItem(level, player, hitResult);
-            if (withoutItem.consumesAction()) {
-                return true;
+        // ② 潜行让渡：与原版逐字一致（主手/副手都要看，bypass 判定两只手都成立才让渡）。
+        boolean mainEmpty = player.getMainHandItem().isEmpty();
+        boolean offEmpty = player.getOffhandItem().isEmpty();
+        boolean skipBlockSteps = player.isSecondaryUseActive()
+                && (!mainEmpty || !offEmpty)
+                && !(player.getMainHandItem().doesSneakBypassUse(level, pos, player)
+                        && player.getOffhandItem().doesSneakBypassUse(level, pos, player));
+        if (!skipBlockSteps) {
+            ItemInteractionResult blockResult = state.useItemOn(stack, level, player, hand, hitResult);
+            if (blockResult.consumesAction()) {
+                // 用 result() 而不是硬写 SUCCESS：CONSUME / CONSUME_PARTIAL 的"不挥手"语义
+                // 也要一起带出去，否则调用方会把一次消耗型交互当成成功挥手。
+                return blockResult.result();
+            }
+            if (blockResult == ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION
+                    && hand == InteractionHand.MAIN_HAND) {
+                InteractionResult withoutItem = state.useWithoutItem(level, player, hitResult);
+                if (withoutItem.consumesAction()) {
+                    return withoutItem;
+                }
             }
         }
         if (stack.isEmpty() || player.getCooldowns().isOnCooldown(stack.getItem())) {
-            return false;
+            return InteractionResult.PASS;
         }
-        // 第 4 步与放置分支共用同一个入口：方块物品在这里也要拿到"过门之后"的朝向，
-        // 否则"贴着箱子隔门放方块"的朝向会与"对着空气隔门放方块"不一致。
-        return useOnBlock(new CrossPortalPlaceContext(level, player, hand, stack, hitResult, rotatedLook), stack)
-                .consumesAction();
+        // ③ 桶：没有 useOn，必须在目标维度按出口射线重算一次命中。
+        if (stack.getItem() instanceof BucketItem) {
+            // 记下用之前的物品：桶的两种结局恰好可以靠它区分——
+            // 装水/装岩浆是 bucket → water_bucket（picked），倒水是 water_bucket → bucket（emptied）。
+            Item before = stack.getItem();
+            boolean used = CrossPortalBucketSupport.tryUse(player, hand, stack, level, hit, rotatedLook);
+            debug("{} cross-portal bucket: player={} hand={} item={} after={} hitPos={} face={} used={}",
+                    AeroPortals.MODID, player.getUUID(), hand, before, stack.getItem(), pos,
+                    hitResult.getDirection(), used);
+            if (used) {
+                return InteractionResult.SUCCESS;
+            }
+        }
+        // ④ 第 4 步：方块物品要放置上下文（relativePos 语义），其余物品要命中格语义。
+        UseOnContext itemCtx = stack.getItem() instanceof BlockItem
+                ? new CrossPortalPlaceContext(level, player, hand, stack, hitResult, rotatedLook)
+                : useCtx;
+        Item itemBefore = stack.getItem();
+        InteractionResult result = useOnBlock(itemCtx, stack);
+        swapSolidBucketIfNeeded(itemCtx, stack, itemBefore, result);
+        debug("{} cross-portal useOn: player={} item={} hand={} hitPos={} face={} ctx={} result={}",
+                AeroPortals.MODID, player.getUUID(), stack.getItem(), hand, pos, hitResult.getDirection(),
+                itemCtx.getClass().getSimpleName(), result);
+        // ⑤ 骨粉 / 蜜脾的反馈**只**由 `levelEvent` 产生（粒子和音效都在那一个包里），
+        //
+        // 而 `ServerLevel#levelEvent` 的 broadcast 既排除操作者本人、又要求同维度
+        //（`PlayerList#broadcast` 的两条过滤）→ 跨维度时源侧声音带粒子全丢，
+        // 实机表现就是「隔门右键骨粉毫无反应」。`CrossPortalSoundForwarder` 挂的是
+        // `PlayLevelSoundEvent`，这条路根本不经过它，所以必须显式补发。
+        //
+        // 只在 `consumesAction()` 时发：骨粉/蜜脾都只在**真正成功**时返回 CONSUME/SUCCESS，
+        // 所以不会给「这一下没用上」凭空配音。
+        //
+        // 刻意**不**处理锹的 1009：压路和灭火返回同一种结果，无法从返回值区分，
+        // 补发会在压路时多出一声「灭火」，比缺一声更糟。
+        if (result.consumesAction()) {
+            // 同样必须用消耗前捕获的物品：生存模式下骨粉/蜜脾此刻已是空栈（getItem() 返回 AIR）。
+            int levelEvent = levelEventFor(itemBefore);
+            if (levelEvent >= 0) {
+                CrossPortalSoundForwarder.forwardLevelEvent(level, player, levelEvent, pos,
+                        levelEvent == 1505 ? 15 : 0);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * 哪些物品的反馈走 {@code levelEvent}（而不是 {@code playSound}），需要显式补发。
+     *
+     * <p>数值与 data 均抄自原版调用点，不是猜的：
+     * <ul>
+     *   <li>1505 + data 15：{@code BoneMealItem}（粒子数与音效都在客户端 {@code LevelRenderer} 的 case 1505 里）；</li>
+     *   <li>3003 + data 0：{@code HoneycombItem}（涂蜡/除蜡，音效在 case 3003）。</li>
+     * </ul>
+     *
+     * @return 事件 id；{@code -1} 表示这个物品不需要补发
+     */
+    private static int levelEventFor(Item item) {
+        if (item instanceof net.minecraft.world.item.BoneMealItem) {
+            return 1505;
+        }
+        if (item instanceof net.minecraft.world.item.HoneycombItem) {
+            return 3003;
+        }
+        return -1;
     }
 
     private static Vector3d toVector(Vec3 vec) {

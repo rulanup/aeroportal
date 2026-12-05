@@ -5,6 +5,7 @@ import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.net.CrossPortalInteractPayload;
 import com.aeroportal.portal.CrossPortalRay;
 import com.aeroportal.portal.CrossPortalReach;
+import com.aeroportal.portal.CrossPortalUsePolicy;
 import com.aeroportal.portal.PortalLink;
 import java.util.Optional;
 import net.minecraft.client.Minecraft;
@@ -62,6 +63,12 @@ import org.joml.Vector3d;
  * {@code keyUse.isDown() && rightClickDelay == 0} 两条路径各调一次 {@code startUseItem}），
  * 且发包后无条件静默 {@code MIN_SEND_INTERVAL_TICKS}（4，与原版 {@code rightClickDelay} 同节奏）tick。
  * 目标是谁、是放置还是使用，一概不参与。
+ *
+ * <h2>为什么"本地对自己用"必须绕过这道闸</h2>
+ * <p>食物/药水/弓/盾牌/望远镜这类物品的 {@code Item#use} 只改玩家自己，不读写世界，
+ * 因此它们不需要跨维度执行，也不需要发包——但节流的静默期是 4 tick 且不看目标，
+ * 若让它们排队过闸，"吃完一口马上再点"就会莫名失灵。所以这类物品在节流之前就分流到
+ * {@link #startLocalUse}：既发不出跨门包，也不消耗 {@link #lastSendTick}。
  */
 public final class CrossPortalInteraction {
 
@@ -165,6 +172,21 @@ public final class CrossPortalInteraction {
         // 的两条路径各调一次 startUseItem），而 CrossPortalPick.tick 要跑一次源门射线 +
         // 一次远端 clip，排在后面就等于"被节流掉的点击也白算一遍"——按住右键时那是一帧几十次。
         long now = mc.level.getGameTime();
+        // 手与 stack 必须提到节流之前：下面那道"本地对自己用"的分流要**绕过节流**
+        // （理由见 startLocalUse 的注释），而它得先知道手里是什么。取手 + 取 stack 只是
+        // 两次数组下标，与一次源门射线 + 一次远端 clip 相比可忽略，不会让被节流掉的点击变贵。
+        InteractionHand hand = CrossPortalUsePolicy.firstHand(
+                !mc.player.getMainHandItem().isEmpty(), !mc.player.getOffhandItem().isEmpty());
+        ItemStack stack = mc.player.getItemInHand(hand);
+        // 本地对自己用（吃/喝/拉弓/举盾/望远镜）在**节流之前**就分流走，理由见 startLocalUse。
+        //
+        // <p>前置条件刻意只读上一 tick 的缓存（与 looksLikeCrossPortalClick 同源，不重算射线）：
+        // 玩家没在瞄门里时这条必须不成立，否则"拿着食物右键拉杆/按钮/箱子"会变成就地吃东西——
+        // 原版那时会先跑 useItemOn 把方块交互消费掉，我们提前分流就等于抢走了方块交互。
+        if (looksLikeCrossPortalClick(mc) && localUseEligible(stack,
+                CrossPortalPick.current().map(CrossPortalPick.Target::remoteState).orElse(null))) {
+            return startLocalUse(mc, hand, stack);
+        }
         if (throttled(now)) {
             // 被节流时不能无条件交还原版：原版 handleKeybinds 里 while (keyUse.consumeClick())
             // startUseItem(); 那条路径根本不看 rightClickDelay，一次 80~160ms 的连点照样会走进
@@ -195,11 +217,19 @@ public final class CrossPortalInteraction {
         if (vanillaPickIsCloser(mc, target)) {
             return false;
         }
-        // 手必须先定，再据此取 stack：payload 里的 offhand 与 place 必须描述同一只手的同一件物品，
-        // 否则服务端会"用副手物品 + 主手的放置意图"去做事。
-        InteractionHand hand = chooseHand(mc);
-        ItemStack stack = mc.player.getItemInHand(hand);
-        boolean place = isPlacement(stack, target.remoteState());
+        // 手与 stack 已在节流之前定好（见上）：payload 里的 offhand 与 place 因此始终描述
+        // 同一只手的同一件物品，否则服务端会"用副手物品 + 主手的放置意图"去做事。
+        //
+        // <p>判据本体（{@code isAir() || canBeReplaced()}，且**绝不能**改成 {@code !canOcclude()}）
+        // 已移到 {@link CrossPortalUsePolicy#isPlacement}，与服务端共用同一份结论。
+        boolean place = CrossPortalUsePolicy.isPlacement(stack, target.remoteState());
+        // 兜底分流：上一 tick 的缓存还空着（玩家刚把准星转进门内就按下）时，上面那道快速分流
+        // 没能命中。这里的 place 已是本 tick 的新鲜结论，本地对自己用的物品绝不该变成一个交互包：
+        // 服务端 useItemOn 对它只会返回 PASS，而我们在 HEAD 取消了整个 startUseItem，
+        // 原版那条 useItem 兜底也不存在——这一下点击就这么白丢了。
+        if (!place && localUseEligible(stack, target.remoteState())) {
+            return startLocalUse(mc, hand, stack);
+        }
         BlockPos pos = target.remotePos();
         Vec3 hit = target.remoteHitLocation();
         float hitX = relativeHit(hit.x, pos.getX());
@@ -232,41 +262,62 @@ public final class CrossPortalInteraction {
     }
 
     /**
-     * 选一只"原版会先试"的手。
+     * 手里这件东西是否属于"对自己用、完全不碰世界"的一类。
      *
-     * <p>与原版 {@code startUseItem} 的遍历顺序对齐：主手非空就先用主手；
-     * 主手空、副手也空时仍报主手（空手右键＝使用方块，原版同样先试主手）；
-     * 只有"主手空 + 副手非空"才落到副手（盾牌、副手食物这类玩法）。
+     * <p>白名单本体在 {@link CrossPortalUsePolicy#startsLocalUse}（与原版双手段循环、
+     * 服务端分支共用同一份表）。这里另加两道<b>不依赖白名单实现细节</b>的防御：
+     * <ul>
+     *   <li>空栈一律不算：空手右键是"使用方块"，必须交还原版，不能被当成一次本地使用；</li>
+     *   <li>{@link BlockItem} 一律不算：这就是上游 {@code !place} 条件在"本 tick 还没有拾取结果"
+     *       那个位置上的等价物——{@code isPlacement} 对非 {@code BlockItem} 恒 {@code false}。
+     *       少了这一行，白名单哪天被扩进一个方块物品，放置就会被整条吞掉。</li>
+     * </ul>
      */
-    private static InteractionHand chooseHand(Minecraft mc) {
-        boolean mainHas = !mc.player.getMainHandItem().isEmpty();
-        boolean offHas = !mc.player.getOffhandItem().isEmpty();
-        return mainHas || !offHas ? InteractionHand.MAIN_HAND : InteractionHand.OFF_HAND;
+    private static boolean localUseEligible(ItemStack stack, BlockState remoteState) {
+        if (stack == null || stack.isEmpty() || stack.getItem() instanceof BlockItem) {
+            return false;
+        }
+        // 远端是方块实体（箱子/熔炉/漏斗/告示牌…）时**不能**本地分流：
+        // 它的右键必然触发方块交互，提前吃掉就等于「瞄着门内箱子拿食物 → 吃了食物、箱子打不开」。
+        return CrossPortalUsePolicy.allowsLocalUseFallback(remoteState)
+                && CrossPortalUsePolicy.startsLocalUse(stack);
     }
 
     /**
-     * 这次右键的语义是"放置"还是"使用方块"。
+     * 把这次右键交还给原版的"对自己用"：直接调 {@code gameMode.useItem}，而不是 {@code return false}。
      *
-     * <p>判据只看两件事：手里是不是方块物品、对侧那一格能不能被替换。
-     * 刻意<b>不</b>构造 {@code BlockPlaceContext} 来问"能不能放在这"：
-     * 那个构造器会顺着视线枚举相邻位置并可能触碰世界状态，在一帧里被调用几十次
-     * （按住右键）纯属浪费；而"空位 / 不可遮挡"这两个条件已经覆盖了
-     * 放置的全部合法入口——真正能不能放，服务端还会自己再判一次。
+     * <h2>为什么这类物品可以本地执行</h2>
+     * <p>吃/喝/拉弓/举盾/望远镜的 {@code Item#use} 只改玩家自己（消耗物品、置使用状态、
+     * 给副手盾牌打使用标记），既不读也不写世界，客户端先跑一遍不会在本维度留下任何痕迹，
+     * 也就不会出现本类注释里那种"看的是对侧、动的是本维"。真正的物品消耗由服务端在
+     * {@code ServerboundUseItemPacket} 里再做一次并广播，客户端这一遍只是原版的预测。
+     *
+     * <h2>为什么不 {@code return false} 把整次右键交还原版 {@code startUseItem}</h2>
+     * <p>交还回去，原版会先跑 {@code useItemOn(mc.hitResult)}——而 {@code hitResult} 是
+     * <b>本维度</b>的拾取结果（零厚度门面不参与原版拾取，它指向门后那堵墙）。于是"隔着门举盾"
+     * 会先去按本维度门后的按钮、开本维度的箱子，正是本类要消灭的错位。
+     * 直接调 {@code useItem} 跳过 {@code useItemOn}，语义与"对着空气使用该物品"完全一致。
+     *
+     * <h2>为什么必须在节流之前</h2>
+     * <p>节流的静默期是 {@link #MIN_SEND_INTERVAL_TICKS} tick 且<b>不看目标</b>。吃东西、
+     * 连续投掷、拉弓前的点按都是"一次使用刚结束就马上再点"，若排队过闸就会出现
+     * "连点没反应、第 4 tick 才生效"。本地使用既不发跨门包也不碰世界，没有节流要防的
+     * 重复发包问题，所以整段绕过节流；也正因如此这里<b>不调用 {@link #remember(long)}</b>——
+     * 那会把隔门交互的发包静默期一并消耗掉，等于"吃一口食物让隔门右键失效 4 tick"。
+     *
+     * <h2>为什么不再额外发包</h2>
+     * <p>{@code MultiPlayerGameMode#useItem} 自己就 {@code startPrediction} 发
+     * {@code ServerboundUseItemPacket} 并在客户端预测执行 {@code ItemStack#use}
+     * （{@code MultiPlayerGameMode.java:365-402}）。我们再发一次
+     * {@code CrossPortalInteractPayload} 就是把同一个动作做两遍。
+     *
+     * @return 恒 {@code true}：调用方（{@code MinecraftUseItemMixin}）必须取消原版
+     *         {@code startUseItem}，并照原版把 {@code rightClickDelay} 补回 4
      */
-    private static boolean isPlacement(ItemStack stack, BlockState state) {
-        if (stack == null || !(stack.getItem() instanceof BlockItem)) {
-            return false;
-        }
-        // 判据只有「这一格能不能被我这一块替换掉」，写成 `isAir() || canBeReplaced()`。
-        //
-        // <p><b>不能用 `!canOcclude()`。</b>那会把一大批「不遮挡但可交互」的方块判成放置目标：
-        // 拉杆/按钮/告示牌（noCollission）、门/活板门/漏斗/酿造台/炼药锅（noOcclusion）——
-        // 它们 canOcclude() 都是 false。判成 place=true 后服务端整段跳过 useItemOn/useWithoutItem
-        // 直接走放置，于是「手拿方块隔门右键拉杆/按钮/漏斗」表现为目标完全没反应、旁边反而多一块。
-        //
-        // <p>「贴着玻璃板/铁栏杆的面放一块」不靠这条：那时 place=false 走交互，
-        // useItemOn 与 useWithoutItem 都返回 PASS，第 4 步的 useOn 会把它放到相邻格，与原版一致。
-        return state.isAir() || state.canBeReplaced();
+    private static boolean startLocalUse(Minecraft mc, InteractionHand hand, ItemStack stack) {
+        debug("cross-portal local-use item={} hand={}", stack.getItem(), hand);
+        mc.gameMode.useItem(mc.player, hand);
+        return true;
     }
 
     /**
@@ -338,7 +389,7 @@ public final class CrossPortalInteraction {
      * 结果是"隔门放置成功但完全没声音"。
      *
      * <h2>为什么用物品的方块，而不是 {@code target.remoteState()}</h2>
-     * <p>{@code place == true} 的前提就是那一格是空气/可替换（见 {@link #isPlacement}），
+     * <p>{@code place == true} 的前提就是那一格是空气/可替换（见 {@link CrossPortalUsePolicy#isPlacement}），
      * 所以 {@code remoteState} 的 {@code SoundType} 必然是 {@code SoundType.EMPTY}——
      * 用它播出来是<b>彻底的静音</b>，看起来像"补了但没用"。真正决定音色的是手里那块方块。
      *
