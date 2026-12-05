@@ -59,6 +59,21 @@ class PortalPredictionHandshakeTest {
     }
 
     @Test
+    void localPreflightAbortCancelsOnlyTheMatchingPortalWitness() {
+        PortalPredictionHandshake handshake = new PortalPredictionHandshake();
+        handshake.onServerCrossing(PLAYER, PORTAL_A, true, true, 600L);
+
+        assertTrue(!handshake.cancelPending(PLAYER, PORTAL_B, true), "a different portal must not cancel this witness");
+        assertTrue(!handshake.cancelPending(PLAYER, PORTAL_A, false), "the reverse side must not cancel this witness");
+        assertTrue(handshake.cancelPending(PLAYER, PORTAL_A, true), "the matching preflight abort must cancel it");
+        assertTrue(handshake.expire(600L + PortalPredictionHandshake.WITNESS_TTL_TICKS + 1).isEmpty(),
+                "a locally rejected crossing must not expire into a delayed fallback");
+        assertEquals(PortalPredictionHandshake.TickDecision.WAIT_FOR_CONFIRMATION,
+                handshake.onServerCrossing(PLAYER, PORTAL_A, true, true, 700L),
+                "a later fresh crossing may create a new witness after cancellation");
+    }
+
+    @Test
     void repeatedWitnessDoesNotExtendItsOriginalDeadline() {
         PortalPredictionHandshake handshake=new PortalPredictionHandshake();
         handshake.onServerCrossing(PLAYER,PORTAL_A,true,true,100L);

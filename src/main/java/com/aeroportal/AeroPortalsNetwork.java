@@ -30,6 +30,7 @@ import com.aeroportal.client.PortalRemovalCleanup;
 import com.aeroportal.portal.PortalRemovalService;
 import com.aeroportal.net.PortalPredictTeleportPayload;
 import com.aeroportal.net.PortalPredictSweepPayload;
+import com.aeroportal.net.PortalPredictPreflightAbortPayload;
 import com.aeroportal.net.PortalPredictionResultPayload;
 import com.aeroportal.teleport.PortalTeleportService;
 import java.util.UUID;
@@ -283,6 +284,14 @@ public final class AeroPortalsNetwork {
         sweepRegistrar.playToClient(PortalPredictionResultPayload.TYPE, PortalPredictionResultPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(() ->
                         com.aeroportal.client.ClientPortalTeleportPrediction.acceptPredictionResult(payload)));
+        sweepRegistrar.playToServer(PortalPredictPreflightAbortPayload.TYPE,
+                PortalPredictPreflightAbortPayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof ServerPlayer player) {
+                        PortalTeleportService service = PortalTeleportService.instance();
+                        if (service != null) service.handleClientPreflightAbort(player, payload);
+                    }
+                }));
 
         PayloadRegistrar predictionRegistrar = event.registrar("2").optional();
         predictionRegistrar.playToServer(PortalPredictTeleportPayload.TYPE, PortalPredictTeleportPayload.STREAM_CODEC,
@@ -353,6 +362,11 @@ public final class AeroPortalsNetwork {
 
     /** Explicitly negotiated v3: v2 keeps its original 73-byte wire layout. */
     public static void sendSweep(PortalPredictSweepPayload payload) {
+        PacketDistributor.sendToServer(payload);
+    }
+
+    /** Tell the server that local V3 exit preflight refused this verified source crossing. */
+    public static void sendPreflightAbort(PortalPredictPreflightAbortPayload payload) {
         PacketDistributor.sendToServer(payload);
     }
 

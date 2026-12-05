@@ -79,6 +79,14 @@ public final class PortalPredictionHandshake {
                 && sampleTime>=fallback.appliedAt()-FALLBACK_RETENTION_TICKS && sampleTime<=fallback.appliedAt();
     }
     public void cancelPending(UUID player) { pending.remove(player); }
+
+    /** Cancels only the witness for this exact crossing; a later or opposite crossing remains valid. */
+    public boolean cancelPending(UUID player,UUID portalId,boolean sideA) {
+        Pending witness=pending.get(player);
+        if(witness==null || !witness.crossing().equals(new Crossing(portalId,sideA)))return false;
+        pending.remove(player);
+        return true;
+    }
     public void forget(UUID player) {
         pending.remove(player);confirmed.remove(player);recovered.remove(player);lastSequence.remove(player);
     }

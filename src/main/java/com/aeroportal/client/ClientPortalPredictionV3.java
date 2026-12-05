@@ -4,6 +4,7 @@ import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.compat.SableCompat;
 import com.aeroportal.frame.WorldFrameProvider;
 import com.aeroportal.net.PortalPredictSweepPayload;
+import com.aeroportal.net.PortalPredictPreflightAbortPayload;
 import com.aeroportal.net.PortalPredictionResultPayload;
 import com.aeroportal.portal.*;
 import com.aeroportal.teleport.*;
@@ -44,7 +45,8 @@ final class ClientPortalPredictionV3 {
     static boolean negotiated() {
         var connection=Minecraft.getInstance().getConnection();
         return connection!=null&&connection.hasChannel(PortalPredictSweepPayload.TYPE)
-                &&connection.hasChannel(PortalPredictionResultPayload.TYPE);
+                &&connection.hasChannel(PortalPredictionResultPayload.TYPE)
+                &&connection.hasChannel(PortalPredictPreflightAbortPayload.TYPE);
     }
     static void reset() {
         tracks.clear();SESSION.clear();COOLDOWN.clear();queued=null;owner=null;world=null;pausedAt=0;observedLevelTick=Long.MIN_VALUE;
@@ -200,20 +202,33 @@ final class ClientPortalPredictionV3 {
         Vector3d exitCrossEye=PortalTransform.mapPosition(src,dst,
                 new Vector3d(sourceCrossFeet).add(0,p.getEyeHeight(),0));
         Vector3d exitCrossFeet=new Vector3d(exitCrossEye).sub(0,p.getEyeHeight(),0);
-        boolean destinationApertureFits=PortalExitPlacement.isPlayerApertureFit(dst,exitCrossFeet,p.getBbWidth(),p.getBbHeight());
-        var exit=destinationApertureFits
+        var apertureCrossFeet=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,exitCrossFeet,
+                p.getBbWidth(),p.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        var mappedPlacementFeet=PortalExitPlacement.snapPlayerFeetToBottomEdge(dst,mapped.current(),
+                p.getBbWidth(),p.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        var exit=apertureCrossFeet.isPresent()&&mappedPlacementFeet.isPresent()
                 ? (exitChunkLoaded
-                    ? PortalExitPlacement.resolveMapped(dst,mapped.current(),sign,p.getBbWidth(),p.getBbHeight(),
+                    ? PortalExitPlacement.resolveMapped(dst,mappedPlacementFeet.get(),sign,p.getBbWidth(),p.getBbHeight(),
                         point->mc.level.noCollision(p,p.getBoundingBox().move(point.x-current.x,point.y-current.y,point.z-current.z)))
-                    : Optional.of(new Vector3d(mapped.current())))
+                    : Optional.of(new Vector3d(mappedPlacementFeet.get())))
                 : Optional.<Vector3d>empty();
         if(exit.isEmpty()) {
-            String reason=!destinationApertureFits?"destination_aperture_not_fit":"resolveMapped_empty";
-            PortalTraversalDiagnostics.event("client.v3_preflight_rejected",0L,"reason",reason,"link",track.link.id(),
+            boolean apertureRejected=apertureCrossFeet.isEmpty()||mappedPlacementFeet.isEmpty();
+            String reason=apertureRejected?"destination_aperture_not_fit":"resolveMapped_empty";
+            long abortSequence=++sequence;
+            var abort=new PortalPredictPreflightAbortPayload(abortSequence,track.link.id(),track.sideA,
+                    mc.level.dimension().location(),candidate.sweep().previous().time(),tick+Math.min(.999999,alpha),
+                    candidate.sweep().previous().feet(),visual,hit.get().local(),
+                    apertureRejected?PortalPredictPreflightAbortPayload.DESTINATION_APERTURE_NOT_FIT
+                            :PortalPredictPreflightAbortPayload.EXIT_PLACEMENT_BLOCKED);
+            AeroPortalsNetwork.sendPreflightAbort(abort);
+            PortalTraversalDiagnostics.event("client.v3_preflight_rejected",abortSequence,"reason",reason,"link",track.link.id(),
                     "sideA",track.sideA,"sourceFeet",current,"crossingFeet",sourceCrossFeet,"mappedExit",mapped.current(),
-                    "exitCrossFeet",exitCrossFeet,"chunkLoaded",exitChunkLoaded,"sourceEndpoint",track.source(),
-                    "targetEndpoint",track.destination(),"source",src,"target",dst,"normalSign",sign);
-            queued=null;return;
+                    "exitCrossFeet",exitCrossFeet,"snapCrossFeet",apertureCrossFeet.orElse(null),
+                    "snapMappedExit",mappedPlacementFeet.orElse(null),"chunkLoaded",exitChunkLoaded,
+                    "sourceEndpoint",track.source(),"targetEndpoint",track.destination(),"source",src,"target",dst,"normalSign",sign,
+                    "serverAbortSent",true,"recoveryFeet",abort.previousFeet());
+            tracks.clear();queued=null;return;
         }
         Vector3d collisionShift=new Vector3d(exit.get()).sub(mapped.current());
         long next=++sequence;

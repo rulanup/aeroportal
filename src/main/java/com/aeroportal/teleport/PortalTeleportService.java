@@ -4,6 +4,7 @@ import com.aeroportal.AeroPortals;
 import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.net.PortalPredictTeleportPayload;
 import com.aeroportal.net.PortalPredictSweepPayload;
+import com.aeroportal.net.PortalPredictPreflightAbortPayload;
 import com.aeroportal.net.PortalPredictionResultPayload;
 import com.aeroportal.mixin.ServerGamePacketListenerAccessor;
 import com.aeroportal.client.LoadingScreenSuppression;
@@ -100,12 +101,20 @@ public final class PortalTeleportService {
     private final Map<UUID, PortalSweepSession> sweepSessions = new HashMap<>();
     private final Map<UUID, PendingWitness> pendingWitnesses = new HashMap<>();
     private final Map<UUID, ConsumedWitness> consumedWitnesses = new HashMap<>();
+    private final Map<UUID, PreflightCancellation> preflightCancellations = new HashMap<>();
     private record PendingWitness(ServerPlayer player,Object connection,int epoch,PendingTeleport candidate,
                                   Vector3d sourceFeet,long firstTick) {
         private PendingWitness { sourceFeet=new Vector3d(sourceFeet); }
     }
     private record ConsumedWitness(ServerPlayer player,Object connection,UUID portalId,boolean sideA,
                                    long consumedAt,boolean recovered) { }
+    private record PreflightCancellation(Object connection,UUID portalId,boolean sideA,Vector3d crossingFeet,
+                                         Vector3d recoveryFeet,long expiresAt) {
+        private PreflightCancellation {
+            crossingFeet=new Vector3d(crossingFeet);
+            recoveryFeet=new Vector3d(recoveryFeet);
+        }
+    }
 
     private record SampleKey(UUID entityId, UUID linkId, boolean sideA) {
     }
@@ -211,6 +220,10 @@ public final class PortalTeleportService {
     public void onServerStopping(net.neoforged.neoforge.event.server.ServerStoppingEvent event) {
         PortalChunkWarmer.releaseAll(event.getServer());
         PortalViewStreamer.reset();
+        preflightCancellations.clear();
+        pendingWitnesses.clear();
+        consumedWitnesses.clear();
+        predictionHandshake.clear();
     }
 
     @SubscribeEvent
@@ -224,6 +237,7 @@ public final class PortalTeleportService {
         predictionHandshake.forget(id);
         pendingWitnesses.remove(id);
         consumedWitnesses.remove(id);
+        preflightCancellations.remove(id);
         sweepSessions.remove(id);
         // 跨维度传送时源维度会触发 CHANGED_DIMENSION 离开事件，此时不能清掉目标侧防乒乓冷却
         if (entity.getRemovalReason() != Entity.RemovalReason.CHANGED_DIMENSION) {
@@ -245,6 +259,7 @@ public final class PortalTeleportService {
             predictionHandshake.clear();
             pendingWitnesses.clear();
             consumedWitnesses.clear();
+            preflightCancellations.clear();
             sweepSessions.clear();
             poseHistory.clear();
             return;
@@ -413,6 +428,22 @@ public final class PortalTeleportService {
      * <p>传完立刻把该实体的采样刷新到出口落点并终止它本 tick 的后续候选——否则下一 tick 会把
      * "A -> B 的那段预测/长位移"当成一次新的物理过面，再触发 {@code B -> A} 把玩家甩回去。
      */
+    private boolean consumePreflightCancellation(ServerPlayer player,PendingTeleport candidate,long now) {
+        UUID id=player.getUUID();
+        PreflightCancellation cancellation=preflightCancellations.get(id);
+        if(cancellation==null)return false;
+        if(now>cancellation.expiresAt()) { preflightCancellations.remove(id);return false; }
+        if(cancellation.connection()!=player.connection || !cancellation.portalId().equals(candidate.link().id())
+                || cancellation.sideA()!=candidate.sideA()
+                || cancellation.crossingFeet().distance(candidate.crossingPoint())>1.0e-4)return false;
+        preflightCancellations.remove(id);
+        pendingWitnesses.remove(id);
+        predictionHandshake.cancelPending(id,candidate.link().id(),candidate.sideA());
+        PortalTraversalDiagnostics.event("server.preflight_abort_suppressed_witness",0L,id,candidate.link().id(),
+                "crossing="+candidate.crossingPoint(),"sourceRecovery="+cancellation.recoveryFeet());
+        return true;
+    }
+
     private void applyPendingTeleports(Map<UUID, PendingTeleport> pending, MinecraftServer server) {
         if (pending.isEmpty()) {
             return;
@@ -423,6 +454,9 @@ public final class PortalTeleportService {
         for (PendingTeleport candidate : ordered) {
             Entity entity = candidate.entity();
             if (entity.isRemoved()) {
+                continue;
+            }
+            if (entity instanceof ServerPlayer player && consumePreflightCancellation(player,candidate,now)) {
                 continue;
             }
             if (entity instanceof ServerPlayer player
@@ -519,17 +553,25 @@ public final class PortalTeleportService {
         }
         Vector3d velocity=PortalTransform.mapRelativeVelocity(src,dst,vector(player.getDeltaMovement()));
         double sign=PortalTransform.exitSign(src,dst,current,velocity);
+        Vector3d sourceCrossFeet=candidate.crossingPoint();
+        Vector3d mappedCrossEye=PortalTransform.mapPosition(src,dst,
+                new Vector3d(sourceCrossFeet).add(0,player.getEyeHeight(),0));
+        Vector3d destinationCrossFeet=new Vector3d(mappedCrossEye).sub(0,player.getEyeHeight(),0);
         Vector3d mappedExit=PortalTransform.mapPlayerFeetViaEye(src,dst,current,player.getEyeHeight());
-        if(!PortalExitPlacement.isPlayerApertureFit(dst,mappedExit,player.getBbWidth(),player.getBbHeight())) {
+        var snappedCross=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,destinationCrossFeet,
+                player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        var snappedExit=PortalExitPlacement.snapPlayerFeetToBottomEdge(dst,mappedExit,
+                player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        if(snappedCross.isEmpty() || snappedExit.isEmpty()) {
             PortalTraversalDiagnostics.event("server.witness_cancelled",0L,id,candidate.link().id(),"reason=destination aperture obstructed",
-                    "mappedExit="+mappedExit,"source="+current);
+                    "mappedExit="+mappedExit,"snappedExit="+snappedExit.orElse(null),"source="+current);
             predictionHandshake.onFallbackApplied(id,candidate.link().id(),candidate.sideA(),now);
             int recovery=hardRecoverCurrent(player);
             consumedWitnesses.put(id,new ConsumedWitness(player,witness.connection(),candidate.link().id(),candidate.sideA(),now,true));
             refreshSampleAfterTeleport(id,candidate.link(),candidate.sideA(),current,now);
             return;
         }
-        var exit=PortalExitPlacement.resolveMapped(dst,mappedExit,sign,
+        var exit=PortalExitPlacement.resolveMapped(dst,snappedExit.orElseThrow(),sign,
                 player.getBbWidth(),player.getBbHeight(),point->canPlacePlayer(player,point));
         if(exit.isEmpty()) {
             PortalTraversalDiagnostics.event("server.witness_cancelled",0L,id,candidate.link().id(),
@@ -621,6 +663,76 @@ public final class PortalTeleportService {
      * <p><b>只处理同维度。</b>跨维度时客户端没有目标维度的 {@code ClientLevel}，无从预测；
      * 那条路径继续走 {@link #handleSide} 的服务端权威传送 + 加载屏抑制。
      */
+    /**
+     * Cancels a server-side crossing witness when the negotiated client rejected its local exit preflight.
+     * The payload is independently revalidated against server-owned portal poses before it can suppress a witness.
+     */
+    public void handleClientPreflightAbort(ServerPlayer player,PortalPredictPreflightAbortPayload payload) {
+        long now=player.serverLevel().getGameTime();
+        if(player.connection==null || payload==null || player.isRemoved() || player.isDeadOrDying()
+                || player.isSleeping() || player.isPassenger() || player.isChangingDimension()
+                || !player.connection.hasChannel(PortalPredictPreflightAbortPayload.TYPE))return;
+        PortalLink link=links.get(payload.linkId()).orElse(null);
+        if(link==null || !link.dimA().equals(link.dimB())
+                || !payload.dimension().equals(player.level().dimension().location())
+                || !(payload.sideA()?link.dimA():link.dimB()).equals(player.level().dimension()))return;
+        double span=payload.currentTime()-payload.previousTime();
+        if(span<0.0 || span>3.0 || payload.previousTime()<now-PortalPoseHistory.MAX_AGE_TICKS
+                || payload.currentTime()>now+1.0 || payload.currentTime()<now-PortalPoseHistory.MAX_AGE_TICKS
+                || !finiteAbort(payload)
+                || payload.previousFeet().distance(payload.currentFeet())
+                        >MAX_CONTINUOUS_STEP*Math.max(span,0.05)+1.0e-4
+                || payload.currentFeet().distance(vector(player.position()))>PREDICTION_MAX_PLAYER_DISTANCE)return;
+        var previous=poseHistory.at(link,payload.sideA(),payload.previousTime(),now);
+        var current=poseHistory.at(link,payload.sideA(),payload.currentTime(),now);
+        if(previous.isEmpty() || current.isEmpty())return;
+        PortalGeometry src=current.get().source(),dst=current.get().destination();
+        if(!PortalCrossingDetector.isHorizontalDoor(src))return;
+        var crossing=PortalCrossingDetector.detectEyeApertureCrossing(previous.get().source(),src,
+                payload.previousFeet(),payload.currentFeet(),player.getEyeHeight(),player.getBbWidth(),player.getBbHeight());
+        if(crossing.isEmpty() || crossing.get().local().distance(payload.intersectionLocal())>1.0e-4)return;
+        Vector3d crossingFeet=PortalCrossingDetector.feetAtCrossing(previous.get().source(),src,
+                payload.previousFeet(),payload.currentFeet(),crossing.get().t());
+        UUID id=player.getUUID();
+        PreflightCancellation existing=preflightCancellations.get(id);
+        if(existing!=null && existing.connection()==player.connection && existing.portalId().equals(link.id())
+                && existing.sideA()==payload.sideA() && existing.crossingFeet().distance(crossingFeet)<=1.0e-4
+                && now<=existing.expiresAt()) {
+            PortalTraversalDiagnostics.event("server.preflight_abort_duplicate",payload.sequence(),id,link.id(),crossingFeet);
+            return;
+        }
+        PreflightCancellation cancellation=new PreflightCancellation(player.connection,link.id(),payload.sideA(),
+                crossingFeet,payload.previousFeet(),now+2L);
+        preflightCancellations.put(id,cancellation);
+        PendingWitness pending=pendingWitnesses.get(id);
+        if(pending!=null && pending.player()==player && pending.connection()==player.connection
+                && pending.candidate().link().id().equals(link.id()) && pending.candidate().sideA()==payload.sideA()) {
+            pendingWitnesses.remove(id);
+        }
+        predictionHandshake.cancelPending(id,link.id(),payload.sideA());
+        int teleportId=-1;
+        ServerGamePacketListenerAccessor access=(ServerGamePacketListenerAccessor)player.connection;
+        if(access.aeroportal$getAwaitingPositionFromClient()==null
+                && payload.previousFeet().distance(vector(player.position()))
+                        <=MAX_CONTINUOUS_STEP*Math.max(1.0,span)+1.0e-4
+                && canPlacePlayer(player,payload.previousFeet())) {
+            teleportId=hardRecoverToSafeSource(player,payload.previousFeet());
+        }
+        if(teleportId>=0) predictionHandshake.onFallbackApplied(id,link.id(),payload.sideA(),now);
+        consumedWitnesses.put(id,new ConsumedWitness(player,player.connection,link.id(),payload.sideA(),now,teleportId>=0));
+        clearSamplesFor(id);
+        PortalTraversalDiagnostics.event("server.preflight_abort",payload.sequence(),id,link.id(),
+                "reason",payload.reason(),"source="+payload.previousFeet()+" -> "+payload.currentFeet(),
+                "crossing="+crossingFeet,"sourceRecovery="+payload.previousFeet(),"recovered="+(teleportId>=0),
+                "teleportId="+teleportId,"sourceDoor="+src,"targetDoor="+dst);
+    }
+
+    private static boolean finiteAbort(PortalPredictPreflightAbortPayload payload) {
+        return Double.isFinite(payload.previousTime()) && Double.isFinite(payload.currentTime())
+                && isFinite(payload.previousFeet()) && isFinite(payload.currentFeet())
+                && isFinite(payload.intersectionLocal());
+    }
+
     /** Swept v3 admission. Only server-owned history and geometry can determine the exit. */
     public PortalPredictionResultPayload handleClientSweep(ServerPlayer player, PortalPredictSweepPayload payload) {
         long now=player.serverLevel().getGameTime();
@@ -718,7 +830,9 @@ public final class PortalTeleportService {
         Vector3d mappedCrossEye=PortalTransform.mapPosition(src,dst,
                 new Vector3d(sourceCrossFeet).add(0,player.getEyeHeight(),0));
         Vector3d mappedCrossFeet=new Vector3d(mappedCrossEye).sub(0,player.getEyeHeight(),0);
-        if(!PortalExitPlacement.isPlayerApertureFit(dst,mappedCrossFeet,player.getBbWidth(),player.getBbHeight()))
+        var snappedCrossFeet=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,mappedCrossFeet,
+                player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        if(snappedCrossFeet.isEmpty())
             return rejectSweep(player,payload,session,Reason.GEOMETRY,now,true);
         if(cooldown.isOnCooldown(player.getUUID(),now)
                 || cooldown.isBlockedByExitHysteresis(player.getUUID(),src,payload.mappingFeet(),now))
@@ -729,7 +843,11 @@ public final class PortalTeleportService {
                 payload.partialTick(),player.getEyeHeight());
         Vector3d velocity=PortalTransform.mapRelativeVelocity(src,dst,vector(player.getDeltaMovement()));
         double exitSign=PortalTransform.exitSign(src,dst,payload.mappingFeet(),velocity);
-        var placed=PortalExitPlacement.resolveMapped(dst,mapped.current(),exitSign,player.getBbWidth(),player.getBbHeight(),
+        var snappedMappedFeet=PortalExitPlacement.snapPlayerFeetToBottomEdge(dst,mapped.current(),
+                player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        if(snappedMappedFeet.isEmpty())
+            return rejectSweep(player,payload,session,Reason.GEOMETRY,now,true);
+        var placed=PortalExitPlacement.resolveMapped(dst,snappedMappedFeet.get(),exitSign,player.getBbWidth(),player.getBbHeight(),
                 point->canPlacePlayer(player.serverLevel(),player,point));
         if(placed.isEmpty()) {
             if(PortalTraversalDiagnostics.enabled()) {
@@ -872,6 +990,18 @@ public final class PortalTeleportService {
         player.serverLevel().getChunkSource().move(player);
         return ((ServerGamePacketListenerAccessor)player.connection).aeroportal$getAwaitingTeleport();
     }
+
+    private static int hardRecoverToSafeSource(ServerPlayer player,Vector3d sourceFeet) {
+        if(player.connection==null
+                || ((ServerGamePacketListenerAccessor)player.connection).aeroportal$getAwaitingPositionFromClient()!=null
+                || !canPlacePlayer(player,sourceFeet))return -1;
+        com.aeroportal.compat.SableCompat.clearPlotPosition(player);
+        player.connection.teleport(sourceFeet.x,sourceFeet.y,sourceFeet.z,player.getYRot(),player.getXRot());
+        player.setDeltaMovement(Vec3.ZERO);
+        player.connection.resetPosition();
+        player.serverLevel().getChunkSource().move(player);
+        return ((ServerGamePacketListenerAccessor)player.connection).aeroportal$getAwaitingTeleport();
+    }
     private static void softTeleportSweep(ServerPlayer player,Vector3d exit,Vector3d velocity,float yaw,float pitch,
             float headYaw,float bodyYaw,float previousYaw,float previousPitch,float previousHeadYaw,float previousBodyYaw,
             Vector3d renderOld,Vector3d entityOld) {
@@ -938,15 +1068,18 @@ public final class PortalTeleportService {
                         player.getDeltaMovement().z));
         double exitSign = PortalTransform.exitSign(src, dst, feetBefore, mappedVelocity);
         Vector3d expectedExit = PortalTransform.mapPlayerFeetViaEye(src,dst,feetBefore,player.getEyeHeight());
-        boolean destinationAperture=PortalExitPlacement.isPlayerApertureFit(dst,expectedExit,player.getBbWidth(),player.getBbHeight());
+        var snappedExpectedExit=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,expectedExit,
+                player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        if(snappedExpectedExit.isEmpty()) return;
+        expectedExit=snappedExpectedExit.get();
         double playerDistance = current.distanceTo(new Vec3(feetBefore.x, feetBefore.y, feetBefore.z));
         double distanceToPredictedExit = current.distanceTo(new Vec3(expectedExit.x, expectedExit.y, expectedExit.z));
         boolean accepted = shouldAcceptPrediction(true, playerDistance,
-                Math.abs(src.signedDistance(feetBefore)), insideAperture && destinationAperture, blocked, distanceToPredictedExit)
+                Math.abs(src.signedDistance(feetBefore)), insideAperture, blocked, distanceToPredictedExit)
                 && claimedExit.distance(new Vector3d(expectedExit)) <= PREDICTION_MAX_CLAIMED_EXIT_ERROR;
         if(teleportDebugEnabled()) AeroPortals.LOGGER.info("[teleport-debug] v2-claim player={} link={} sideA={} source={} local={} playerDistance={} portalDistance={} sourceFit={} targetFit={} blocked={} exitDistance={} claimError={} accepted={}",
                 player.getUUID(),linkId,sideA,feetBefore,srcLocal,playerDistance,Math.abs(src.signedDistance(feetBefore)),
-                insideAperture,destinationAperture,blocked,distanceToPredictedExit,claimedExit.distance(new Vector3d(expectedExit)),accepted);
+                insideAperture,true,blocked,distanceToPredictedExit,claimedExit.distance(new Vector3d(expectedExit)),accepted);
         if (!accepted) {
             return;
         }
@@ -1163,15 +1296,19 @@ public final class PortalTeleportService {
         if (entity instanceof ServerPlayer player) {
             Vector3d sourceCrossFeet = crossingPoint != null ? crossingPoint : pos;
             Vector3d destinationCrossFeet = PortalTransform.mapPlayerFeetViaEye(src,dst,sourceCrossFeet,player.getEyeHeight());
-            if (!PortalExitPlacement.isPlayerApertureFit(dst,destinationCrossFeet,player.getBbWidth(),player.getBbHeight()))
-                return null;
+            var snappedCrossFeet=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,destinationCrossFeet,
+                    player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
             Vector3d mappedFeet = PortalTransform.mapPlayerFeetViaEye(src, dst, pos, player.getEyeHeight());
+            var snappedMappedFeet=PortalExitPlacement.snapPlayerFeetToBottomEdge(dst,mappedFeet,
+                    player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+            if(snappedCrossFeet.isEmpty() || snappedMappedFeet.isEmpty()) return null;
+            mappedFeet=snappedMappedFeet.get();
             BlockPos mappedCell = BlockPos.containing(mappedFeet.x, mappedFeet.y, mappedFeet.z);
             if (!target.hasChunkAt(mappedCell) && !ensureChunkForPlacement(target, mappedCell)) {
                 return null;
             }
-            var placed = PortalExitPlacement.resolvePlayer(src, dst, pos, player.getEyeHeight(), exitSign,
-                    player.getBbWidth(), player.getBbHeight(), point -> canPlacePlayer(target, player, point));
+            var placed = PortalExitPlacement.resolveMapped(dst,mappedFeet,exitSign,player.getBbWidth(),player.getBbHeight(),
+                    point -> canPlacePlayer(target, player, point));
             if (placed.isEmpty()) {
                 if(teleportDebugEnabled()) AeroPortals.LOGGER.info("[teleport-debug] player-placement-failed player={} target={} raw={} chunkLoaded={} {}",
                         player.getUUID(),destinationDim,mappedFeet,target.hasChunkAt(mappedCell),describePlacementCollision(player,mappedFeet));
@@ -1381,6 +1518,7 @@ public final class PortalTeleportService {
         poseHistory.retain(activeIds);
         sweepSessions.values().forEach(session->session.prune(now));
         consumedWitnesses.entrySet().removeIf(e->now-e.getValue().consumedAt()>PortalPoseHistory.MAX_AGE_TICKS);
+        preflightCancellations.entrySet().removeIf(e->now>e.getValue().expiresAt());
     }
 
     private static AABB boundingBox(PortalGeometry g) {

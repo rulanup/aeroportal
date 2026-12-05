@@ -354,21 +354,25 @@ public final class ClientPortalTeleportPrediction {
         PortalGeometry dst = link.b().resolve(frames);
         Vector3d sourceCrossFeet=PortalCrossingDetector.feetAtCrossing(src,src,lastFeet,feet,crossing.t());
         Vector3d destinationCrossFeet=PortalTransform.mapPlayerFeetViaEye(src,dst,sourceCrossFeet,player.getEyeHeight());
-        if(!PortalExitPlacement.isPlayerApertureFit(dst,destinationCrossFeet,player.getBbWidth(),player.getBbHeight()))
-            return false;
+        var snappedCrossFeet=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,destinationCrossFeet,
+                player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        if(snappedCrossFeet.isEmpty())return false;
 
         var delta = player.getDeltaMovement();
         Vector3d velocity = PortalTransform.mapRelativeVelocity(src, dst,
                 new Vector3d(delta.x, delta.y, delta.z));
         double exitSign = PortalTransform.exitSign(src, dst, feet, velocity);
         Vector3d eyeMappedFeet = PortalTransform.mapPlayerFeetViaEye(src,dst,feet,player.getEyeHeight());
+        var snappedMappedFeet=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,eyeMappedFeet,
+                player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        if(snappedMappedFeet.isEmpty())return false;
         boolean destinationLoaded=Minecraft.getInstance().level.hasChunkAt(BlockPos.containing(
-                eyeMappedFeet.x,eyeMappedFeet.y,eyeMappedFeet.z));
+                snappedMappedFeet.get().x,snappedMappedFeet.get().y,snappedMappedFeet.get().z));
         Optional<Vector3d> placed=destinationLoaded
-                ? PortalExitPlacement.resolvePlayer(src,dst,feet,player.getEyeHeight(),exitSign,
+                ? PortalExitPlacement.resolveMapped(dst,snappedMappedFeet.get(),exitSign,
                     player.getBbWidth(),player.getBbHeight(),point->Minecraft.getInstance().level.noCollision(player,
                             player.getBoundingBox().move(point.x-feet.x,point.y-feet.y,point.z-feet.z)))
-                : Optional.of(eyeMappedFeet);
+                : Optional.of(new Vector3d(snappedMappedFeet.get()));
         if(placed.isEmpty())return false;
         Vector3d newFeet=placed.get();
         Vector3d rawMappedFeet = eyeMappedFeet;

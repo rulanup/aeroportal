@@ -3,9 +3,11 @@ package com.aeroportal.gametest;
 import com.aeroportal.AeroPortals;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalTransform;
+import com.aeroportal.portal.PortalExitPlacement;
 import com.aeroportal.teleport.PortalTeleportService;
 import com.aeroportal.net.PortalPredictTeleportPayload;
 import com.aeroportal.net.PortalPredictSweepPayload;
+import com.aeroportal.net.PortalPredictPreflightAbortPayload;
 import com.aeroportal.net.PortalPredictionResultPayload;
 import com.aeroportal.mixin.ServerGamePacketListenerAccessor;
 import com.aeroportal.client.RemoteChunkData;
@@ -883,6 +885,65 @@ public class PortalTeleportGameTest {
         }
     }
 
+    @GameTest(template = "portal_platform", timeoutTicks = 120, batch = "floorsillv3")
+    public static void testRealServerPlayerV3FloorToWallSnapsSmallBottomOverhang(GameTestHelper helper) {
+        PredictionFixture fixture = predictionFixture(helper, .3, 10.0, 128.0, 0.0);
+        PortalLink floorLink = null;
+        try {
+            ServerPlayer player = fixture.player();
+            ServerLevel level = player.serverLevel();
+            double floorY = player.getY();
+            Vector3d sourceOrigin = new Vector3d(player.getX() - 1.0, floorY, player.getZ() + 1.58);
+            Vector3d wallOrigin = new Vector3d(player.getX() + 33.0, floorY + 20.0, player.getZ() + 40.0);
+            Vector3d floorW = new Vector3d(1, 0, 0), floorH = new Vector3d(0, 0, -1);
+            floorLink = fixture.links().create(
+                    PortalEndpoint.world(sourceOrigin, floorW, floorH, 2.0, 3.0),
+                    PortalEndpoint.world(wallOrigin, new Vector3d(-1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0),
+                    level.dimension(), level.dimension());
+            PortalGeometry src = floorLink.a().resolve(fixture.links().frameProvider());
+            PortalGeometry dst = floorLink.b().resolve(fixture.links().frameProvider());
+            Vector3d previous = new Vector3d(player.getX(), floorY + .1, player.getZ());
+            Vector3d current = new Vector3d(player.getX(), floorY - .1, player.getZ());
+            player.setNoGravity(true);
+            player.setPos(previous.x, previous.y, previous.z);
+            fixture.listener().resetPosition();
+            fixture.listener().handleMovePlayer(new ServerboundMovePlayerPacket.PosRot(
+                    current.x, current.y, current.z, player.getYRot(), player.getXRot(), false));
+            helper.assertTrue(player.position().distanceToSqr(new Vec3(current.x, current.y, current.z)) < 1.0e-10,
+                    "real ServerPlayer movement packet did not cross the source floor plane");
+
+            Vector3d rawExit = PortalTransform.mapPlayerFeetViaEye(src, dst, current, player.getEyeHeight());
+            helper.assertTrue(Math.abs(rawExit.y - (wallOrigin.y - .04)) < 1.0e-8,
+                    "floor-to-wall fixture must map feet to 0.04 below target sill: raw=" + rawExit + " wall=" + wallOrigin);
+            Vector3d snappedExit=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,rawExit,
+                    player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE)
+                    .orElseThrow(() -> new net.minecraft.gametest.framework.GameTestAssertException(
+                            "0.04-block target sill overhang was not admitted"));
+            helper.assertTrue(Math.abs(snappedExit.y - wallOrigin.y) < 1.0e-8,
+                    "predicted exit must be snapped to the target wall bottom edge: " + snappedExit);
+            warmAndAssertClearExit(helper,fixture,snappedExit,"floor-wall sill snap");
+
+            PredictionFixture floorFixture = new PredictionFixture(fixture.links(), floorLink, player,
+                    fixture.connection(), fixture.listener(), fixture.channel(), previous);
+            PortalPredictSweepPayload request=prepareSweep(floorFixture,1L,previous,current,new Vector3d(),false);
+            request=new PortalPredictSweepPayload(request.sequence(),request.linkId(),request.sideA(),request.dimension(),
+                    request.previousTime(),request.currentTime(),request.previousFeet(),request.currentFeet(),
+                    request.mappingFeet(),request.renderPreviousFeet(),request.entityPreviousFeet(),request.partialTick(),
+                    request.intersectionLocal(),snappedExit,false);
+            PortalPredictionResultPayload result=submitSweep(floorFixture,request);
+            helper.assertTrue(result.status()==PortalPredictionResultPayload.Status.ACCEPTED,
+                    "server V3 sweep rejected the snapped floor-to-wall exit: " + result.reason());
+            helper.assertTrue(player.getX()>sourceOrigin.x+16.0,
+                    "real ServerPlayer did not reach snapped wall exit: " + player.position());
+            helper.assertTrue(Math.abs(player.getY()-wallOrigin.y)<1.0e-8,
+                    "authoritative exit feet are not on destination sill: " + player.position());
+            helper.succeed();
+        } finally {
+            if(floorLink!=null)fixture.links().remove(floorLink.id());
+            fixture.close();
+        }
+    }
+
     @GameTest(template = "portal_platform", timeoutTicks = 100)
     public static void testDetectedBelowSillFullBoxIsRejected(GameTestHelper helper) {
         PredictionFixture fixture = predictionFixture(helper, 0.2);
@@ -1140,6 +1201,93 @@ public class PortalTeleportGameTest {
                 helper.succeed();
             } finally { f.close(); }
         });
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 120, batch = "preflightabort")
+    public static void testClientPreflightAbortCancelsBlockedServerWitnessWithoutDelayedFallback(GameTestHelper helper) {
+        PredictionFixture fixture=predictionFixture(helper,.3,10.0,128.0,0.0);
+        ServerLevel level=fixture.player().serverLevel();
+        Map<BlockPos,net.minecraft.world.level.block.state.BlockState> saved=new java.util.HashMap<>();
+        PortalLink floorLink=null;
+        try {
+            ServerPlayer player=fixture.player();
+            double floorY=player.getY();
+            Vector3d sourceOrigin=new Vector3d(player.getX()-1.0,floorY,player.getZ()+1.58);
+            Vector3d wallOrigin=new Vector3d(player.getX()+33.0,floorY+20.0,player.getZ()+40.0);
+            Vector3d floorW=new Vector3d(1,0,0),floorH=new Vector3d(0,0,-1);
+            floorLink=fixture.links().create(
+                    PortalEndpoint.world(sourceOrigin,floorW,floorH,2.0,3.0),
+                    PortalEndpoint.world(wallOrigin,new Vector3d(-1,0,0),new Vector3d(0,1,0),2.0,3.0),
+                    level.dimension(),level.dimension());
+            PortalGeometry src=floorLink.a().resolve(fixture.links().frameProvider());
+            PortalGeometry dst=floorLink.b().resolve(fixture.links().frameProvider());
+            Vector3d previous=new Vector3d(player.getX(),floorY+.1,player.getZ());
+            Vector3d current=new Vector3d(player.getX(),floorY-.1,player.getZ());
+            player.setNoGravity(true);
+
+            player.setPos(previous.x,previous.y,previous.z);
+            fixture.listener().resetPosition();
+            long firstTick=level.getGameTime();
+            helper.assertTrue(scanCandidate(PortalTeleportService.instance(),fixture,floorLink)==null,
+                    "first floor sample must only seed server sampler");
+            setFixtureGameTime(level,firstTick+1);
+            player.setPos(current.x,current.y,current.z);
+            Object candidate=scanCandidate(PortalTeleportService.instance(),fixture,floorLink);
+            helper.assertTrue(candidate!=null,"ServerPlayer floor sweep did not produce a server witness candidate");
+            Map<UUID,Object> pending=new java.util.HashMap<>();
+            pending.put(player.getUUID(),candidate);
+            try {
+                java.lang.reflect.Method apply=PortalTeleportService.class.getDeclaredMethod(
+                        "applyPendingTeleports",Map.class,MinecraftServer.class);
+                apply.setAccessible(true);
+                apply.invoke(PortalTeleportService.instance(),pending,player.server);
+            } catch(ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+            helper.assertTrue(pendingPredictionWitness(player.getUUID())!=null,
+                    "server did not register predicted-client witness before preflight abort");
+
+            Vector3d raw=PortalTransform.mapPlayerFeetViaEye(src,dst,current,player.getEyeHeight());
+            Vector3d snapped=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,raw,player.getBbWidth(),
+                    player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE).orElseThrow();
+            warmAndAssertClearExit(helper,fixture,snapped,"preflight-abort destination before obstacle");
+            BlockPos obstruction=BlockPos.containing(snapped.x,snapped.y+1.0,snapped.z);
+            level.getChunk(obstruction);
+            saved.put(obstruction,level.getBlockState(obstruction));
+            level.setBlockAndUpdate(obstruction,Blocks.STONE.defaultBlockState());
+            helper.assertTrue(!level.noCollision(player,player.getBoundingBox().move(
+                    snapped.x-player.getX(),snapped.y-player.getY(),snapped.z-player.getZ())),
+                    "fixture block must make snapped destination truly colliding");
+
+            var hit=PortalCrossingDetector.detectEyeApertureCrossing(src,src,previous,current,
+                    player.getEyeHeight(),player.getBbWidth(),player.getBbHeight()).orElseThrow();
+            PortalPredictPreflightAbortPayload abort=new PortalPredictPreflightAbortPayload(1L,floorLink.id(),true,
+                    level.dimension().location(),firstTick,firstTick+1.0,previous,current,hit.local(),
+                    PortalPredictPreflightAbortPayload.EXIT_PLACEMENT_BLOCKED);
+            PortalTeleportService.instance().handleClientPreflightAbort(player,abort);
+            helper.assertTrue(fixture.connection().positionResets()==1,
+                    "abort must perform at most one immediate safe source recovery");
+            helper.assertTrue(player.position().distanceToSqr(new Vec3(previous.x,previous.y,previous.z))<1.0e-10,
+                    "safe pre-crossing source point should be restored immediately");
+            helper.assertTrue(pendingPredictionWitness(player.getUUID())==null,
+                    "preflight abort must cancel the corresponding server handshake witness");
+
+            PortalLink cleanupLink=floorLink;
+            helper.runAfterDelay(PortalPredictionHandshake.WITNESS_TTL_TICKS+3,()->{
+                try {
+                    helper.assertTrue(fixture.connection().positionResets()==1,
+                            "cancelled preflight witness must not cause a delayed 7-tick server fallback");
+                    helper.assertTrue(player.position().distanceToSqr(new Vec3(previous.x,previous.y,previous.z))<1.0e-10,
+                            "cancelled witness moved player after the abort recovery");
+                    helper.succeed();
+                } finally {
+                    try { saved.forEach(level::setBlockAndUpdate); }
+                    finally { if(cleanupLink!=null)fixture.links().remove(cleanupLink.id()); fixture.close(); }
+                }
+            });
+        } catch(RuntimeException|Error failure) {
+            try { saved.forEach(level::setBlockAndUpdate); }
+            finally { if(floorLink!=null)fixture.links().remove(floorLink.id()); fixture.close(); }
+            throw failure;
+        }
     }
 
     @GameTest(template = "portal_platform", timeoutTicks = 100)

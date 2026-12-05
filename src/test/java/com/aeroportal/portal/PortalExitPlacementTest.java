@@ -61,6 +61,86 @@ class PortalExitPlacementTest {
     }
 
     @Test
+    void verticalExitSnapsSmallBottomOverhangToTheAperturePlane() {
+        PortalGeometry wall = new PortalGeometry(new Vector3d(10, -59.0, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        Vector3d mappedFeet = wall.fromLocal(new Vector3d(1, -0.04, 0));
+
+        Vector3d snapped = PortalExitPlacement.fitOrSnapPlayerFeetToAperture(wall, mappedFeet,
+                0.6, 1.8, 1.0).orElseThrow();
+        assertEquals(-59.0, snapped.y, 1e-9, "0.04 below the target sill must snap to local v=0");
+        assertTrue(PortalExitPlacement.isPlayerApertureFit(wall, snapped, 0.6, 1.8));
+        assertTrue(PortalExitPlacement.resolveMapped(wall, snapped, 1.0, 0.6, 1.8,
+                point -> point.y >= -59.0).isPresent(), "a clear snapped sill must remain placeable");
+    }
+
+    @Test
+    void wallFloorPairMapsFeetPointAtMinusZeroPointZeroFourAndSnapsToBottomEdge() {
+        PortalGeometry floor = new PortalGeometry(new Vector3d(0, -59.5, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2, 3);
+        PortalGeometry wall = new PortalGeometry(new Vector3d(10, -59.0, 0),
+                new Vector3d(-1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        Vector3d sourceFeet = floor.fromLocal(new Vector3d(1, 1.58, 0));
+        Vector3d rawMappedFeet = PortalTransform.mapPlayerFeetViaEye(floor, wall, sourceFeet, 1.62);
+        assertEquals(-59.04, rawMappedFeet.y, 1.0e-8,
+                "fixture must match the measured wall-floor bottom overhang");
+
+        Vector3d snapped = PortalExitPlacement.fitOrSnapPlayerFeetToAperture(wall, rawMappedFeet, .6, 1.8, 1.0)
+                .orElseThrow(() -> new AssertionError("bottom overhang must fit within configured tolerance"));
+        Vector3d landing = PortalExitPlacement.resolveMapped(wall, snapped, 1.0, .6, 1.8,
+                point -> point.y >= -59.0).orElseThrow(
+                () -> new AssertionError("collision-free snapped wall exit must be placeable"));
+        assertEquals(-59.0, landing.y, 1.0e-8, "landing feet must be snapped to destination local v=0");
+    }
+
+    @Test
+    void floorToWallEyeMappingUsesSharedSillPlacementPipeline() {
+        PortalGeometry floor = new PortalGeometry(new Vector3d(0, -59.5, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2, 3);
+        PortalGeometry wall = new PortalGeometry(new Vector3d(10, -59.0, 0),
+                new Vector3d(-1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        Vector3d sourceFeet = floor.fromLocal(new Vector3d(1, 1.58, 0));
+        Vector3d raw = PortalTransform.mapPlayerFeetViaEye(floor, wall, sourceFeet, 1.62);
+        assertEquals(-59.04, raw.y, 1.0e-8);
+        Vector3d snapped = PortalExitPlacement.fitOrSnapPlayerFeetToAperture(wall, raw, .6, 1.8, 1.0).orElseThrow();
+        Vector3d resolved = PortalExitPlacement.resolveMapped(wall, snapped, 1.0, .6, 1.8,
+                point -> point.y >= -59.0).orElseThrow();
+        assertEquals(-59.0, resolved.y, 1.0e-8,
+                "only the small target-bottom overhang is absorbed; landing is on local v=0");
+    }
+
+    @Test
+    void bottomSnapFollowsWorldBottomWhenWallHeightAxisPointsDownward() {
+        PortalGeometry invertedWall = new PortalGeometry(new Vector3d(10, -59.0, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, -1, 0), 2, 3);
+        Vector3d belowBottom = invertedWall.fromLocal(new Vector3d(1, 3.04, 0));
+        Vector3d snapped=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(invertedWall,belowBottom,.6,1.8,1.0)
+                .orElseThrow();
+        assertEquals(-62.0,snapped.y,1.0e-8,"world-bottom edge is local v=height when axisH points downward");
+        assertTrue(PortalExitPlacement.isPlayerApertureFit(invertedWall,snapped,.6,1.8));
+    }
+
+    @Test
+    void verticalExitRejectsBottomOverhangBeyondTolerance() {
+        PortalGeometry wall = new PortalGeometry(new Vector3d(10, -59.0, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        Vector3d mappedFeet = wall.fromLocal(new Vector3d(1, -1.01, 0));
+        assertTrue(PortalExitPlacement.fitOrSnapPlayerFeetToAperture(wall, mappedFeet,
+                0.6, 1.8, 1.0).isEmpty(), "a 1.01-block overhang must not be clamped through the frame");
+    }
+
+    @Test
+    void verticalExitSnapDoesNotBypassARealCollision() {
+        PortalGeometry wall = new PortalGeometry(new Vector3d(10, -59.0, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        Vector3d mappedFeet = wall.fromLocal(new Vector3d(1, -0.09, 0));
+        Vector3d snapped = PortalExitPlacement.fitOrSnapPlayerFeetToAperture(wall, mappedFeet,
+                0.6, 1.8, 1.0).orElseThrow();
+        assertTrue(PortalExitPlacement.resolveMapped(wall, snapped, 1.0, 0.6, 1.8,
+                point -> false).isEmpty(), "aperture snap must not override the actual collision result");
+    }
+
+    @Test
     void playerExitRejectsApertureTooNarrowForProjectedBox() {
         PortalGeometry wall = new PortalGeometry(new Vector3d(), new Vector3d(1, 0, 0),
                 new Vector3d(0, 1, 0), 1, 3);

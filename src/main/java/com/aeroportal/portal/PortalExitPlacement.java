@@ -6,6 +6,7 @@ import org.joml.Vector3d;
 
 /** Collision correction is exceptional: a clear aperture preserves the exact rigid transform. */
 public final class PortalExitPlacement {
+    public static final double DEFAULT_BOTTOM_SNAP_TOLERANCE = 1.0;
     private PortalExitPlacement() { }
     /** Maps a player by eye, requires its projected upright box to fit, then applies collision correction. */
     public static Optional<Vector3d> resolvePlayer(PortalGeometry src, PortalGeometry dst, Vector3d sourceFeet,
@@ -25,6 +26,48 @@ public final class PortalExitPlacement {
      *
      * <p>判定与 {@link PortalCrossingDetector#isLocalFeetOverAperture} 共用同一份实现，避免两处漂移。
      */
+    /**
+     * Accepts an otherwise-valid vertical-door landing that overhangs its world-lower edge by at most the
+     * supplied tolerance, returning the same feet point translated to that edge (local v=0 for upward axisH).
+     * The caller must still check the snapped AABB against world collision before teleporting.
+     */
+    public static Optional<Vector3d> fitOrSnapPlayerFeetToAperture(PortalGeometry door, Vector3d feet,
+            double width, double height, double bottomOverhangTolerance) {
+        if (isPlayerApertureFit(door, feet, width, height)) return Optional.of(new Vector3d(feet));
+        Optional<Vector3d> snapped=snapPlayerFeetToBottomEdge(door,feet,width,height,bottomOverhangTolerance);
+        return snapped.filter(value->isPlayerApertureFit(door,value,width,height));
+    }
+
+    /**
+     * Snaps only the bottom AABB edge of a mapped endpoint to the corresponding local v edge. It intentionally does not
+     * re-run the crossing aperture fit: a swept crossing point may fit while the current endpoint
+     * has diagonally overshot the rectangle; final world collision remains mandatory.
+     */
+    public static Optional<Vector3d> snapPlayerFeetToBottomEdge(PortalGeometry door, Vector3d feet,
+            double width, double height, double bottomOverhangTolerance) {
+        if (PortalCrossingDetector.isHorizontalDoor(door) || !(bottomOverhangTolerance >= 0.0)
+                || !Double.isFinite(bottomOverhangTolerance)) return Optional.of(new Vector3d(feet));
+        double safeWidth = width > 0.0 && Double.isFinite(width) ? width : 0.0;
+        double safeHeight = height > 0.0 && Double.isFinite(height) ? height : 0.0;
+        double supportV = PortalTransform.verticalAabbSupport(door.axisH(), safeWidth, safeHeight);
+        Vector3d local = door.toLocal(feet);
+        double centerV = local.y + safeHeight * 0.5 * door.axisH().y;
+        double lowerV = centerV - supportV;
+        double upperV = centerV + supportV;
+        double correction;
+        if (door.axisH().y >= 0.0) {
+            if (lowerV >= -1.0e-9) return Optional.of(new Vector3d(feet));
+            correction=-lowerV;
+            if(upperV+correction>door.height()+1.0e-9)return Optional.empty();
+        } else {
+            if (upperV <= door.height()+1.0e-9) return Optional.of(new Vector3d(feet));
+            correction=door.height()-upperV;
+            if(lowerV+correction < -1.0e-9)return Optional.empty();
+        }
+        if(Math.abs(correction)>bottomOverhangTolerance+1.0e-9)return Optional.empty();
+        return Optional.of(new Vector3d(feet).fma(correction,door.axisH()));
+    }
+
     public static boolean isPlayerApertureFit(PortalGeometry door, Vector3d feet, double width, double height) {
         if (PortalCrossingDetector.isHorizontalDoor(door)) {
             return PortalCrossingDetector.isFeetOverAperture(door, feet, width, height);
