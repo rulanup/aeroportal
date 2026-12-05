@@ -513,13 +513,10 @@ public final class PortalCrossingDetector {
     /** Visual swap uses interpolated eyes; body aperture uses the corresponding interpolated feet. */
     public static Optional<Crossing> detectEyeApertureCrossing(PortalGeometry previousDoor, PortalGeometry currentDoor,
             Vector3d previousFeet, Vector3d currentFeet, double eyeHeight, double width, double height) {
-        // 水平门先走脚位扫掠：它的穿越锚点是脚，眼位符号变化在这里结构性不可达。
+        // 水平门只允许脚位扫掠语义。若脚未跨面，不能再回退到后面的眼位轨迹：
+        // 那会让玩家在已跌入门下方后，眼位上穿门面时产生一个迟到的假 crossing。
         if (isHorizontalDoor(currentDoor)) {
-            Optional<Crossing> contact = detectHorizontalCrossing(previousDoor, currentDoor,
-                    previousFeet, currentFeet, width, height);
-            if (contact.isPresent()) {
-                return contact;
-            }
+            return detectHorizontalCrossing(previousDoor, currentDoor, previousFeet, currentFeet, width, height);
         }
         Vector3d p0=previousDoor.toLocal(new Vector3d(previousFeet).add(0,eyeHeight,0));
         Vector3d p1=currentDoor.toLocal(new Vector3d(currentFeet).add(0,eyeHeight,0));

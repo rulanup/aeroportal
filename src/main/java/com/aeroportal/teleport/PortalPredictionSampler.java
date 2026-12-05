@@ -53,5 +53,10 @@ public final class PortalPredictionSampler {
     private static boolean finite(Vector3d v) {
         return Double.isFinite(v.x) && Double.isFinite(v.y) && Double.isFinite(v.z);
     }
+    /** Defensive diagnostic snapshot of the anchor the next sweep will actually use. */
+    public Optional<Sample> previousSample() {
+        return previous == null ? Optional.empty() : Optional.of(new Sample(previous.feet(), previous.pose(), previous.time()));
+    }
+
     public void clear() { previous = null; lastObservedTime = Double.NaN; }
 }

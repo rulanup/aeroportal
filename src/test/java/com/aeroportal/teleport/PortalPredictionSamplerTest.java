@@ -58,6 +58,33 @@ class PortalPredictionSamplerTest {
         assertTrue(result.isPresent(),"eye crossed while both feet endpoints remain on the positive side");
     }
 
+    @Test void horizontalTickAndRenderSamplersIgnoreEyeOnlyCrossingsBelowTheDoor() {
+        var floor = PortalEndpoint.world(new Vector3d(0, -59.5, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2, 3);
+        var belowA = new PortalPredictionSampler.Sample(new Vector3d(1, -61.25, -1), Pose.IDENTITY, 10);
+        var belowB = new PortalPredictionSampler.Sample(new Vector3d(1, -61.0, -1), Pose.IDENTITY, 11);
+        for (PortalPredictionSampler sampler : new PortalPredictionSampler[]{
+                new PortalPredictionSampler(), new PortalPredictionSampler()}) {
+            assertTrue(sampler.observe(floor, belowA, .6, 1.8, 1.62, true).isEmpty());
+            assertTrue(sampler.observe(floor, belowB, .6, 1.8, 1.62, true).isEmpty(),
+                    "V3 tick and render samplers must not report an eye-only crossing of a horizontal door");
+        }
+    }
+
+    @Test void tickAndRenderSamplersCrossHorizontalDoorAtFeetYMinus59Point50() {
+        var floor = PortalEndpoint.world(new Vector3d(0, -59.5, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2, 3);
+        var above = new PortalPredictionSampler.Sample(new Vector3d(1, -59.4, -1), Pose.IDENTITY, 10);
+        var below = new PortalPredictionSampler.Sample(new Vector3d(1, -59.6, -1), Pose.IDENTITY, 11);
+        for (PortalPredictionSampler sampler : new PortalPredictionSampler[]{
+                new PortalPredictionSampler(), new PortalPredictionSampler()}) {
+            assertTrue(sampler.observe(floor, above, .6, 1.8, 1.62, true).isEmpty());
+            var crossing = sampler.observe(floor, below, .6, 1.8, 1.62, true).orElseThrow();
+            assertTrue(Math.abs(crossing.crossing().point().y + 59.5) < 1.0e-8,
+                    "V3 sample path must trigger at the feet crossing y=-59.50, got " + crossing.crossing().point());
+        }
+    }
+
     @Test void translatingDoorDoesNotInventRelativeMotion() {
         var door=PortalEndpoint.onSubLevel(UUID.randomUUID(),new Vector3d(),new Vector3d(1,0,0),new Vector3d(0,1,0),2,3);
         var s=new PortalPredictionSampler();
@@ -65,6 +92,15 @@ class PortalPredictionSamplerTest {
         Pose moved=new Pose(new Vector3d(0,0,-3),new Quaterniond());
         assertTrue(s.observe(door,new PortalPredictionSampler.Sample(new Vector3d(1,.4,-2.7),moved,1),.6,1.8,true).isEmpty());
     }
+    @Test void previousSampleSnapshotReportsTheActualSweepAnchorEvenAfterDuplicateTimeObservation() {
+        var sampler = new PortalPredictionSampler();
+        sampler.observe(world, sample(.3, 1), .6, 1.8, true);
+        sampler.observe(world, sample(-.3, 1), .6, 1.8, true);
+        var previous = sampler.previousSample().orElseThrow();
+        assertEquals(.3, previous.feet().z, 1e-12, "duplicate-time observation must not replace the sampler's actual previous anchor");
+        assertEquals(1.0, previous.time(), 1e-12);
+    }
+
     @Test void pauseAndDiscontinuousJumpRebuildInsteadOfJoiningAnOldChord() {
         var s=new PortalPredictionSampler();
         s.observe(world,sample(.3,0),.6,1.8,true);

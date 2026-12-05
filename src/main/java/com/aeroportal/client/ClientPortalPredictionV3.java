@@ -118,16 +118,34 @@ final class ClientPortalPredictionV3 {
                 while(track.poses.size()>4)track.poses.pollFirstEntry();
                 Vector3d feet=render?visualFeet(p,alpha):position(p);
                 PortalGeometry source=geometry(track.source(),f.source());
+                PortalGeometry target=geometry(track.destination(),f.destination());
                 COOLDOWN.observePosition(p.getUUID(),position(p),tick);
-                boolean enabled=SESSION.pending().isEmpty()
-                        &&ClientPortalTeleportPrediction.isPredictionEligible(p.isPassenger(),p.isSleeping(),p.isDeadOrDying())
-                        &&!COOLDOWN.isOnCooldown(p.getUUID(),tick)
-                        &&!COOLDOWN.isBlockedByExitHysteresis(p.getUUID(),source,position(p),tick);
+                boolean pending=!SESSION.pending().isEmpty();
+                boolean eligible=ClientPortalTeleportPrediction.isPredictionEligible(p.isPassenger(),p.isSleeping(),p.isDeadOrDying());
+                boolean onCooldown=COOLDOWN.isOnCooldown(p.getUUID(),tick);
+                boolean exitHysteresis=COOLDOWN.isBlockedByExitHysteresis(p.getUUID(),source,position(p),tick);
+                boolean enabled=!pending&&eligible&&!onCooldown&&!exitHysteresis;
                 double time=tick+(render?Math.min(.999999,alpha):0.0);
                 var sample=new PortalPredictionSampler.Sample(feet,f.source(),time);
-                var hit=(render?track.render:track.tick).observe(track.source(),sample,p.getBbWidth(),p.getBbHeight(),p.getEyeHeight(),enabled);
+                PortalPredictionSampler sampler=render?track.render:track.tick;
+                var previousSample=sampler.previousSample();
+                var hit=sampler.observe(track.source(),sample,p.getBbWidth(),p.getBbHeight(),p.getEyeHeight(),enabled);
+                boolean horizontal=PortalCrossingDetector.isHorizontalDoor(source);
+                if(horizontal&&PortalTraversalDiagnostics.enabled()&&(hit.isPresent()||!enabled||Math.abs(source.signedDistance(feet))<=1.0)) {
+                    PortalTraversalDiagnostics.event("client.v3_sample",0L,"link",link.id(),"sideA",sideA,
+                            "phase",render?"render":"tick","previousTime",previousSample.map(PortalPredictionSampler.Sample::time).orElse(Double.NaN),
+                            "currentTime",time,"previousFeet",previousSample.map(PortalPredictionSampler.Sample::feet).orElse(null),
+                            "currentFeet",feet,"crossing",hit.isPresent(),"enabled",enabled,"pending",pending,
+                            "eligible",eligible,"cooldown",onCooldown,
+                            "exitHysteresis",exitHysteresis,"feet",feet,"signedDistance",source.signedDistance(feet),
+                            "sourceEndpoint",track.source(),"targetEndpoint",track.destination(),"source",source,"target",target);
+                }
                 if(hit.isPresent()) {
                     Candidate incoming=new Candidate(track,hit.get(),f);
+                    if(horizontal) PortalTraversalDiagnostics.event("client.v3_crossing",0L,"link",link.id(),"sideA",sideA,
+                            "previousFeet",hit.get().previous().feet(),"currentFeet",hit.get().current().feet(),
+                            "intersection",hit.get().crossing().local(),"t",hit.get().crossing().t(),
+                            "sourceEndpoint",track.source(),"targetEndpoint",track.destination(),"source",source,"target",target);
                     if(queued==null||crossingTime(incoming)<crossingTime(queued))queued=incoming;
                 }
             }
@@ -146,6 +164,7 @@ final class ClientPortalPredictionV3 {
     private static void apply(Candidate candidate,double alpha) {
         Minecraft mc=Minecraft.getInstance();LocalPlayer p=owner;Track track=candidate.track();
         if(!ClientPortalTeleportPrediction.isPredictionEligible(p.isPassenger(),p.isSleeping(),p.isDeadOrDying())) {
+            PortalTraversalDiagnostics.event("client.v3_candidate_cleared",0L,"reason","ineligible_at_apply","link",track.link.id(),"sideA",track.sideA);
             queued=null;return;
         }
         alpha=Math.max(0,Math.min(1,alpha));
@@ -161,7 +180,13 @@ final class ClientPortalPredictionV3 {
         Vector3d visual=visualFeet(p,alpha);
         var hit=PortalCrossingDetector.detectEyeApertureCrossing(previousSource,src,
                 candidate.sweep().previous().feet(),visual,p.getEyeHeight(),p.getBbWidth(),p.getBbHeight());
-        if(hit.isEmpty())return; // Camera has not crossed yet, even if this simulation tick has.
+        if(hit.isEmpty()) {
+            if(PortalCrossingDetector.isHorizontalDoor(src)) PortalTraversalDiagnostics.event(
+                    "client.v3_candidate_waiting",0L,"reason","visual_feet_not_crossed","link",track.link.id(),"sideA",track.sideA,
+                    "simulationPreviousFeet",candidate.sweep().previous().feet(),"visualFeet",visual,
+                    "sourceEndpoint",track.source(),"targetEndpoint",track.destination(),"source",src,"target",dst);
+            return; // Camera has not crossed yet, even if this simulation tick has.
+        }
         Vector3d current=position(p),xo=new Vector3d(p.xo,p.yo,p.zo),xOld=new Vector3d(p.xOld,p.yOld,p.zOld);
         var mapped=PortalEndpointMapping.map(geometry(track.source(),old.source()),geometry(track.destination(),old.destination()),
                 src,dst,current,xo,xOld,alpha,p.getEyeHeight());
@@ -182,7 +207,14 @@ final class ClientPortalPredictionV3 {
                         point->mc.level.noCollision(p,p.getBoundingBox().move(point.x-current.x,point.y-current.y,point.z-current.z)))
                     : Optional.of(new Vector3d(mapped.current())))
                 : Optional.<Vector3d>empty();
-        if(exit.isEmpty()) { queued=null;return; }
+        if(exit.isEmpty()) {
+            String reason=!destinationApertureFits?"destination_aperture_not_fit":"resolveMapped_empty";
+            PortalTraversalDiagnostics.event("client.v3_preflight_rejected",0L,"reason",reason,"link",track.link.id(),
+                    "sideA",track.sideA,"sourceFeet",current,"crossingFeet",sourceCrossFeet,"mappedExit",mapped.current(),
+                    "exitCrossFeet",exitCrossFeet,"chunkLoaded",exitChunkLoaded,"sourceEndpoint",track.source(),
+                    "targetEndpoint",track.destination(),"source",src,"target",dst,"normalSign",sign);
+            queued=null;return;
+        }
         Vector3d collisionShift=new Vector3d(exit.get()).sub(mapped.current());
         long next=++sequence;
         var packet=new PortalPredictSweepPayload(next,track.link.id(),track.sideA,mc.level.dimension().location(),

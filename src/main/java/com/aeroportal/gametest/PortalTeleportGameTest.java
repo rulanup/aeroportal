@@ -846,6 +846,43 @@ public class PortalTeleportGameTest {
     }
 
     /** Exercise the complete detector: a feet point below the sill can still have its torso in the opening. */
+    @GameTest(template = "portal_platform", timeoutTicks = 100, batch = "playerfloor")
+    public static void testRealServerPlayerCrossesHorizontalDoorAtFeetPlane(GameTestHelper helper) {
+        // Keep the fixture's paired endpoint far away so this movement test cannot clear terrain
+        // in the neighboring Sable physics batch (the shared server world is ticked serially by tests).
+        PredictionFixture fixture = predictionFixture(helper, 0.3, 0.0, 128.0, 0.0);
+        try {
+            ServerPlayer player = fixture.player();
+            // Put the synthetic floor plane two blocks above the fixture player so the vanilla
+            // movement packet stays local and this test does not mutate any world blocks.
+            double planeY = player.getY() + 2.0;
+            PortalGeometry floor = new PortalGeometry(new Vector3d(player.getX() - 1.0, planeY, player.getZ() + 1.5),
+                    new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2.0, 3.0);
+            Vector3d previous = new Vector3d(player.getX(), planeY + 0.1, player.getZ());
+            Vector3d current = new Vector3d(player.getX(), planeY - 0.1, player.getZ());
+            player.setNoGravity(true);
+            player.setPos(previous.x, previous.y, previous.z);
+            fixture.listener().resetPosition();
+            fixture.listener().handleMovePlayer(new ServerboundMovePlayerPacket.PosRot(
+                    current.x, current.y, current.z, player.getYRot(), player.getXRot(), false));
+            helper.assertTrue(player.position().distanceToSqr(new Vec3(current.x, current.y, current.z)) < 1.0e-10,
+                    "the real ServerPlayer movement packet must advance feet across the floor plane");
+
+            var crossing = PortalCrossingDetector.detectEyeApertureCrossing(floor, floor, previous, current,
+                    player.getEyeHeight(), player.getBbWidth(), player.getBbHeight()).orElseThrow(
+                    () -> new net.minecraft.gametest.framework.GameTestAssertException(
+                            "ServerPlayer feet crossing at the floor plane was not detected"));
+            helper.assertTrue(Math.abs(crossing.t() - 0.5) < 1.0e-8,
+                    "feet must cross halfway from plane+0.1 to plane-0.1: t=" + crossing.t());
+            helper.assertTrue(Math.abs(crossing.point().y - planeY) < 1.0e-8,
+                    "crossing anchor for a horizontal gate must be the actual ServerPlayer feet plane: "
+                            + crossing.point() + " planeY=" + planeY);
+            helper.succeed();
+        } finally {
+            fixture.close();
+        }
+    }
+
     @GameTest(template = "portal_platform", timeoutTicks = 100)
     public static void testDetectedBelowSillFullBoxIsRejected(GameTestHelper helper) {
         PredictionFixture fixture = predictionFixture(helper, 0.2);

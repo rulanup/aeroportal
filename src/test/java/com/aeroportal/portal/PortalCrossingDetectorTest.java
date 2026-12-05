@@ -67,6 +67,31 @@ class PortalCrossingDetectorTest {
     }
 
     @Test
+    void horizontalDoorDoesNotFallBackToEyePlaneWhenFeetRemainBelowThePlane() {
+        PortalGeometry floor = new PortalGeometry(new Vector3d(0, -59.5, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2, 3);
+        Vector3d belowA = new Vector3d(1, -61.25, -1);
+        Vector3d belowB = new Vector3d(1, -61.0, -1);
+
+        assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                        belowA, belowB, 1.62, 0.6, 1.8).isEmpty(),
+                "horizontal crossing must not be synthesized by the eye moving through the plane while feet stay below it");
+    }
+
+    @Test
+    void horizontalDoorCrossesAtTheFeetPlaneInsteadOfTheEyePlane() {
+        PortalGeometry floor = new PortalGeometry(new Vector3d(0, -59.5, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2, 3);
+        Vector3d above = new Vector3d(1, -59.4, -1);
+        Vector3d below = new Vector3d(1, -59.6, -1);
+
+        var hit = PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                above, below, 1.62, 0.6, 1.8).orElseThrow();
+        assertEquals(0.5, hit.t(), 1e-9);
+        assertEquals(0.0, hit.point().y + 59.5, 1e-9, "crossing point must be the horizontal door plane");
+    }
+
+    @Test
     void standingOnTheFlatFloorGateTriggersOnlyOnce() {
         PortalGeometry floor = flatFloorGate();
         Vector3d insideFootprint = new Vector3d(1.0, 64.0, -0.5);
