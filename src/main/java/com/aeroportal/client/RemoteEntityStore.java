@@ -56,10 +56,10 @@ import net.minecraft.world.entity.LivingEntity;
  *
  * <h2>插值模型</h2>
  * <p>与 {@code RemoteChunkStorage} 一样，这里只保存"最近一次网络状态"和"上一次网络状态"：
- * 收到更新时把旧值挪进 {@code xo/yo/zo}、{@code yRotO/xRotO}，再写新值，
+ * 位置与 yaw/pitch/head yaw 在每个非暂停 tick 一起步进，并把上一帧保存在 {@code *O} 字段，
  * 渲染侧用 {@link RemoteEntity#lerpX(float)} 之类按 {@code partialTick} 取值。
- * 因为包是 20Hz 而帧率更高，这种"两包之间线性过渡"就是能做到的最好效果；
- * 真正的逐 tick 平滑需要服务端每 tick 都发位置，那会把带宽打满。
+ * 渲染侧以 {@code partialTick} 插值相邻客户端 tick 的姿态，包的节流保持在服务端。
+ * 暂停时客户端时钟与姿态均冻结，避免单人暂停造成过期清理或画面自行漂移。
  */
 public final class RemoteEntityStore {
 
@@ -138,12 +138,7 @@ public final class RemoteEntityStore {
         remote.health = p.health();
         // 首次没有"上一次"，xo 直接取当前值：否则第一帧会从 (0,0,0) 插值到目标位置，
         // 表现为一具残影从世界原点划过屏幕。
-        remote.xo = remote.x = p.x();
-        remote.yo = remote.y = p.y();
-        remote.zo = remote.z = p.z();
-        remote.yRotO = remote.yRot = p.yRot();
-        remote.xRotO = remote.xRot = p.xRot();
-        remote.yHeadRot = p.yHeadRot();
+        remote.initializeMotion(p.x(), p.y(), p.z(), p.yRot(), p.xRot(), p.yHeadRot());
         remote.lastUpdateTick = tickCounter;
         RemoteEntityFactory.applyState(entity, p.pose(), p.flags(), p.livingFlags(), p.health());
         remote.syncEntity();
@@ -171,7 +166,7 @@ public final class RemoteEntityStore {
         if (remote == null) {
             return;
         }
-        // 先把旧值挪进 *O 字段再写新值——这是插值的前提，顺序反了就等于没有插值。
+        // 收包只替换目标；*O/current 在后续每个客户端 tick 一起步进，避免网络回调突变角度。
         remote.shiftTo(p.x(), p.y(), p.z(), p.yRot(), p.xRot(), p.yHeadRot());
         remote.pose = p.pose();
         remote.flags = p.flags();
@@ -212,8 +207,17 @@ public final class RemoteEntityStore {
      * 更快地"看见残影消失"，行为随帧率变化；tick 是稳定的 20Hz。
      */
     public static void tick(Minecraft mc) {
-        long now = ++tickCounter;
-        if (mc == null || mc.level == null) {
+        if (mc == null) {
+            return;
+        }
+        boolean paused = mc.isPaused();
+        tickCounter = RemoteEntitySyncPolicy.advanceTick(tickCounter, paused);
+        if (paused) {
+            // PauseScreen freezes the integrated server (and its heartbeats); freeze local expiry and motion too.
+            return;
+        }
+        long now = tickCounter;
+        if (mc.level == null) {
             // 世界卸载/切换途中：实体对象挂在已经要废弃的 ClientLevel 上，挪坐标没有意义。
             // 数据本身留着，交给 disconnect 清理链（clearAll）统一收。
             return;
@@ -224,10 +228,11 @@ public final class RemoteEntityStore {
         for (Map.Entry<String, Map<Integer, RemoteEntity>> dimension : ENTITIES.entrySet()) {
             Map<Integer, RemoteEntity> bucket = dimension.getValue();
             for (RemoteEntity remote : bucket.values()) {
-                if (now - remote.lastUpdateTick > EXPIRE_TICKS) {
+                if (RemoteEntitySyncPolicy.isStale(remote.lastUpdateTick, now, EXPIRE_TICKS)) {
                     bucket.remove(remote.entityId);
                     continue;
                 }
+                remote.step();
                 remote.syncEntity();
             }
             if (bucket.isEmpty()) {
@@ -312,7 +317,16 @@ public final class RemoteEntityStore {
         public volatile float yRot;
         public volatile float xRotO;
         public volatile float xRot;
+        public volatile float yHeadRotO;
         public volatile float yHeadRot;
+
+        private double targetX;
+        private double targetY;
+        private double targetZ;
+        private float targetYRot;
+        private float targetXRot;
+        private float targetYHeadRot;
+        private int remainingSteps;
 
         /** {@code Pose#id()}：姿势没有直接的 setter 语义，按 id 存、由工厂翻译回枚举。 */
         public volatile int pose;
@@ -331,19 +345,45 @@ public final class RemoteEntityStore {
             this.entity = entity;
         }
 
-        /** 把旧值挪进 {@code *O} 字段再写新值：插值起点/终点必须严格相邻，顺序反了就没有插值。 */
+        /** 设置网络目标值；当前值和 {@code *O} 由每客户端 tick 维护。 */
         void shiftTo(double nx, double ny, double nz, float nyRot, float nxRot, float nyHeadRot) {
+            this.targetX = nx;
+            this.targetY = ny;
+            this.targetZ = nz;
+            this.targetYRot = nyRot;
+            this.targetXRot = nxRot;
+            this.targetYHeadRot = nyHeadRot;
+            this.remainingSteps = 2;
+        }
+
+        void initializeMotion(double px, double py, double pz, float yaw, float pitch, float headYaw) {
+            this.xo = this.x = this.targetX = px;
+            this.yo = this.y = this.targetY = py;
+            this.zo = this.z = this.targetZ = pz;
+            this.yRotO = this.yRot = this.targetYRot = yaw;
+            this.xRotO = this.xRot = this.targetXRot = pitch;
+            this.yHeadRotO = this.yHeadRot = this.targetYHeadRot = headYaw;
+            this.remainingSteps = 0;
+        }
+
+        void step() {
+            if (remainingSteps <= 0) {
+                return;
+            }
+            int steps = remainingSteps;
             this.xo = this.x;
             this.yo = this.y;
             this.zo = this.z;
             this.yRotO = this.yRot;
             this.xRotO = this.xRot;
-            this.x = nx;
-            this.y = ny;
-            this.z = nz;
-            this.yRot = nyRot;
-            this.xRot = nxRot;
-            this.yHeadRot = nyHeadRot;
+            this.yHeadRotO = this.yHeadRot;
+            this.x = RemoteEntitySyncPolicy.advanceValue(this.x, targetX, steps);
+            this.y = RemoteEntitySyncPolicy.advanceValue(this.y, targetY, steps);
+            this.z = RemoteEntitySyncPolicy.advanceValue(this.z, targetZ, steps);
+            this.yRot = RemoteEntitySyncPolicy.advanceAngle(this.yRot, targetYRot, steps);
+            this.xRot = RemoteEntitySyncPolicy.advanceAngle(this.xRot, targetXRot, steps);
+            this.yHeadRot = RemoteEntitySyncPolicy.advanceAngle(this.yHeadRot, targetYHeadRot, steps);
+            this.remainingSteps--;
         }
 
         /**
@@ -368,6 +408,7 @@ public final class RemoteEntityStore {
             entity.yRotO = yRotO;
             entity.xRotO = xRotO;
             if (entity instanceof LivingEntity living) {
+                living.yHeadRotO = yHeadRotO;
                 // 身体朝向没有单独的同步字段：用 yaw 兜底，否则身体永远朝一个方向、只有头在转。
                 living.yBodyRot = yRot;
                 living.yBodyRotO = yRotO;
@@ -398,6 +439,10 @@ public final class RemoteEntityStore {
 
         public float yHeadRot() {
             return yHeadRot;
+        }
+
+        public float lerpYHeadRot(float pt) {
+            return RemoteEntitySyncPolicy.lerpAngle(yHeadRotO, yHeadRot, pt);
         }
     }
 }

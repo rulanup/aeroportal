@@ -160,7 +160,7 @@ public class RemoteEntityStreamGameTest {
     private static final int REMOVE_DEADLINE_TICKS = 40;
 
     /** 心跳窗口（tick）。{@code HEARTBEAT_INTERVAL_TICKS=40} 时窗口内应至少两次。 */
-    private static final int HEARTBEAT_WINDOW_TICKS = 80;
+    private static final int HEARTBEAT_WINDOW_TICKS = 120;
 
     /** 坐标断言容差（格）：任务要求 < 0.01。 */
     private static final double COORD_EPSILON = 0.01;
@@ -336,6 +336,10 @@ public class RemoteEntityStreamGameTest {
                             + "若为 0：说明只在变化时发包，客户端 RemoteEntityStore 会在 100 tick 后"
                             + "清掉这个镜像 —— 门里的人会凭空消失，且不会自愈（服务端不会补发 spawn）。"
                             + "诊断：" + rig.diagnose());
+            int resyncSpawns = rig.spawnCount(observed.getId());
+            check(resyncSpawns >= 1,
+                    "静止实体在 " + HEARTBEAT_WINDOW_TICKS + " tick 自愈窗口内没有收到周期性完整 spawn（期望 ≥ 1），"
+                            + "客户端若因暂停/切屏/丢包丢失镜像就无法恢复。诊断：" + rig.diagnose());
             rig.close();
             helper.succeed();
         });
@@ -661,6 +665,18 @@ public class RemoteEntityStreamGameTest {
                 }
             }
             return null;
+        }
+
+        private int spawnCount(int entityId) {
+            int count = 0;
+            for (Packet<?> packet : observer.connection().packets()) {
+                if (packet instanceof ClientboundCustomPayloadPacket custom
+                        && custom.payload() instanceof RemoteEntitySpawnPayload spawn
+                        && spawn.entityId() == entityId) {
+                    count++;
+                }
+            }
+            return count;
         }
 
         private int updateCount(int entityId) {

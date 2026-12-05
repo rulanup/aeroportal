@@ -98,6 +98,9 @@ public final class RemoteEntityStreamer {
     /** 静止实体的心跳间隔（tick）。必须显著小于客户端 RemoteEntityStore 的过期阈值。 */
     static final int HEARTBEAT_INTERVAL_TICKS = 40;
 
+    /** Complete spawn snapshots periodically repair a lost client mirror or an update received for an unknown id. */
+    static final int RESPAWN_INTERVAL_TICKS = 80;
+
     /** 位置变化阈值（平方）：0.02 格。 */
     static final double POSITION_EPSILON_SQR = 0.02 * 0.02;
 
@@ -151,7 +154,7 @@ public final class RemoteEntityStreamer {
     private record Snapshot(UUID uuid, double x, double y, double z,
                             float yRot, float xRot, float yHeadRot,
                             int pose, byte flags, byte livingFlags, float health,
-                            int equipmentHash, long lastSentTick) {
+                            int equipmentHash, long lastSentTick, long lastSpawnTick) {
     }
 
     /**
@@ -285,7 +288,7 @@ public final class RemoteEntityStreamer {
                             entity.getX(), entity.getY(), entity.getZ(),
                             entity.getYRot(), entity.getXRot(), entity.getYHeadRot(),
                             pose, flags, livingFlags, health, equipment(entity)));
-                    entries.put(entityId, snapshot(entity, pose, flags, livingFlags, health, equipmentHash, now));
+                    entries.put(entityId, snapshot(entity, pose, flags, livingFlags, health, equipmentHash, now, now));
                     spawned++;
                     continue;
                 }
@@ -306,6 +309,20 @@ public final class RemoteEntityStreamer {
                 // 若这里只在"变化时"发包，一个站着不动的玩家 5 秒后就会从门里消失——
                 // 而且不会自愈，因为服务端认为"已经发过了"、不会重发 spawn。
                 // 40 tick 远小于 100，留足两次丢包余量。
+                if (now - previous.lastSpawnTick() >= RESPAWN_INTERVAL_TICKS) {
+                    if (budget <= 0) {
+                        continue;
+                    }
+                    budget--;
+                    PacketDistributor.sendToPlayer(subscription.player(), new RemoteEntitySpawnPayload(
+                            dimension, entityId, entity.getUUID(), name(entity), typeId,
+                            entity.getX(), entity.getY(), entity.getZ(),
+                            entity.getYRot(), entity.getXRot(), entity.getYHeadRot(),
+                            pose, flags, livingFlags, health, equipment(entity)));
+                    entries.put(entityId, snapshot(entity, pose, flags, livingFlags, health, equipmentHash, now, now));
+                    spawned++;
+                    continue;
+                }
                 boolean heartbeat = now - previous.lastSentTick() >= HEARTBEAT_INTERVAL_TICKS;
                 if (!critical && !moved && !heartbeat) {
                     continue;
@@ -318,7 +335,8 @@ public final class RemoteEntityStreamer {
                         dimension, entityId, entity.getX(), entity.getY(), entity.getZ(),
                         entity.getYRot(), entity.getXRot(), entity.getYHeadRot(),
                         pose, flags, livingFlags, health));
-                entries.put(entityId, snapshot(entity, pose, flags, livingFlags, health, equipmentHash, now));
+                entries.put(entityId, snapshot(entity, pose, flags, livingFlags, health, equipmentHash, now,
+                        previous.lastSpawnTick()));
                 updated++;
             }
             if (!entries.isEmpty()) {
@@ -514,10 +532,10 @@ public final class RemoteEntityStreamer {
     }
 
     private static Snapshot snapshot(Entity entity, int pose, byte flags, byte livingFlags, float health,
-                                     int equipmentHash, long tick) {
+                                     int equipmentHash, long tick, long lastSpawnTick) {
         return new Snapshot(entity.getUUID(), entity.getX(), entity.getY(), entity.getZ(),
                 entity.getYRot(), entity.getXRot(), entity.getYHeadRot(),
-                pose, flags, livingFlags, health, equipmentHash, tick);
+                pose, flags, livingFlags, health, equipmentHash, tick, lastSpawnTick);
     }
 
     /**
