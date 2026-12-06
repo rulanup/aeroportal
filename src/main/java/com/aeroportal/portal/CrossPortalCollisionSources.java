@@ -1,6 +1,7 @@
 package com.aeroportal.portal;
 
 import com.aeroportal.AeroPortals;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -33,12 +34,24 @@ public final class CrossPortalCollisionSources {
         }
     }
 
-    public static List<PortalLink> links(boolean clientSide) {
+    /**
+     * 热路径用：返回<b>实时视图，不做拷贝</b>。
+     *
+     * <p>碰撞查询在每个实体每次 {@code Entity#collide} 都会调它；原先的
+     * {@code List.copyOf(manager.all())} 会在这里每帧分配一个新列表，是纯浪费。
+     * 服务端与客户端都在各自的主线程上读写门表，遍历期间不会被并发改动。
+     */
+    public static Collection<PortalLink> linkView(boolean clientSide) {
         if (clientSide) {
             return clientLinks.get();
         }
         PortalLinkManager manager = AeroPortals.links();
-        return manager == null ? List.of() : List.copyOf(manager.all());
+        return manager == null ? List.of() : manager.all();
+    }
+
+    /** 需要快照的调用方（诊断、测试）用这个：拷贝一份，避免遍历期间被改动。 */
+    public static List<PortalLink> links(boolean clientSide) {
+        return List.copyOf(linkView(clientSide));
     }
 
     public static PortalFrameProvider provider(boolean clientSide) {

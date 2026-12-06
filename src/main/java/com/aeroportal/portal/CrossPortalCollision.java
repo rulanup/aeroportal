@@ -42,7 +42,14 @@ public final class CrossPortalCollision {
     public static final int MAX_SHAPES = 256;
 
     private static final double MIN_EXTENT = 1.0e-4;
-    private static final double MIN_APPROACH = 1.0e-9;
+
+    /**
+     * 判定"朝门面运动"的最小法向速度（格/tick）。
+     *
+     * <p>必须与粗筛用同一个常量：粗筛放行、{@link #isApproaching} 又否掉，等于白做一次几何解析；
+     * 反过来则会让纯噪声级别的抖动触发采样。1e-6 远低于任何真实移动（玩家约 0.1~0.3 格/tick）。
+     */
+    public static final double MIN_APPROACH_SPEED = 1.0e-6;
 
     /** 取某个方块位置上的碰撞箱；由调用方决定用哪个 Level / 视图。 */
     @FunctionalInterface
@@ -87,7 +94,7 @@ public final class CrossPortalCollision {
         if (src == null || movement == null) {
             return false;
         }
-        return movement.dot(src.normal()) < -MIN_APPROACH;
+        return movement.dot(src.normal()) < -MIN_APPROACH_SPEED;
     }
 
     /** 实体是否处在"门前触发带"内：平面附近 + 孔径矩形有重叠。 */
