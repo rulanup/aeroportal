@@ -67,15 +67,13 @@ class ObsidianFrameScannerTest {
     }
 
     /**
-     * 地板门的门面必须落在黑曜石层的<b>可行走顶面</b>，而不是层中心。
+     * 地板门面必须与竖直门一样落在 1 格厚门框的<b>正中心</b>（nCoord + 0.5）。
      *
-     * <p>实机证据（2026-12-06 10:59 latest.log + 存档 aeroportal_links.dat）：
-     * 地板门 origin.y=-59.5（层中心），黑曜石环占 y=-60..-59、顶面 -59.0，
-     * 玩家存档脚位 y=-59.0 且 OnGround=true —— 511 个 v3_sample 的 signedDistance
-     * 恒为 +0.5、crossing 恒为 false，脚永远到不了平面，因此一次都没触发。
+     * <p>把水平门抬到方块顶面（nCoord + 1）会破坏对称性：竖直门在门框中心、水平门浮在顶边，
+     * 且玩家身体尚未落入门框凹槽时就提前触发穿越，碰撞箱卡住洞口边沿并引发双端位移纠偏强传。
      */
     @Test
-    void horizontalFloorFramePlacesPlaneOnTheWalkableTopFace() {
+    void horizontalFloorFrameKeepsPlaneAtFrameCenter() {
         Set<BlockPos> obsidian = horizontalFrame(1, 2, 1, 3, 60);
         Optional<ObsidianFrameScanner.FrameMatch> result = ObsidianFrameScanner.scan(
                 classifier(obsidian, Set.of()), OVERWORLD,
@@ -84,17 +82,17 @@ class ObsidianFrameScannerTest {
 
         assertTrue(result.isPresent(), "应识别水平闭合黑曜石门框");
         PortalDoorGeometry door = result.get().door();
-        assertEquals(61.0, door.origin().y, 1e-9,
-                "地板门平面必须贴齐黑曜石层顶面（nCoord+1），不能停在层中心");
+        assertEquals(60.5, door.origin().y, 1e-9,
+                "地板门平面必须停在黑曜石层正中心（nCoord+0.5），与竖直门一致");
         Vector3d floorNormal = new Vector3d(door.axisW()).cross(door.axisH()).normalize();
         assertEquals(1.0, floorNormal.y, 1e-9);
         assertEquals(0.0, floorNormal.x, 1e-9);
         assertEquals(0.0, floorNormal.z, 1e-9);
     }
 
-    /** 天花板门：玩家从下方接近，平面必须贴齐该层底面（nCoord），法向朝下。 */
+    /** 天花板门：同样停在门框中心（nCoord+0.5），只是法向朝下。 */
     @Test
-    void horizontalCeilingFramePlacesPlaneOnTheApproachFaceBelowTheLayer() {
+    void horizontalCeilingFrameAlsoKeepsPlaneAtFrameCenter() {
         Set<BlockPos> obsidian = horizontalFrame(1, 2, 1, 3, 60);
         Optional<ObsidianFrameScanner.FrameMatch> result = ObsidianFrameScanner.scan(
                 classifier(obsidian, Set.of()), OVERWORLD,
@@ -103,8 +101,8 @@ class ObsidianFrameScannerTest {
 
         assertTrue(result.isPresent(), "应识别水平闭合黑曜石门框（自下方）");
         PortalDoorGeometry door = result.get().door();
-        assertEquals(60.0, door.origin().y, 1e-9,
-                "天花板门平面必须贴齐该层底面（nCoord）");
+        assertEquals(60.5, door.origin().y, 1e-9,
+                "天花板门平面同样必须停在门框中心（nCoord+0.5）");
         Vector3d ceilingNormal = new Vector3d(door.axisW()).cross(door.axisH()).normalize();
         assertEquals(-1.0, ceilingNormal.y, 1e-9, "天花板门法向必须朝向玩家所在的下方");
         assertEquals(0.0, ceilingNormal.x, 1e-9);
@@ -185,8 +183,8 @@ class ObsidianFrameScannerTest {
         PortalDoorGeometry door = result.get().door();
         assertEquals(2.0, door.width(), 1e-9);
         assertEquals(2.0, door.height(), 1e-9);
-        // 地板门的可行走面是该层顶面 y = 61.0（层中心 60.5 会把门面埋进方块里半格）
-        assertEquals(61.0, door.origin().y, 1e-9);
+        // 平面严格居中在黑曜石中心 y = 60.5（水平门与竖直门同一不变量）
+        assertEquals(60.5, door.origin().y, 1e-9);
         Vector3d normal = new Vector3d(door.axisW()).cross(door.axisH()).normalize();
         assertEquals(1.0, normal.y, 1e-9);
     }

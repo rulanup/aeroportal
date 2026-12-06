@@ -302,21 +302,14 @@ public final class ObsidianFrameScanner {
                                                             Vector3d playerPos) {
         double width = (double) (maxU - minU + 1);
         double height = (double) (maxV - minV + 1);
-        // 竖直墙门：门面落在 1 格厚门框的正中心（nCoord + 0.5），两侧各占 [-0.5, +0.5]，
-        // 与正反双面自适应渲染配合。
+        // 门面严格落在 1 格厚黑曜石门框正中心平面（nCoord + 0.5），竖直门与水平门一致：
+        // 双端几何、视觉渲染平面与门框必须完全居中，否则水平门会浮在顶边、竖直门却在中心，
+        // 两条穿门链路拿到的平面语义就不一样了。
         //
-        // 水平门（法向竖直）：中心面会把门面埋进方块层内部半格。地板门的可行走面是
-        // 该层<b>顶面</b>（nCoord + 1），天花板门的接近面是<b>底面</b>（nCoord）——
-        // 用中心面时玩家站在地板上脚位恒比平面高 0.5 格，永远够不到平面。
-        // 实机证据（2026-12-06 10:59）：门面 -59.5、黑曜石层顶面 -59.0、玩家脚位 -59.0，
-        // 511 个采样 signedDistance 恒为 +0.5、crossing 恒为 false。
-        double planeCoord;
-        if (normalAxis == Direction.Axis.Y) {
-            boolean upperFace = playerPos == null || playerPos.y >= nCoord + 0.5;
-            planeCoord = upperFace ? nCoord + 1.0 : nCoord;
-        } else {
-            planeCoord = nCoord + 0.5;
-        }
+        // 水平门靠"脚位轨迹扫掠"跨过这个中心面（玩家站在门框沿上时脚位 = 平面 + 0.5，
+        // 迈入开口后跌到 平面 - 0.5），而不是把平面抬到方块顶面——抬到顶面会让玩家在
+        // 身体尚未落入门框凹槽时就被判定穿越，碰撞箱卡住洞口边沿并触发双端位移纠偏强传。
+        double planeCoord = nCoord + 0.5;
 
         Vector3d origin;
         Vector3d axisW;

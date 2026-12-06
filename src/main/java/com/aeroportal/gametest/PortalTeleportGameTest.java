@@ -945,14 +945,14 @@ public class PortalTeleportGameTest {
     }
 
     /**
-     * 复现实机几何：地板门面贴齐可行走面，玩家先站在平面上（d0 == 0），再迈入开口（d1 < 0）。
+     * 复现实机几何：地板门面停在门框中心（nCoord+0.5），玩家先站在门框沿上（脚位 = 平面 + 0.5），
+     * 再落入门框凹槽（脚位 = 平面 - 0.5），必须在中点穿越且不发生二次强拉回弹。
      *
-     * <p>实机（2026-12-06 10:59）门面 -59.5 埋在黑曜石层中心，玩家脚位恒为 -59.0、
-     * signedDistance 恒为 +0.5，511 个采样 crossing 全为 false。修好平面后，
-     * "站在门口迈进去"这一帧必须产生 crossing 并走完真实 ServerPlayer 的 V3 准入。
+     * <p>门面若被抬到方块顶面，玩家身体还没落进凹槽就会触发，碰撞箱卡住洞口边沿并引发双端纠偏强传；
+     * 这里断言"居中平面 + 脚位轨迹"这条路径才是无缝的。
      */
     @GameTest(template = "portal_platform", timeoutTicks = 120, batch = "floorsurfacev3")
-    public static void testServerPlayerSteppingFromTheWalkableFloorPlaneCrosses(GameTestHelper helper) {
+    public static void testServerPlayerFallsThroughCenteredFloorPlaneSeamlessly(GameTestHelper helper) {
         PredictionFixture fixture = predictionFixture(helper, .3, 10.0, 128.0, 0.0);
         PortalLink floorLink = null;
         try {
@@ -968,17 +968,19 @@ public class PortalTeleportGameTest {
             PortalGeometry src = floorLink.a().resolve(fixture.links().frameProvider());
             PortalGeometry dst = floorLink.b().resolve(fixture.links().frameProvider());
 
-            Vector3d onPlane = new Vector3d(player.getX(), planeY, player.getZ());
+            // 站在门框沿上时脚位比中心平面高 0.5；落入门框凹槽后低 0.5。
+            Vector3d onPlane = new Vector3d(player.getX(), planeY + 0.5, player.getZ());
             Vector3d belowPlane = new Vector3d(player.getX(), planeY - 0.5, player.getZ());
-            helper.assertTrue(Math.abs(src.signedDistance(onPlane)) < 1.0e-9,
-                    "fixture plane must be flush with the walkable surface: " + src.signedDistance(onPlane));
+            helper.assertTrue(Math.abs(src.signedDistance(onPlane) - 0.5) < 1.0e-9,
+                    "standing on the frame rim must be half a block above the centered plane: "
+                            + src.signedDistance(onPlane));
 
             var crossing = PortalCrossingDetector.detectEyeApertureCrossing(src, src, onPlane, belowPlane,
                     player.getEyeHeight(), player.getBbWidth(), player.getBbHeight()).orElseThrow(
                     () -> new net.minecraft.gametest.framework.GameTestAssertException(
                             "standing on the walkable plane then stepping in must cross"));
-            helper.assertTrue(Math.abs(crossing.t() - 1.0) < 1.0e-9,
-                    "contact crossing must resolve at the current sample: t=" + crossing.t());
+            helper.assertTrue(Math.abs(crossing.t() - 0.5) < 1.0e-6,
+                    "the crossing must resolve halfway between rim and pit floor: t=" + crossing.t());
 
             player.setNoGravity(true);
             player.setPos(belowPlane.x, belowPlane.y, belowPlane.z);
@@ -1000,7 +1002,9 @@ public class PortalTeleportGameTest {
                     base.partialTick(), base.intersectionLocal(), claimedExit, false);
             PortalPredictionResultPayload result = submitSweep(floorFixture, request);
             helper.assertTrue(result.status() == PortalPredictionResultPayload.Status.ACCEPTED,
-                    "server rejected a crossing that started on the walkable floor plane: " + result.reason());
+                    "server rejected a crossing that fell through the centered floor plane: " + result.reason());
+            helper.assertTrue(fixture.connection().positionResets() == 0,
+                    "seamless floor crossing must not emit a forced vanilla reposition");
             helper.assertTrue(player.getX() > sourceOrigin.x + 16.0,
                     "accepted crossing did not reach the paired wall gate: " + player.position());
             helper.succeed();
