@@ -22,6 +22,13 @@ public final class ClientPortalCache {
     private static final List<PortalLink> SYNCED = new CopyOnWriteArrayList<>();
     private static final List<PortalLink> LOCAL = new CopyOnWriteArrayList<>();
 
+    static {
+        // 客户端跨门碰撞投影的门来源。放在这里而不是启动事件里：这个类的静态初始化本来
+        // 就发生在首次同步/首次渲染之前，登记早于任何一次 Entity#collide。
+        com.aeroportal.portal.CrossPortalCollisionSources.setClient(ClientPortalCache::links,
+                com.aeroportal.portal.CrossPortalCollisionSources.IDENTITY);
+    }
+
     private ClientPortalCache() {
     }
 
