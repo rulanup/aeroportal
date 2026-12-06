@@ -944,6 +944,72 @@ public class PortalTeleportGameTest {
         }
     }
 
+    /**
+     * 复现实机几何：地板门面贴齐可行走面，玩家先站在平面上（d0 == 0），再迈入开口（d1 < 0）。
+     *
+     * <p>实机（2026-12-06 10:59）门面 -59.5 埋在黑曜石层中心，玩家脚位恒为 -59.0、
+     * signedDistance 恒为 +0.5，511 个采样 crossing 全为 false。修好平面后，
+     * "站在门口迈进去"这一帧必须产生 crossing 并走完真实 ServerPlayer 的 V3 准入。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 120, batch = "floorsurfacev3")
+    public static void testServerPlayerSteppingFromTheWalkableFloorPlaneCrosses(GameTestHelper helper) {
+        PredictionFixture fixture = predictionFixture(helper, .3, 10.0, 128.0, 0.0);
+        PortalLink floorLink = null;
+        try {
+            ServerPlayer player = fixture.player();
+            ServerLevel level = player.serverLevel();
+            double planeY = player.getY();
+            Vector3d sourceOrigin = new Vector3d(player.getX() - 1.0, planeY, player.getZ() + 1.58);
+            Vector3d wallOrigin = new Vector3d(player.getX() + 33.0, planeY + 20.0, player.getZ() + 40.0);
+            floorLink = fixture.links().create(
+                    PortalEndpoint.world(sourceOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2.0, 3.0),
+                    PortalEndpoint.world(wallOrigin, new Vector3d(-1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0),
+                    level.dimension(), level.dimension());
+            PortalGeometry src = floorLink.a().resolve(fixture.links().frameProvider());
+            PortalGeometry dst = floorLink.b().resolve(fixture.links().frameProvider());
+
+            Vector3d onPlane = new Vector3d(player.getX(), planeY, player.getZ());
+            Vector3d belowPlane = new Vector3d(player.getX(), planeY - 0.5, player.getZ());
+            helper.assertTrue(Math.abs(src.signedDistance(onPlane)) < 1.0e-9,
+                    "fixture plane must be flush with the walkable surface: " + src.signedDistance(onPlane));
+
+            var crossing = PortalCrossingDetector.detectEyeApertureCrossing(src, src, onPlane, belowPlane,
+                    player.getEyeHeight(), player.getBbWidth(), player.getBbHeight()).orElseThrow(
+                    () -> new net.minecraft.gametest.framework.GameTestAssertException(
+                            "standing on the walkable plane then stepping in must cross"));
+            helper.assertTrue(Math.abs(crossing.t() - 1.0) < 1.0e-9,
+                    "contact crossing must resolve at the current sample: t=" + crossing.t());
+
+            player.setNoGravity(true);
+            player.setPos(belowPlane.x, belowPlane.y, belowPlane.z);
+            player.xo = onPlane.x; player.yo = onPlane.y; player.zo = onPlane.z;
+            player.xOld = onPlane.x; player.yOld = onPlane.y; player.zOld = onPlane.z;
+            fixture.listener().resetPosition();
+
+            Vector3d mappedCurrent = PortalTransform.mapPlayerFeetViaEye(src, dst, belowPlane, player.getEyeHeight());
+            Vector3d claimedExit = PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst, mappedCurrent,
+                    player.getBbWidth(), player.getBbHeight(),
+                    PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE).orElse(mappedCurrent);
+
+            PredictionFixture floorFixture = new PredictionFixture(fixture.links(), floorLink, player,
+                    fixture.connection(), fixture.listener(), fixture.channel(), onPlane);
+            PortalPredictSweepPayload base = prepareSweep(floorFixture, 1L, onPlane, belowPlane, new Vector3d(), false);
+            PortalPredictSweepPayload request = new PortalPredictSweepPayload(base.sequence(), base.linkId(),
+                    base.sideA(), base.dimension(), base.previousTime(), base.currentTime(), base.previousFeet(),
+                    base.currentFeet(), base.mappingFeet(), base.renderPreviousFeet(), base.entityPreviousFeet(),
+                    base.partialTick(), base.intersectionLocal(), claimedExit, false);
+            PortalPredictionResultPayload result = submitSweep(floorFixture, request);
+            helper.assertTrue(result.status() == PortalPredictionResultPayload.Status.ACCEPTED,
+                    "server rejected a crossing that started on the walkable floor plane: " + result.reason());
+            helper.assertTrue(player.getX() > sourceOrigin.x + 16.0,
+                    "accepted crossing did not reach the paired wall gate: " + player.position());
+            helper.succeed();
+        } finally {
+            if (floorLink != null) fixture.links().remove(floorLink.id());
+            fixture.close();
+        }
+    }
+
     @GameTest(template = "portal_platform", timeoutTicks = 100)
     public static void testDetectedBelowSillFullBoxIsRejected(GameTestHelper helper) {
         PredictionFixture fixture = predictionFixture(helper, 0.2);

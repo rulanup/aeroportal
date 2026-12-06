@@ -66,6 +66,36 @@ class PortalCrossingDetectorTest {
         assertEquals(0.0, hit.get().local().z, 1e-9, "交点的局部 d 必须落在门平面上");
     }
 
+    /**
+     * 贴面门面（平面 = 可行走面）上"踩在平面上再跌下去"必须触发。
+     *
+     * <p>实机：平面若贴齐地板顶面，玩家站立时 d0 == 0；迈入开口后 d1 < 0。
+     * 旧判据要求 d0 > eps 才走轨迹分支，而 d0 == 0 又落入"上一 tick 已在孔径内"的
+     * 幂等分支直接 return empty —— 于是"站在门口迈进去"永远不触发，表现为掉进坑底不传送。
+     */
+    @Test
+    void horizontalDoorTriggersWhenFeetSinkFromContactOnTheWalkablePlane() {
+        PortalGeometry floor = new PortalGeometry(new Vector3d(0, -59.0, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2, 3);
+        Vector3d standingOnPlane = new Vector3d(1, -59.0, -1);
+        Vector3d insideOpeningBelow = new Vector3d(1, -59.5, -1);
+
+        var hit = PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                standingOnPlane, insideOpeningBelow, 1.62, 0.6, 1.8).orElseThrow(
+                () -> new AssertionError("standing on the plane then sinking must trigger a horizontal crossing"));
+        assertEquals(1.0, hit.t(), 1e-9);
+        assertEquals(-59.0, hit.point().y, 1e-9);
+    }
+
+    @Test
+    void standingStillOnTheWalkablePlaneDoesNotRetrigger() {
+        PortalGeometry floor = new PortalGeometry(new Vector3d(0, -59.0, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2, 3);
+        Vector3d standing = new Vector3d(1, -59.0, -1);
+        assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                standing, standing, 1.62, 0.6, 1.8).isEmpty(), "站着不动不得每 tick 重触发");
+    }
+
     @Test
     void horizontalDoorDoesNotFallBackToEyePlaneWhenFeetRemainBelowThePlane() {
         PortalGeometry floor = new PortalGeometry(new Vector3d(0, -59.5, 0),

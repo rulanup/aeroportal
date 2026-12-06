@@ -302,9 +302,21 @@ public final class ObsidianFrameScanner {
                                                             Vector3d playerPos) {
         double width = (double) (maxU - minU + 1);
         double height = (double) (maxV - minV + 1);
-        // 门面严格落在 1 格厚黑曜石门框正中心平面（nCoord + 0.5），与正反双面自适应渲染配合：
-        // 两侧门框各占 [-0.5, +0.5]，不再偏置到整数方块边界。
-        double planeCoord = nCoord + 0.5;
+        // 竖直墙门：门面落在 1 格厚门框的正中心（nCoord + 0.5），两侧各占 [-0.5, +0.5]，
+        // 与正反双面自适应渲染配合。
+        //
+        // 水平门（法向竖直）：中心面会把门面埋进方块层内部半格。地板门的可行走面是
+        // 该层<b>顶面</b>（nCoord + 1），天花板门的接近面是<b>底面</b>（nCoord）——
+        // 用中心面时玩家站在地板上脚位恒比平面高 0.5 格，永远够不到平面。
+        // 实机证据（2026-12-06 10:59）：门面 -59.5、黑曜石层顶面 -59.0、玩家脚位 -59.0，
+        // 511 个采样 signedDistance 恒为 +0.5、crossing 恒为 false。
+        double planeCoord;
+        if (normalAxis == Direction.Axis.Y) {
+            boolean upperFace = playerPos == null || playerPos.y >= nCoord + 0.5;
+            planeCoord = upperFace ? nCoord + 1.0 : nCoord;
+        } else {
+            planeCoord = nCoord + 0.5;
+        }
 
         Vector3d origin;
         Vector3d axisW;

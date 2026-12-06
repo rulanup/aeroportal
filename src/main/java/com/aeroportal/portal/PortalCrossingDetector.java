@@ -454,6 +454,12 @@ public final class PortalCrossingDetector {
                 && Math.abs(d0) > HORIZONTAL_CONTACT_EPSILON) {
             // 从任意一侧停在/踩到平面上。
             t = 1.0;
+        } else if (d0 >= -HORIZONTAL_CONTACT_EPSILON && d1 < -HORIZONTAL_CONTACT_EPSILON) {
+            // 门面贴齐可行走面时，玩家站立就是 d0 == 0；迈入开口后 d1 < 0。
+            // 旧判据把这种情况交给下面的"已在孔径内"幂等分支而直接 return，
+            // 于是"站在门口迈进去"永远不触发——实机表现为掉进坑底不传送。
+            // 只有向下（进入门内）才补这一条：向上（站在门上起跳）不得触发反向传送。
+            t = 1.0;
         } else if (Math.abs(d0) <= HORIZONTAL_CONTACT_EPSILON) {
             // 上一 tick 就压在平面上（平地嵌门）：只能靠"横向走进孔径"进入，
             // 且上一 tick 必须还在孔径外，否则站着不动会每 tick 重触发。
