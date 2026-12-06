@@ -29,6 +29,7 @@ public final class AeroPortalsConfig {
     public static final ModConfigSpec.BooleanValue PORTAL_FACE_PARTICLES;
     public static final ModConfigSpec.BooleanValue DEBUG_RENDER_LOG;
     public static final ModConfigSpec.BooleanValue PLAY_TELEPORT_SOUND;
+    public static final ModConfigSpec.BooleanValue ENABLE_CAMERA_ROLL;
 
     static {
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
@@ -87,6 +88,11 @@ public final class AeroPortalsConfig {
                         "默认 false：无缝传送门要的是无感空间穿越，过门时响一声原版传送音效会直接破坏沉浸感。",
                         "粒子反馈不受本开关影响（它只在传送那一 tick 闪一次，是「过门成功了」的视觉确认）。")
                 .define("playTeleportSound", false);
+        ENABLE_CAMERA_ROLL = builder
+                .comment("Immersive-Portals-style camera roll when crossing a portal.",
+                        "读取方（归属）：客户端 ClientPortalCameraRollEvents —— 穿门时注入横滚并在 0.4 秒内指数回正。",
+                        "服务端零引用；关闭后完全不加 roll，位置与命中不受影响。")
+                .define("enableCameraRoll", true);
         builder.pop();
         SPEC = builder.build();
     }

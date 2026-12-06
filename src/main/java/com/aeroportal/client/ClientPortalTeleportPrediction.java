@@ -359,7 +359,8 @@ public final class ClientPortalTeleportPrediction {
         if(snappedCrossFeet.isEmpty())return false;
 
         var delta = player.getDeltaMovement();
-        Vector3d velocity = PortalTransform.mapRelativeVelocity(src, dst,
+        // 混合门对必须用阻尼版本（与服务端同口径），否则下落速度会 1:1 变成竖门水平高速。
+        Vector3d velocity = PortalTransform.mapRelativeVelocityForCrossing(src, dst,
                 new Vector3d(delta.x, delta.y, delta.z));
         double exitSign = PortalTransform.exitSignForCrossing(src, dst, feet, velocity);
         Vector3d eyeMappedFeet = PortalTransform.mapPlayerFeetViaEye(src,dst,feet,player.getEyeHeight());
@@ -370,7 +371,8 @@ public final class ClientPortalTeleportPrediction {
                 snappedMappedFeet.get().x,snappedMappedFeet.get().y,snappedMappedFeet.get().z));
         Optional<Vector3d> placed=destinationLoaded
                 ? PortalExitPlacement.resolveCrossing(src,dst,snappedMappedFeet.get(),exitSign,
-                    player.getBbWidth(),player.getBbHeight(),point->Minecraft.getInstance().level.noCollision(player,
+                    player.getBbWidth(),player.getBbHeight(),Math.hypot(velocity.x,velocity.z),
+                    point->Minecraft.getInstance().level.noCollision(player,
                             player.getBoundingBox().move(point.x-feet.x,point.y-feet.y,point.z-feet.z)))
                 : Optional.of(new Vector3d(snappedMappedFeet.get()));
         if(placed.isEmpty())return false;

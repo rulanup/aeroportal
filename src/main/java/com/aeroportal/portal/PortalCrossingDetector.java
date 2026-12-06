@@ -79,6 +79,19 @@ public final class PortalCrossingDetector {
      */
     public static final double HORIZONTAL_CONTACT_EPSILON = 1.0e-4;
 
+    /**
+     * 水平门"人正贴在门面上"的容差（格）。
+     *
+     * <p>为什么需要它、又为什么必须比 {@link #HORIZONTAL_CONTACT_EPSILON} 宽两个数量级：
+     * 上一扇门把玩家抛到下方门面上之后，玩家是<b>静止贴面</b>的 —— 脚位被碰撞解算压在
+     * 门面附近的 {@code d ≈ 0} 上，但这个 {@code d} 是"贴住"而不是"精确落在平面上"：
+     * AABB 与方块面接触时的解算会把脚位留在零点两侧若干厘米处，再叠加 {@code toLocal}
+     * 的浮点误差。1e-4 只够判"精确落在平面上"，判不出"人贴着面"，于是冷却解除那一刻
+     * 拿不到任何可用的检测结果。0.08 格（8 厘米）远小于方块尺度，也小于玩家半宽 0.30 格，
+     * 不会把"站在门面旁边"误算成贴面。
+     */
+    private static final double RESTING_SURFACE_EPS = 0.08;
+
     private PortalCrossingDetector() {
     }
 
@@ -478,6 +491,63 @@ public final class PortalCrossingDetector {
         }
         return Optional.of(new Crossing(currentDoor.fromLocal(crossingLocal),
                 new Vector3d(crossingLocal), t));
+    }
+
+    /**
+     * 水平门的<b>静止贴面</b>补判：人已经贴在门面上、只是这一 tick 没有任何法向位移时，给上层一个落点。
+     *
+     * <p><b>为什么不能靠 {@link #detectHorizontalCrossing} 解决</b>：那里的 {@code |d0| <= eps} 分支
+     * 刻意做了幂等拒绝 —— 上一 tick 就压在平面上、且已经在孔径内，本 tick 一律 {@code return empty()}。
+     * 这条守卫<b>必须保留</b>：站立不动、或刚被传送进门里时，{@code d0} 与 {@code d1} 都贴着平面，
+     * 若去掉它，每一 tick 都会判出一次 crossing，冷却（10 tick）根本挡不住这种持续性重触发，
+     * 玩家会在门里被反复传送。守卫的代价是另一个场景漏判：玩家被上一扇门抛到<b>下方</b>门面上、
+     * 静止贴面（{@code d ≈ 0}）等冷却解除 —— 他既没有法向位移触发上面的扫掠分支，
+     * 又正好落在幂等分支的拒绝条件里，于是"冷却解除了却永远不传，必须跳一下才生效"。
+     *
+     * <p><b>本入口的定位：由服务端在"冷却/迟滞刚解除、且人正贴面"那一刻显式调用</b>，
+     * 而不是让 {@code detect*} 每 tick 自己判断。调用时机在上层手里，重复触发的责任也就留在上层：
+     * 本方法只回答"现在这个贴面姿势算不算站在门里"，不做任何时间维度的幂等。
+     *
+     * <p>判据（三条全满足才返回 crossing）：
+     * <ol>
+     *   <li>门是水平门（{@link #isHorizontalDoor}）。竖直墙门<b>不做</b>：竖直门的贴面本来就有
+     *       非零的 {@code d}（玩家中心距墙面半宽 0.3 格），走不到"永远判不出"的困境，
+     *       放宽到 0.08 反而会把"贴着墙面走动"误判成穿门；</li>
+     *   <li>{@code |door.signedDistance(feet)| <= }{@link #RESTING_SURFACE_EPS}；</li>
+     *   <li>脚位 AABB 与孔径有重叠（{@link #isLocalFeetOverAperture}，水平门按重叠判而非整只装入）。</li>
+     * </ol>
+     *
+     * <p>返回的 {@link Crossing}：{@code point} 是脚位在门面上的投影（局部 {@code z} 归零后
+     * {@code fromLocal} 回世界），{@code local} 与 {@code point} 同源，{@code t = 0.5}。
+     * {@code t} 取 0.5 而不是 0 或 1，是因为这次跨越没有 {@code prev -> curr} 线段可插值 ——
+     * 它描述的是"落在门面正中"，取端点值会让 {@link #feetAtCrossing} 的插值偏向某一 tick，
+     * 而 0.5 对退化线段（两端同点）是恒等的，不会引入偏移。
+     *
+     * <p>{@code eyeHeight} 只保留在签名里与 {@link #detectEyeApertureCrossing} 对齐：
+     * 水平门的孔径判据是<b>脚位锚定</b>的（眼在平面上方 eyeHeight 处，永远等不到符号变化），
+     * 这个参数不参与计算，也不做校验。
+     */
+    public static Optional<Crossing> detectRestingCrossing(PortalGeometry door, Vector3d feet,
+            double eyeHeight, double width, double height) {
+        Objects.requireNonNull(door, "door");
+        Objects.requireNonNull(feet, "feet");
+        // 竖直门不补：贴面本来就有非零 d，放宽容差只会把沿墙走动误判成穿门。
+        if (!isHorizontalDoor(door)) {
+            return Optional.empty();
+        }
+        if (!(Math.abs(door.signedDistance(feet)) <= RESTING_SURFACE_EPS)) {
+            return Optional.empty();
+        }
+        Vector3d local = door.toLocal(feet);
+        if (!Double.isFinite(local.z)) {
+            return Optional.empty();
+        }
+        // 投影到门面上：贴面容差内的 d 一律归零，落点才与真正穿面时（d == 0）完全一致。
+        local.z = 0.0;
+        if (!isLocalFeetOverAperture(door, local, width, height)) {
+            return Optional.empty();
+        }
+        return Optional.of(new Crossing(door.fromLocal(local), new Vector3d(local), 0.5));
     }
 
     /**

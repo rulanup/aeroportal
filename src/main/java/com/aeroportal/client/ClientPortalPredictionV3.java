@@ -192,7 +192,9 @@ final class ClientPortalPredictionV3 {
         Vector3d current=position(p),xo=new Vector3d(p.xo,p.yo,p.zo),xOld=new Vector3d(p.xOld,p.yOld,p.zOld);
         var mapped=PortalEndpointMapping.map(geometry(track.source(),old.source()),geometry(track.destination(),old.destination()),
                 src,dst,current,xo,xOld,alpha,p.getEyeHeight());
-        Vector3d velocity=PortalTransform.mapRelativeVelocity(src,dst,new Vector3d(p.getDeltaMovement().x,p.getDeltaMovement().y,p.getDeltaMovement().z));
+        // 与服务端同一套速度映射：混合门对（水平↔竖直）削掉 90° 旋转凭空造出的水平动能，
+        // 否则跳进地板门的下落速度会 1:1 变成竖门水平高速，人被当炮弹甩出去。
+        Vector3d velocity=PortalTransform.mapRelativeVelocityForCrossing(src,dst,new Vector3d(p.getDeltaMovement().x,p.getDeltaMovement().y,p.getDeltaMovement().z));
         double sign=PortalTransform.exitSignForCrossing(src,dst,current,velocity);
         // 超远门对的目标区块在客户端从未加载：净空无从判定，但门对几何由链接包完整携带，
         // 刚体映射本身就是服务端在净空成立时采用的落点。按它预测，把"能不能站"留给服务端裁决。
@@ -209,6 +211,7 @@ final class ClientPortalPredictionV3 {
         var exit=apertureCrossFeet.isPresent()&&mappedPlacementFeet.isPresent()
                 ? (exitChunkLoaded
                     ? PortalExitPlacement.resolveCrossing(src,dst,mappedPlacementFeet.get(),sign,p.getBbWidth(),p.getBbHeight(),
+                        Math.hypot(velocity.x,velocity.z),
                         point->mc.level.noCollision(p,p.getBoundingBox().move(point.x-current.x,point.y-current.y,point.z-current.z)))
                     : Optional.of(new Vector3d(mappedPlacementFeet.get())))
                 : Optional.<Vector3d>empty();
@@ -243,6 +246,14 @@ final class ClientPortalPredictionV3 {
                 "dimension",packet.dimension(),"sampleTimes",packet.previousTime(),packet.currentTime(),
                 "pose",now,"source",current,"intersection",hit.get().local(),"claim",exit.get(),
                 "xo",xo,"xOld",xOld,"partialTick",alpha,"clearance",collisionShift);
+        // 穿门侧倾：按「横向速度 vs 法向速度」的比例注入，0.4 秒指数回正；只影响相机，不碰位置与命中。
+        try {
+            double lateral = velocity.dot(dst.axisW());
+            double normal = Math.abs(velocity.dot(dst.normal()));
+            ClientPortalCameraRollEvents.beginFromCrossing(Math.abs(lateral), normal, lateral >= 0.0 ? 1.0 : -1.0);
+        } catch (RuntimeException ignored) {
+            // 侧倾是纯表现层：任何异常都不该打断预测链路。
+        }
         PortalTerrainBridge.begin(mc,src,dst,exit.get());
         // Send on the same frame/Pre-tick before any exit movement packet. TCP keeps each direction ordered.
         AeroPortalsNetwork.sendSweep(packet);

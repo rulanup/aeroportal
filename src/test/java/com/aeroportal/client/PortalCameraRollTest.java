@@ -12,6 +12,7 @@ import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -181,5 +182,158 @@ class PortalCameraRollTest {
                         PortalCameraOrientation.yawPitchFromForward(virtualRotation))),
                 0.0f, 1.0f, 0.0f);
         assertTrue(tilt > 10.0f, "斜门的虚拟相机应当明显带 roll，实测倾角只有 " + tilt + " 度");
+    }
+
+    // ------------------------------------------------------------------
+    // 穿门侧倾包络（PortalCameraRollController）
+    //
+    // 这个类是纯静态标量状态：用例之间会串味，所以每条用例开头都先 reset() 再 setEnabled(true)。
+    // 断言分两类——一类钉曲线形状（起点幅值 / 半程衰减 / 收尾时机），一类钉"越界与坏输入
+    // 永远不会变成歪掉的相机"，后者才是这个功能真正的风险面。
+    // ------------------------------------------------------------------
+
+    @Test
+    void rollStartsAtTheInjectedAngle() {
+        PortalCameraRollController.reset();
+        PortalCameraRollController.setEnabled(true);
+        long t0 = 1_000_000_000L;
+        float injected = (float) Math.toRadians(10.0);
+
+        PortalCameraRollController.begin(injected, t0);
+
+        float atStart = PortalCameraRollController.roll(t0);
+        assertEquals(injected, atStart, 1e-4f,
+                "包络起点必须等于注入角度，实测 " + atStart + " 弧度（期望 " + injected + "）");
+    }
+
+    @Test
+    void rollDecaysExponentiallyWithinTheWindow() {
+        PortalCameraRollController.reset();
+        PortalCameraRollController.setEnabled(true);
+        long t0 = 5_000_000_000L;
+        PortalCameraRollController.begin((float) Math.toRadians(10.0), t0);
+
+        // 半程 t = 0.5：幅值 = 起始 * exp(-DECAY_RATE * 0.5) = 10 * exp(-2.3) ≈ 1.0026 度
+        float half = PortalCameraRollController.roll(t0 + PortalCameraRollController.DURATION_NANOS / 2);
+        double expectedHalfDegrees = 10.0 * Math.exp(-2.3);
+        assertEquals(expectedHalfDegrees, Math.toDegrees(half), 0.01,
+                "半程必须落在指数衰减上（t=0.5 时为起始的 e^-2.3 ≈ 10%），实测 "
+                        + Math.toDegrees(half) + " 度");
+
+        // 同一时刻线性衰减会给出 5 度：这一条把"指数"与"线性"分开，衰减律改错必红
+        assertTrue(Math.toDegrees(half) < 2.0,
+                "半程残余必须远小于线性衰减的 5 度，实测 " + Math.toDegrees(half) + " 度");
+
+        assertEquals(0.0f, PortalCameraRollController.roll(t0 + PortalCameraRollController.DURATION_NANOS), 0.0f,
+                "包络到 DURATION 必须正好收干净（返回 0，而不是 e^-4.6 的 1% 残量）");
+
+        // 收尾时状态要自己清掉：调用方不需要额外的"结束判定"
+        assertEquals(0.0f, PortalCameraRollController.roll(t0 + PortalCameraRollController.DURATION_NANOS / 2), 0.0f,
+                "越过 DURATION 之后必须持续为 0（内部已 reset，而不是靠时间差碰巧很小）");
+    }
+
+    @Test
+    void rollIsClampedToTheMaximum() {
+        PortalCameraRollController.reset();
+        PortalCameraRollController.setEnabled(true);
+        long t0 = 9_000_000_000L;
+
+        PortalCameraRollController.begin((float) Math.toRadians(90.0), t0);
+        assertEquals(PortalCameraRollController.MAX_ROLL, PortalCameraRollController.roll(t0), 1e-4f,
+                "超过上限的注入角度必须在起点就被钳到 MAX_ROLL");
+
+        // 钳制不是"起点钳一次"：整段窗口逐点采样，任何时刻都不许越界
+        for (int step = 0; step <= 10; step++) {
+            float current = PortalCameraRollController.roll(
+                    t0 + PortalCameraRollController.DURATION_NANOS * step / 10L);
+            assertTrue(Math.abs(current) <= PortalCameraRollController.MAX_ROLL,
+                    "t = " + (step / 10.0) + " 时侧倾越界：" + current + " 弧度");
+        }
+
+        // 反向注入同样要钳：|roll| 的契约不区分符号
+        PortalCameraRollController.begin((float) Math.toRadians(-90.0), t0);
+        assertEquals(-PortalCameraRollController.MAX_ROLL, PortalCameraRollController.roll(t0), 1e-4f,
+                "反向超限同样钳到 -MAX_ROLL");
+        assertTrue(Math.abs(PortalCameraRollController.roll(t0 + PortalCameraRollController.DURATION_NANOS / 4))
+                        <= PortalCameraRollController.MAX_ROLL,
+                "反向包络在中途也不得越界");
+    }
+
+    @Test
+    void disabledControllerNeverRolls() {
+        PortalCameraRollController.reset();
+        PortalCameraRollController.setEnabled(true);
+        long t0 = 42_000_000_000L;
+
+        PortalCameraRollController.setEnabled(false);
+        assertFalse(PortalCameraRollController.enabled(), "setEnabled(false) 之后 enabled() 必须为 false");
+
+        PortalCameraRollController.begin((float) Math.toRadians(10.0), t0);
+        assertEquals(0.0f, PortalCameraRollController.roll(t0), 0.0f,
+                "总开关关闭时，即使包络被 arm 了也不许输出侧倾");
+
+        PortalCameraRollController.setEnabled(true);
+        assertTrue(PortalCameraRollController.enabled(), "setEnabled(true) 之后 enabled() 必须为 true");
+        // 重新启用后的第一帧也必须是 0：禁用期间不得遗留一段"可复活"的包络，
+        // 否则玩家一打开开关就先吃一记来路不明的侧倾。
+        assertEquals(0.0f, PortalCameraRollController.roll(t0), 0.0f,
+                "重新启用后不得把禁用期间遗留的包络放出来（禁用必须把状态清干净）");
+    }
+
+    @Test
+    void rollForCrossingUsesLateralRatioAndSign() {
+        PortalCameraRollController.reset();
+        PortalCameraRollController.setEnabled(true);
+
+        // 速度全在横向：等于"斜着擦过门面"，侧倾取到上限
+        assertEquals(PortalCameraRollController.MAX_ROLL,
+                PortalCameraRollController.rollForCrossing(5.0, 0.0, 1.0), 1e-4f,
+                "纯横向穿越必须给满 MAX_ROLL");
+
+        // 正对门穿过：没有横向分量就不该歪
+        assertEquals(0.0f, PortalCameraRollController.rollForCrossing(0.0, 5.0, 1.0), 1e-6f,
+                "纯法向穿越不得侧倾");
+
+        // 符号只由 sideSign 决定，幅值不受它影响
+        assertEquals(-PortalCameraRollController.MAX_ROLL,
+                PortalCameraRollController.rollForCrossing(5.0, 0.0, -1.0), 1e-4f,
+                "sideSign 取负时幅值相同、方向相反");
+
+        // 坏输入不许变成歪相机：NaN 必须退化成 0，而不是把 NaN 传进相机姿态
+        assertEquals(0.0f, PortalCameraRollController.rollForCrossing(Double.NaN, 1.0, 1.0), 0.0f,
+                "NaN 横向速度必须退化为 0");
+
+        // 顺带钉住"返回值恒在 ±MAX_ROLL 内"这个显式契约
+        double[] laterals = {0.1, 1.0, 3.0, 7.0, 1.0e6};
+        double[] normals = {0.0, 0.5, 2.0, 1.0e6};
+        double[] signs = {-1.0, 0.0, 1.0};
+        for (double lateral : laterals) {
+            for (double normal : normals) {
+                for (double sign : signs) {
+                    float value = PortalCameraRollController.rollForCrossing(lateral, normal, sign);
+                    assertTrue(Math.abs(value) <= PortalCameraRollController.MAX_ROLL,
+                            "lateral=" + lateral + " normal=" + normal + " sign=" + sign
+                                    + " 时越界：" + value + " 弧度");
+                }
+            }
+        }
+    }
+
+    @Test
+    void resetClearsTheState() {
+        PortalCameraRollController.reset();
+        PortalCameraRollController.setEnabled(true);
+        long t0 = 123_000_000L;
+
+        PortalCameraRollController.begin((float) Math.toRadians(10.0), t0);
+        assertTrue(Math.abs(PortalCameraRollController.roll(t0)) > 1e-3f,
+                "前置条件：reset 之前必须真的有一段包络在跑");
+
+        PortalCameraRollController.reset();
+        assertEquals(0.0f, PortalCameraRollController.roll(t0), 0.0f,
+                "reset 之后必须立刻回到 0，而不是「下一帧才 0」");
+        assertEquals(0.0f, PortalCameraRollController.roll(t0 + PortalCameraRollController.DURATION_NANOS / 2), 0.0f,
+                "reset 也必须清掉起始时刻，否则残留的时间差会算出别人的衰减");
+        assertTrue(PortalCameraRollController.enabled(), "reset 只清动画状态，不得顺手关掉总开关");
     }
 }

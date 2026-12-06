@@ -336,6 +336,79 @@ public final class PortalTransform {
         return rotateDirection(src, dst, relative);
     }
 
+    /**
+     * 混合朝向门对（水平↔竖直）的水平速度阻尼系数。
+     *
+     * <p><b>为什么是 0.35 而不是 0：</b>取 0 等于让玩家一穿门就"啪"地钉在原地，落地瞬间的失速
+     * 比甩飞更像 bug；0.35 让落地后仍保留一小段前冲（例如 {@code 0.4} 格/tick 的坠落在出口处
+     * 剩约 {@code 0.14} 格/tick，约 2.8 m/s 的半步），玩家能自然过渡到步行或停步。
+     * 取 1 则是未加阻尼的现状——下落速度被 90° 旋转 1:1 搬成水平速度，实机是"炮弹式甩飞"。
+     */
+    public static final double MIXED_DOOR_HORIZONTAL_DAMPING = 0.35;
+
+    /**
+     * 混合朝向门对允许的最大出口水平速度（格/tick，约 6.4 m/s）。
+     *
+     * <p><b>为什么取这个量级：</b>玩家步行约 0.216 格/tick、冲刺约 0.28 格/tick，
+     * 0.32 略高于冲刺速度。正常步行/小跳穿过混合门对时映射结果本就在其下，
+     * <b>不会被二次截断</b>（阻尼已把速度压到安全区）；它只削异常尖峰——比如从高空砸进
+     * 地板门、或带鞘翅/弹射物动量的极端输入，防止把出口门当弹射器用。
+     */
+    public static final double MIXED_DOOR_MAX_HORIZONTAL_SPEED = 0.32;
+
+    /**
+     * 穿门用的相对速度映射：<b>只对混合朝向门对</b>追加水平阻尼与水平限速，
+     * 其余门对逐位等同 {@link #mapRelativeVelocity}。
+     *
+     * <p><b>为什么只对混合门对生效：</b>墙↔墙（绕竖直轴 180°）与地板↔地板（绕水平轴 180°）的
+     * 旋转都保持"竖直分量还是竖直、水平分量还在水平面内"这一直觉，映射后速度模长不变、玩家手感正常，
+     * 没有任何理由动它——而且这两个路径已被测试逐位钉死，改动即回归。
+     * 混合门对则是 90° 旋转：{@code R(up)} 与世界 up 不共线，跳进地板门的<b>下落速度会 1:1 变成</b>
+     * 竖门的水平速度，等于凭空把重力势能转成横向动能，实机表现为被甩飞。
+     * 所以判定口径直接复用 {@link PortalCrossingDetector#isHorizontalDoor}，与
+     * {@link #mapViewAcross} 的混合门对判定保持同一处来源，避免两套"算不算混合"各说各话。
+     *
+     * <p><b>为什么保留 y 分量：</b>出口是竖直墙门时，y 就是玩家预期的"跳/落"分量，
+     * 由重力积分继续接管；把它一起缩会让从地板门出来的玩家像被铅块拽住一样掉不动。
+     * 只削水平分量，语义上正好是"削掉那部分由旋转凭空造出来的水平动能"，而不是削玩家真实的下落。
+     *
+     * <p><b>为什么需要限速而不是只阻尼：</b>阻尼是线性的，输入越大输出越大；从高空坠落砸进地板门时
+     * 单靠 0.35 仍可能给出远超正常移动的水平速度，因此再加一道"等比缩到上限"的硬顶，
+     * 保证出口速度落在一个玩家能理解的量级内。
+     *
+     * <p><b>契约：</b>非混合门对、以及输入含 NaN/非有限值时，都<b>原样返回</b>
+     * {@link #mapRelativeVelocity} 的结果（同一个对象，逐位相等），不做任何重算。
+     * 本方法不改变 {@link #mapRelativeVelocity} 与 {@link #mapVelocity} 的既有语义，只是多一个入口供调用方选择。
+     *
+     * @param relative 实体<b>相对出发侧参考系</b>的速度，单位「每 tick 格」，与 {@code Entity#getDeltaMovement()} 同制
+     * @return 相对目标侧参考系的速度，可直接交给 {@code Entity#setDeltaMovement}
+     */
+    public static Vector3d mapRelativeVelocityForCrossing(PortalGeometry src, PortalGeometry dst,
+                                                          Vector3d relative) {
+        // 先走既有唯一旋转实现，保证非混合路径"逐位不变"是白拿的，而不是再抄一遍旋转公式。
+        Vector3d mapped = mapRelativeVelocity(src, dst, relative);
+        boolean mixed = PortalCrossingDetector.isHorizontalDoor(src)
+                != PortalCrossingDetector.isHorizontalDoor(dst);
+        // 非有限输入下 mapped 也是脏数据，任何缩放都无意义：直接交回 mapped，让上游按既有方式处理。
+        if (!mixed
+                || !Double.isFinite(relative.x)
+                || !Double.isFinite(relative.y)
+                || !Double.isFinite(relative.z)) {
+            return mapped;
+        }
+        double x = mapped.x * MIXED_DOOR_HORIZONTAL_DAMPING;
+        double z = mapped.z * MIXED_DOOR_HORIZONTAL_DAMPING;
+        double horizontal = Math.hypot(x, z);
+        if (horizontal > MIXED_DOOR_MAX_HORIZONTAL_SPEED) {
+            // 等比缩：保留方向（玩家看到的仍是"朝出口前方冲"），只压模长。
+            double scale = MIXED_DOOR_MAX_HORIZONTAL_SPEED / horizontal;
+            x *= scale;
+            z *= scale;
+        }
+        // y 原样取自 mapped：重力分量不参与本次削峰。
+        return new Vector3d(x, mapped.y, z);
+    }
+
     public static Quaterniond mapRotation(PortalGeometry src, PortalGeometry dst, Quaterniond q) {
         return rotationBetween(src, dst).mul(new Quaterniond(q), new Quaterniond());
     }

@@ -7,6 +7,24 @@ import org.joml.Vector3d;
 /** Collision correction is exceptional: a clear aperture preserves the exact rigid transform. */
 public final class PortalExitPlacement {
     public static final double DEFAULT_BOTTOM_SNAP_TOLERANCE = 1.0;
+
+    /**
+     * 混合朝向门对的"高速出口"阈值（格/tick）：超过它就不再追加保守正面净距，只保留贴住 AABB 的量。
+     *
+     * <p><b>为什么需要这个阈值：</b>{@link #resolveCrossing} 的正面净距与 {@link #resolveMapped} 的
+     * 碰撞外推是<b>沿同一法向的两段</b>。低速时玩家自己一个 tick 走不出净距覆盖的范围，多给一点是安全的；
+     * 速度越大，玩家自身位移越能把他带离门面，这时再叠一段固定净距就纯粹是外推量，
+     * 表现为"被推到门外好几格"。
+     *
+     * <p>取值 0.6 格/tick（≈ 12 格/秒）：普通步行/疾跑只有 0.216/0.28 格/tick，仍走保守净距；
+     * 只有鞘翅、弹射、速度叠加这类"单 tick 位移本身就能脱离门面"的情形才进入收紧分支。
+     *
+     * <p><b>与 {@link PortalTransform#MIXED_DOOR_MAX_HORIZONTAL_SPEED} 的区别</b>：那个是阻尼器的
+     * <b>输出上限</b>（混合门对出口水平速度最多 0.32 格/tick），这里是"超过就收紧净距"的
+     * <b>触发阈值</b>。两者取同一数值，含义是"一旦速度已经顶到阻尼上限，就别再额外外推"。
+     */
+    public static final double MIXED_DOOR_FAST_EXIT_SPEED = PortalTransform.MIXED_DOOR_MAX_HORIZONTAL_SPEED;
+
     private PortalExitPlacement() { }
     /** Maps a player by eye, requires its projected upright box to fit, then applies collision correction. */
     public static Optional<Vector3d> resolvePlayer(PortalGeometry src, PortalGeometry dst, Vector3d sourceFeet,
@@ -97,23 +115,60 @@ public final class PortalExitPlacement {
      * <p>这里只对<b>混合朝向</b>的门对强制"落点在请求侧、离门平面至少一个安全净距"，
      * 墙↔墙与地板↔地板仍走 {@link #resolveMapped} 的原语义（净空时保持严格刚体落点），
      * 既有行为与断言因此不变。
+     *
+     * <p>本重载等价于 {@code resolveCrossing(..., 0.0, collisionFree)}：净距恒取历史值
+     * {@code max(0.28, support + 0.02)}，不随出口速度变化——旧调用点与旧断言的逐位语义因此不动。
      */
     public static Optional<Vector3d> resolveCrossing(PortalGeometry src, PortalGeometry dst, Vector3d mappedFeet,
             double exitSign, double width, double height, Predicate<Vector3d> collisionFree) {
+        return resolveCrossing(src, dst, mappedFeet, exitSign, width, height, 0.0, collisionFree);
+    }
+
+    /**
+     * 穿门落点（带出口水平速度的重载）：混合门对的正面净距随出口速度自适应。
+     *
+     * <p><b>为什么净距要看速度：</b>{@code minDepth} 与 {@link #resolveMapped} 的碰撞外推是
+     * <b>沿同一法向的两段</b>——前者先把落点推到门外至少一个 AABB 支撑量，后者在落点仍嵌进方块时
+     * 继续沿同方向最多再推 2.0 格。出口初速度此刻尚未限幅，两段同向叠加再加上玩家自身的位移，
+     * 实机表现就是"被推到门外好几格"。速度越大，玩家一个 tick 的位移越能自己带离门面，
+     * 此时只该保留"刚好贴住 AABB、不额外外推"的量（{@code support + ENTITY_COLLISION_SKIN}），
+     * 把"离开门面"交给速度本身；低速时仍保留保守净距，避免贴门落点嵌进门框柱体后立刻反弹重穿。
+     *
+     * <p>{@code exitHorizontalSpeed} 未达到 {@link #MIXED_DOOR_FAST_EXIT_SPEED}（含 0、负数与 NaN）
+     * 时与 6 参版本逐位相同：走同一个表达式、同一个求值顺序。
+     */
+    public static Optional<Vector3d> resolveCrossing(PortalGeometry src, PortalGeometry dst, Vector3d mappedFeet,
+            double exitSign, double width, double height, double exitHorizontalSpeed,
+            Predicate<Vector3d> collisionFree) {
         boolean mixed = PortalCrossingDetector.isHorizontalDoor(src)
                 != PortalCrossingDetector.isHorizontalDoor(dst);
         Vector3d raw = new Vector3d(mappedFeet);
         if (mixed) {
             double sign = exitSign < 0.0 ? -1.0 : 1.0;
-            double support = PortalTransform.verticalAabbSupport(dst.normal(), width, height);
-            double minDepth = Math.max(PortalTransform.DEFAULT_EXIT_CLEARANCE,
-                    support + PortalTransform.ENTITY_COLLISION_SKIN);
+            double minDepth = minDepthFor(dst, width, height, exitHorizontalSpeed);
             double depth = dst.signedDistance(raw);
             if (sign > 0.0 ? depth < minDepth : depth > -minDepth) {
                 raw.fma(sign * minDepth - depth, dst.normal());
             }
         }
         return resolveMapped(dst, raw, exitSign, width, height, collisionFree);
+    }
+
+    /**
+     * 只读诊断：返回混合门对在当前出口水平速度下应取的正面净距（不修改任何状态），供测试与日志核对。
+     *
+     * <p>高速分支返回的仍是<b>正</b>量（{@code ENTITY_COLLISION_SKIN} = 0.02 起步），
+     * 因此落点不会精确落在 {@code d = 0} 的门面上——"贴住"指的是贴住 AABB 支撑面，不是贴住门平面。
+     * 低速分支与 6 参 {@link #resolveCrossing} 的历史表达式完全一致。
+     */
+    static double minDepthFor(PortalGeometry dst, double width, double height, double exitHorizontalSpeed) {
+        double support = PortalTransform.verticalAabbSupport(dst.normal(), width, height);
+        // NaN 比较恒为 false → 落回保守分支：不确定速度时宁可多留净距，也不要把落点放进方块里。
+        if (exitHorizontalSpeed >= MIXED_DOOR_FAST_EXIT_SPEED) {
+            return support + PortalTransform.ENTITY_COLLISION_SKIN;
+        }
+        return Math.max(PortalTransform.DEFAULT_EXIT_CLEARANCE,
+                support + PortalTransform.ENTITY_COLLISION_SKIN);
     }
 
     public static Optional<Vector3d> resolve(PortalGeometry src, PortalGeometry dst, Vector3d feet,

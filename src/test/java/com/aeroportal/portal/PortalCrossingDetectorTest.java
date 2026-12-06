@@ -336,4 +336,120 @@ class PortalCrossingDetectorTest {
         assertTrue(PortalCrossingDetector.detectApertureCrossing(
                 unit(), new Vector3d(0.10, 1.0, 0.20), new Vector3d(0.05, 1.0, -0.20)).isEmpty());
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // detectRestingCrossing：水平门的「静止贴面」补判。
+    // 它不看法向位移，只回答"当前这个贴面姿势算不算站在门里"；幂等责任留在调用方。
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * 贴面正中心：{@code d == 0} 且脚位投影落在孔径正中 → 必须给出一枚 crossing。
+     *
+     * <p>这个姿势旧路径结构性答不出来：{@code detectHorizontalCrossing} 在
+     * {@code |d0| <= eps} 且"上一 tick 已在孔径内"时必然 {@code return empty()}（幂等守卫），
+     * 所以此处只能由新入口回答。同时钉住落点语义：{@code point} 是脚位在门面上的<b>投影</b>
+     * （{@code d} 归零），不是脚位本身；{@code t == 0.5} 是"没有 prev→curr 线段"的约定值，
+     * 取端点会污染 {@code feetAtCrossing} 的插值。
+     */
+    @Test
+    void restingOnTheFloorPlaneInsideTheApertureIsACrossing() {
+        PortalGeometry floor = flatFloorGate();
+        Vector3d feet = floor.fromLocal(new Vector3d(1.0, 1.0, 0.0));   // 孔径正中、正好压在平面上
+        assertEquals(0.0, floor.signedDistance(feet), 1e-12, "夹具必须真的贴在门面上");
+
+        var hit = PortalCrossingDetector.detectRestingCrossing(floor, feet, 1.62, 0.6, 1.8).orElseThrow(
+                () -> new AssertionError("踩在水平门面上且位于孔径正中必须判为一次穿越"));
+        assertEquals(0.5, hit.t(), 1e-9, "静止贴面没有 prev→curr 线段，t 必须取 0.5");
+        assertEquals(0.0, floor.signedDistance(hit.point()), 1e-9,
+                "落点必须是脚位在门面上的投影，signedDistance 必须归零");
+        assertEquals(0.0, hit.local().z, 1e-9, "局部 d 必须落在门平面上");
+        assertEquals(0.0, hit.point().distance(feet), 1e-9,
+                "脚位本来就在平面上时，投影点必须与脚位重合");
+        assertEquals(64.0, hit.point().y, 1e-9, "落点不得被 eyeHeight 抬离门平面");
+    }
+
+    /**
+     * 贴面容差内的下沉（0.05 &lt; 0.08）仍算贴面。
+     *
+     * <p>实机上"站在门面上"从来不是精确的 {@code d == 0}：碰撞修正、台阶吸附、浮点误差都会
+     * 留下几百分之一格的偏移。若只认 0，补判在真实数据上永不命中——这正是"冷却解除了却
+     * 永远不传、必须跳一下才生效"的复现条件。
+     */
+    @Test
+    void restingSlightlyBelowThePlaneStillTriggers() {
+        PortalGeometry floor = flatFloorGate();
+        Vector3d feet = floor.fromLocal(new Vector3d(1.0, 1.0, -0.05));
+        assertEquals(-0.05, floor.signedDistance(feet), 1e-12, "夹具必须真的把脚压在平面下方 0.05");
+
+        assertTrue(PortalCrossingDetector.detectRestingCrossing(floor, feet, 1.62, 0.6, 1.8).isPresent(),
+                "0.08 容差以内的下沉仍属贴面，必须触发");
+    }
+
+    /**
+     * 超出贴面容差的下沉（0.2）不得触发。
+     *
+     * <p>先自检"仍在孔径内"，保证这条用例的 {@code empty} 只能来自容差边界，
+     * 而不是被孔径判据顺带挡掉——否则容差写多大都测不出来。
+     */
+    @Test
+    void restingTooDeepDoesNotTrigger() {
+        PortalGeometry floor = flatFloorGate();
+        Vector3d feet = floor.fromLocal(new Vector3d(1.0, 1.0, -0.2));
+        assertTrue(PortalCrossingDetector.isFeetOverAperture(floor, feet, 0.6, 1.8),
+                "夹具必须仍落在孔径内，否则这条用例钉不住容差边界");
+
+        assertTrue(PortalCrossingDetector.detectRestingCrossing(floor, feet, 1.62, 0.6, 1.8).isEmpty(),
+                "下沉 0.2 已超出 0.08 贴面容差，不得当成静止贴面");
+    }
+
+    /**
+     * 贴在门面上、但横向偏出孔径 → 不得触发。
+     *
+     * <p>先自检 {@code signedDistance == 0}：若脚位没真的压在平面上，{@code empty} 会由容差
+     * 分支给出，孔径判据就完全没被覆盖。
+     */
+    @Test
+    void restingOutsideTheApertureDoesNotTrigger() {
+        PortalGeometry floor = flatFloorGate();
+        Vector3d feet = floor.fromLocal(new Vector3d(5.0, 1.0, 0.0));   // 平面上，但横向远在孔径外
+        assertEquals(0.0, floor.signedDistance(feet), 1e-12, "夹具必须真的贴在门面上，否则钉不住孔径判据");
+
+        assertTrue(PortalCrossingDetector.detectRestingCrossing(floor, feet, 1.62, 0.6, 1.8).isEmpty(),
+                "贴面但横向偏出孔径不得判为穿越");
+    }
+
+    /**
+     * 同样的贴面姿势，门是竖直墙门 → 永远不是 crossing。
+     *
+     * <p>竖直门的贴面本来就有非零 {@code d}（玩家中心距墙面约半宽），走不到"永远判不出"的困境；
+     * 把 0.08 的贴面容差外溢到竖直门，会把"贴着墙面走动"误判成穿门。
+     */
+    @Test
+    void verticalDoorRestingIsNeverACrossing() {
+        PortalGeometry wall = unit();
+        Vector3d feet = wall.fromLocal(new Vector3d(1.0, 1.0, 0.0));   // 同样贴面、同样在孔径正中
+        assertEquals(0.0, wall.signedDistance(feet), 1e-12, "夹具必须真的贴在竖直门面上");
+
+        assertTrue(PortalCrossingDetector.detectRestingCrossing(wall, feet, 1.62, 0.6, 1.8).isEmpty(),
+                "竖直门不做静止贴面补判，贴面不得触发");
+    }
+
+    /**
+     * 新入口不得放宽旧路径：上一 tick 已在孔径内的贴面姿势，{@code detectEyeApertureCrossing}
+     * 必须继续返回 empty（幂等守卫原样保留），而同一姿势由新入口显式回答。
+     *
+     * <p>两条断言合起来才是"补判是新增入口、不是拆守卫"：只测 empty 的话，
+     * 一个把新判据直接塞进 {@code detectHorizontalCrossing} 的实现也能过——那正是要防的退化。
+     */
+    @Test
+    void restingCrossingKeepsTheExistingIdempotentBehaviour() {
+        PortalGeometry floor = flatFloorGate();
+        Vector3d insideFootprint = new Vector3d(1.0, 64.0, -0.5);   // 平面上，孔径内
+
+        assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(floor, floor,
+                        insideFootprint, insideFootprint, 1.62, 0.6, 1.8).isEmpty(),
+                "上一 tick 已在孔径内时，旧路径必须继续返回 empty（站着不动不得每 tick 重触发）");
+        assertTrue(PortalCrossingDetector.detectRestingCrossing(floor, insideFootprint, 1.62, 0.6, 1.8).isPresent(),
+                "同一贴面姿势必须由新入口给出穿越，说明守卫是被绕过而不是被放宽");
+    }
 }

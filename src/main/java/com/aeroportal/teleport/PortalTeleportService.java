@@ -320,7 +320,8 @@ public final class PortalTeleportService {
             Vector3d current = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
             cooldown.observePosition(entity.getUUID(), current, now);
             boolean exitBlocked=cooldown.isBlockedByExitHysteresis(entity.getUUID(),geometry,current,now);
-            boolean cooldownBlocked=cooldown.isOnCooldown(entity.getUUID(),now);
+            // 落到"另一扇门"上时冷却不该拦：刚被抛出来的实体正是要立刻再穿一次。
+            boolean cooldownBlocked=cooldown.isOnCooldownForCrossing(entity.getUUID(),geometry,now);
             boolean enabled = !cooldownBlocked && !exitBlocked;
             SampleKey sampleKey = new SampleKey(entity.getUUID(), link.id(), sideA);
             SampleState previousState = samples.get(sampleKey);
@@ -347,6 +348,17 @@ public final class PortalTeleportService {
                         entity.getUUID(),net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()),
                         link.id(), sideA, now, current, geometry.toLocal(current), enabled, cooldownBlocked, exitBlocked,
                         sweep.map(value -> value.crossing().t()).orElse(null));
+            }
+            if (sweep.isEmpty() && enabled && PortalCrossingDetector.isHorizontalDoor(geometry)) {
+                // 贴面滞留补判：被上一扇门抛到门面上之后，采样"已经在孔径内"会被幂等守卫一直拒绝，
+                // 实机表现是"踩在门面上不触发、跳一下才传"。冷却/迟滞都放行时，这里补一次贴面穿越。
+                double eyeHeight = entity instanceof net.minecraft.world.entity.LivingEntity living
+                        ? living.getEyeHeight() : 0.0;
+                Optional<PortalCrossingDetector.Crossing> resting = PortalCrossingDetector.detectRestingCrossing(
+                        geometry, current, eyeHeight, entity.getBbWidth(), entity.getBbHeight());
+                if (resting.isPresent()) {
+                    sweep = Optional.of(new PortalPredictionSampler.Sweep(observation, observation, resting.get()));
+                }
             }
             if (sweep.isEmpty()) {
                 continue;
@@ -551,7 +563,7 @@ public final class PortalTeleportService {
                     "distance="+src.signedDistance(current),"witnessDistance="+candidate.geometry().signedDistance(witness.sourceFeet()));
             return;
         }
-        Vector3d velocity=PortalTransform.mapRelativeVelocity(src,dst,vector(player.getDeltaMovement()));
+        Vector3d velocity=PortalTransform.mapRelativeVelocityForCrossing(src,dst,vector(player.getDeltaMovement()));
         double sign=PortalTransform.exitSign(src,dst,current,velocity);
         Vector3d sourceCrossFeet=candidate.crossingPoint();
         Vector3d mappedCrossEye=PortalTransform.mapPosition(src,dst,
@@ -834,21 +846,21 @@ public final class PortalTeleportService {
                 player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
         if(snappedCrossFeet.isEmpty())
             return rejectSweep(player,payload,session,Reason.GEOMETRY,now,true);
-        if(cooldown.isOnCooldown(player.getUUID(),now)
+        if(cooldown.isOnCooldownForCrossing(player.getUUID(),dst,now)
                 || cooldown.isBlockedByExitHysteresis(player.getUUID(),src,payload.mappingFeet(),now))
             return rejectSweep(player,payload,session,Reason.COOLDOWN,now,true);
         // The validated client endpoints define the canonical visual phase, never the claimed exit.
         PortalEndpointMapping.State mapped=PortalEndpointMapping.map(clientOld.get().source(),clientOld.get().destination(),src,dst,
                 payload.mappingFeet(),payload.renderPreviousFeet(),payload.entityPreviousFeet(),
                 payload.partialTick(),player.getEyeHeight());
-        Vector3d velocity=PortalTransform.mapRelativeVelocity(src,dst,vector(player.getDeltaMovement()));
+        Vector3d velocity=PortalTransform.mapRelativeVelocityForCrossing(src,dst,vector(player.getDeltaMovement()));
         double exitSign=PortalTransform.exitSignForCrossing(src,dst,payload.mappingFeet(),velocity);
         var snappedMappedFeet=PortalExitPlacement.snapPlayerFeetToBottomEdge(dst,mapped.current(),
                 player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
         if(snappedMappedFeet.isEmpty())
             return rejectSweep(player,payload,session,Reason.GEOMETRY,now,true);
         var placed=PortalExitPlacement.resolveCrossing(src,dst,snappedMappedFeet.get(),exitSign,
-                player.getBbWidth(),player.getBbHeight(),
+                player.getBbWidth(),player.getBbHeight(), Math.hypot(velocity.x, velocity.z),
                 point->canPlacePlayer(player.serverLevel(),player,point));
         if(placed.isEmpty()) {
             if(PortalTraversalDiagnostics.enabled()) {
@@ -1283,7 +1295,8 @@ public final class PortalTeleportService {
         // 正确语义：相对源门的运动被刚体旋转到目标门，过门后相对目标门保持同样的相对运动。
         //   d' = R · d        （推导：w = d + v_src；w' = R·(w − v_src) + v_dst = R·d + v_dst；d' = w' − v_dst = R·d）
         Vec3 delta = entity.getDeltaMovement();
-        Vector3d newVel = PortalTransform.mapRelativeVelocity(src, dst,
+        // 混合门对（水平↔竖直）必须用阻尼版本：纯旋转会把下落速度 1:1 变成竖门水平速度，人像炮弹一样被甩出去。
+        Vector3d newVel = PortalTransform.mapRelativeVelocityForCrossing(src, dst,
                 new Vector3d(delta.x, delta.y, delta.z));
         // 出口侧按穿越方向定：水平地板门的穿越是脚位锚定的，点判定会把"正面进"误判成"背面进"。
         double exitSign = PortalTransform.exitSignForCrossing(src, dst, pos, newVel);
@@ -1323,7 +1336,7 @@ public final class PortalTeleportService {
                 return null;
             }
             var placed = PortalExitPlacement.resolveCrossing(src,dst,mappedFeet,exitSign,
-                    player.getBbWidth(),player.getBbHeight(),
+                    player.getBbWidth(),player.getBbHeight(), Math.hypot(newVel.x, newVel.z),
                     point -> canPlacePlayer(target, player, point));
             if (placed.isEmpty()) {
                 if(teleportDebugEnabled()) AeroPortals.LOGGER.info("[teleport-debug] player-placement-failed player={} target={} raw={} chunkLoaded={} {}",

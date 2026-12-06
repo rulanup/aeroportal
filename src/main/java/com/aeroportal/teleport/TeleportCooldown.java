@@ -18,6 +18,14 @@ public final class TeleportCooldown {
     /** 传送后的最短强防反弹窗口（tick），即使配置较小冷却也可防止即刻同处反弹。 */
     public static final int MIN_ANTI_BOUNCE_TICKS = 3;
 
+    /**
+     * 落地豁免窗口（tick）：过门后这段时间内落到<b>另一扇有效门洞</b>，允许无视冷却再次触发。
+     *
+     * <p>取 6 tick 的理由见 {@link #isLandingExempt} 的说明——够覆盖"落地即被相邻/下方门接住"的
+     * 链式过门，又短到不会把玩家自己走回去的正常二次过门也算成落地。
+     */
+    private static final long LANDING_EXEMPT_TICKS = 6;
+
     private record ExitGuard(PortalGeometry exitGeometry, double exitSign, long startTick) {
     }
 
@@ -108,6 +116,68 @@ public final class TeleportCooldown {
             }
         }
         return true;
+    }
+
+    /**
+     * 冷却判定（跨门洞版本）：仍在冷却期内且<b>不是</b>"落地到另一扇有效门"时返回 {@code true}。
+     *
+     * <p>语义严格等于 {@code isOnCooldown(id, now) && !isLandingExempt(id, candidate, now)}：
+     * 未在冷却期一律返回 {@code false}（与 {@link #isOnCooldown} 一致，不会凭空放宽/收紧），
+     * 冷却期内只有在命中落地豁免时才返回 {@code false}。
+     *
+     * <p>为什么要这个入口：{@link #isOnCooldown} 与门无关，任何一次过门都会把整段冷却写满，
+     * 于是"跳进地板门、从下方另一扇门落出去"这条合法链式路径会被时间冷却整段吞掉。需要跨门洞
+     * 语义的调用方走这里，其余调用点继续用 {@link #isOnCooldown}，行为逐位不变。
+     *
+     * @param candidateGeometry 候选（即将穿越的）门洞；{@code null} 视为"无法证明是另一扇门"，不豁免
+     */
+    public boolean isOnCooldownForCrossing(UUID entityId, PortalGeometry candidateGeometry, long gameTime) {
+        if (!isOnCooldown(entityId, gameTime)) {
+            return false;
+        }
+        return !isLandingExempt(entityId, candidateGeometry, gameTime);
+    }
+
+    /**
+     * 落地豁免：过门后极短时间内落到<b>另一扇有效门洞</b>时返回 {@code true}（只读，不改任何状态）。
+     *
+     * <p>判定条件三项同时成立：该实体存在出口守卫；{@code gameTime - startTick} 落在
+     * {@code [0, }{@value #LANDING_EXEMPT_TICKS}{@code ]} 内；候选门洞与守卫记录的出口门洞<b>不是</b>
+     * 同一门洞（{@link #isSamePortalAperture} 取反）。守卫不存在或已超出窗口时一律返回 {@code false}，
+     * 即"默认不豁免"——豁免是特权，只由证据证明。
+     *
+     * <p><b>为什么只有"另一扇门洞"才豁免。</b>与门无关的时间冷却拦不住两种情形：它拦不住真正的
+     * 贴面乒乓（同一门洞反复触发），又拦得太死（另一扇门明明是一次全新过门）。而
+     * {@link #isBlockedByExitHysteresis} 本来就按门洞粒度工作，不同门洞它根本不拦；所以缺的只是
+     * 时间冷却这一层的门洞意识。于是把豁免的口子只开在"另一扇门洞"上：同一门洞（含双面翻转等效）
+     * 必须继续被冷却拦住，否则贴面乒乓与门角抖动立刻回来，那是本类冷却存在的理由。用
+     * {@link #isSamePortalAperture} 取反而不是另写一套几何比较，是为了复用同一门洞同一性口径，
+     * 避免两处判定漂移。
+     *
+     * <p><b>为什么是 {@value #LANDING_EXEMPT_TICKS} tick。</b>一次穿门的落点在同一 tick 内就已结算
+     * 完成（权威传送与落点吸附同 tick），跨 tick 的部分只可能来自下落/滑行。6 tick（0.3 秒）足以覆盖
+     * "落地后立刻被相邻或下方门接住"的合法链式过门，又短到不会把玩家自己走回去的正常二次过门
+     * 也算成落地——超过该窗口的再次过门应当照常受冷却约束。
+     *
+     * <p><b>为什么不直接改 {@link #isOnCooldown}。</b>它的语义是"该实体处于过门冷却期"，被
+     * {@link #tryConsume} 等既有调用点当成唯一权威；把门洞信息塞进去需要额外参数，会改变既有
+     * public 方法的签名与语义（墙↔墙 / 地板↔地板路径被测试逐位钉死）。因此豁免做成独立只读入口，
+     * 由需要该特定语义的调用方显式选用。
+     */
+    public boolean isLandingExempt(UUID entityId, PortalGeometry candidateGeometry, long gameTime) {
+        if (candidateGeometry == null) {
+            return false;
+        }
+        ExitGuard guard = exitGuards.get(entityId);
+        if (guard == null) {
+            return false;
+        }
+        long elapsed = gameTime - guard.startTick();
+        // 负 elapsed 说明时钟回退/参数异常，此时不豁免（保守方向，绝不多放行）。
+        if (elapsed < 0 || elapsed > LANDING_EXEMPT_TICKS) {
+            return false;
+        }
+        return !isSamePortalAperture(guard.exitGeometry(), candidateGeometry);
     }
 
     /** 判断两个几何体是否指代同一物理门洞（含双面翻转等效）。 */
