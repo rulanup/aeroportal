@@ -921,7 +921,12 @@ public class PortalTeleportGameTest {
                             "0.04-block target sill overhang was not admitted"));
             helper.assertTrue(Math.abs(snappedExit.y - wallOrigin.y) < 1.0e-8,
                     "predicted exit must be snapped to the target wall bottom edge: " + snappedExit);
-            warmAndAssertClearExit(helper,fixture,snappedExit,"floor-wall sill snap");
+            // 落点还要按"混合朝向门对"口径推到出口正面（与服务端 resolveCrossing 一致）。
+            Vector3d claimedExit = PortalExitPlacement.resolveCrossing(src, dst, snappedExit,
+                    PortalTransform.exitSignForCrossing(src, dst, current,
+                            PortalTransform.mapRelativeVelocity(src, dst, new Vector3d(0, -0.2, 0))),
+                    player.getBbWidth(), player.getBbHeight(), point -> true).orElse(snappedExit);
+            warmAndAssertClearExit(helper,fixture,claimedExit,"floor-wall sill snap");
 
             PredictionFixture floorFixture = new PredictionFixture(fixture.links(), floorLink, player,
                     fixture.connection(), fixture.listener(), fixture.channel(), previous);
@@ -929,7 +934,7 @@ public class PortalTeleportGameTest {
             request=new PortalPredictSweepPayload(request.sequence(),request.linkId(),request.sideA(),request.dimension(),
                     request.previousTime(),request.currentTime(),request.previousFeet(),request.currentFeet(),
                     request.mappingFeet(),request.renderPreviousFeet(),request.entityPreviousFeet(),request.partialTick(),
-                    request.intersectionLocal(),snappedExit,false);
+                    request.intersectionLocal(),claimedExit,false);
             PortalPredictionResultPayload result=submitSweep(floorFixture,request);
             helper.assertTrue(result.status()==PortalPredictionResultPayload.Status.ACCEPTED,
                     "server V3 sweep rejected the snapped floor-to-wall exit: " + result.reason());
@@ -940,6 +945,93 @@ public class PortalTeleportGameTest {
             helper.succeed();
         } finally {
             if(floorLink!=null)fixture.links().remove(floorLink.id());
+            fixture.close();
+        }
+    }
+
+
+    /**
+     * 实机回归：跳进水平地板门后必须从竖直墙门的<b>正面</b>走出。
+     *
+     * <p>历史缺陷：落点用眼位锚定映射（脚位沿世界竖直下移），水平↔竖直门对下 R(up) 与 up 不共线，
+     * 脚位被推到墙门背面约 2·eyeHeight，实机表现是"落在墙门背面一格、随即穿草方块掉下去"；
+     * 同时 exitSign 按"点在源门哪一侧"取符号，脚位还在门面上方时被判成背面进，出口符号取反。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 120, batch = "floorside")
+    public static void testFloorGateEntryLandsInFrontOfTheWallGate(GameTestHelper helper) {
+        PredictionFixture fixture = predictionFixture(helper, .3, 10.0, 128.0, 0.0);
+        PortalLink link = null;
+        try {
+            ServerPlayer player = fixture.player();
+            ServerLevel level = player.serverLevel();
+            double floorY = player.getY();
+            Vector3d sourceOrigin = new Vector3d(player.getX() - 1.0, floorY, player.getZ() + 1.58);
+            Vector3d wallOrigin = new Vector3d(player.getX() + 33.0, floorY + 20.0, player.getZ() + 40.0);
+            // 墙门法向 +Z：正面是 z 更大的一侧；背面（z 更小）放草方块，正是实机"背面一格"的位置。
+            net.minecraft.core.BlockPos behind = net.minecraft.core.BlockPos.containing(
+                    wallOrigin.x + 1.0, wallOrigin.y + 0.5, wallOrigin.z - 1.0);
+            level.setBlockAndUpdate(behind, net.minecraft.world.level.block.Blocks.GRASS_BLOCK.defaultBlockState());
+            link = fixture.links().create(
+                    PortalEndpoint.world(sourceOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2.0, 3.0),
+                    PortalEndpoint.world(wallOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0),
+                    level.dimension(), level.dimension());
+            PortalGeometry src = link.a().resolve(fixture.links().frameProvider());
+            PortalGeometry dst = link.b().resolve(fixture.links().frameProvider());
+            helper.assertTrue(com.aeroportal.portal.PortalCrossingDetector.isHorizontalDoor(src),
+                    "source must be a floor gate, got normal " + src.normal());
+            helper.assertTrue(dst.normal().z > 0.9, "destination must face +Z, got " + dst.normal());
+
+            Vector3d previous = new Vector3d(player.getX(), floorY + .1, player.getZ());
+            Vector3d current = new Vector3d(player.getX(), floorY - .1, player.getZ());
+            player.setNoGravity(true);
+            player.setPos(previous.x, previous.y, previous.z);
+            fixture.listener().resetPosition();
+            fixture.listener().handleMovePlayer(new ServerboundMovePlayerPacket.PosRot(
+                    current.x, current.y, current.z, 0.0F, -80.0F, false));
+
+            // 与服务端同口径算预期落点：眼位锚定 + 门洞吸附 + 混合门对的"正面安全净距"。
+            Vector3d mappedCurrent = PortalTransform.mapPlayerFeetViaEye(src, dst, current, player.getEyeHeight());
+            Vector3d claimedExit = PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst, mappedCurrent,
+                    player.getBbWidth(), player.getBbHeight(),
+                    PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE).orElse(mappedCurrent);
+            claimedExit = PortalExitPlacement.resolveCrossing(src, dst, claimedExit,
+                    PortalTransform.exitSignForCrossing(src, dst, current,
+                            PortalTransform.mapRelativeVelocity(src, dst, new Vector3d(0, -0.2, 0))),
+                    player.getBbWidth(), player.getBbHeight(), point -> true).orElseThrow(
+                    () -> new net.minecraft.gametest.framework.GameTestAssertException(
+                            "floor-to-wall exit could not be placed on the front side"));
+            helper.assertTrue(dst.signedDistance(claimedExit) > 0.2,
+                    "expected exit must sit in front of the wall, depth=" + dst.signedDistance(claimedExit));
+            warmAndAssertClearExit(helper, fixture, claimedExit, "floor-to-wall front landing");
+
+            PredictionFixture floorFixture = new PredictionFixture(fixture.links(), link, player,
+                    fixture.connection(), fixture.listener(), fixture.channel(), previous);
+            PortalPredictSweepPayload base = prepareSweep(floorFixture, 1L, previous, current, new Vector3d(), false);
+            PortalPredictSweepPayload request = new PortalPredictSweepPayload(base.sequence(), base.linkId(),
+                    base.sideA(), base.dimension(), base.previousTime(), base.currentTime(), base.previousFeet(),
+                    base.currentFeet(), base.mappingFeet(), base.renderPreviousFeet(), base.entityPreviousFeet(),
+                    base.partialTick(), base.intersectionLocal(), claimedExit, false);
+            PortalPredictionResultPayload result = submitSweep(floorFixture, request);
+            helper.assertTrue(result.status() == PortalPredictionResultPayload.Status.ACCEPTED,
+                    "server rejected the floor-to-wall crossing: " + result.reason());
+            helper.assertTrue(player.getZ() > wallOrigin.z + 0.2,
+                    String.format(java.util.Locale.ROOT,
+                            "exit landed behind the wall gate (grass side): pos=%.3f/%.3f/%.3f "
+                                    + "wallOrigin=%.3f/%.3f/%.3f depth=%.3f",
+                            player.getX(), player.getY(), player.getZ(),
+                            wallOrigin.x, wallOrigin.y, wallOrigin.z,
+                            dst.signedDistance(new Vector3d(player.getX(), player.getY(), player.getZ()))));
+            helper.assertTrue(Math.abs(player.getY() - wallOrigin.y) < 2.0,
+                    "exit must land at the wall aperture height, got " + player.position());
+            net.minecraft.core.BlockPos cell = net.minecraft.core.BlockPos.containing(
+                    player.getX(), player.getY() + 0.1, player.getZ());
+            helper.assertFalse(level.getBlockState(cell).isSolid(),
+                    "exit landed inside a solid block: " + cell);
+            helper.assertTrue(Math.abs(player.getXRot()) <= PortalTransform.MIXED_DOOR_MAX_PITCH + 1.0e-3,
+                    "pitch was snapped too hard: " + player.getXRot());
+            helper.succeed();
+        } finally {
+            if (link != null) fixture.links().remove(link.id());
             fixture.close();
         }
     }
@@ -992,6 +1084,11 @@ public class PortalTeleportGameTest {
             Vector3d claimedExit = PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst, mappedCurrent,
                     player.getBbWidth(), player.getBbHeight(),
                     PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE).orElse(mappedCurrent);
+            // 服务端对水平↔竖直门对会把落点推到出口正面安全净距，客户端声称的落点必须同一口径。
+            claimedExit = PortalExitPlacement.resolveCrossing(src, dst, claimedExit,
+                    PortalTransform.exitSignForCrossing(src, dst, belowPlane,
+                            PortalTransform.mapRelativeVelocity(src, dst, new Vector3d(0, -0.2, 0))),
+                    player.getBbWidth(), player.getBbHeight(), point -> true).orElse(claimedExit);
 
             PredictionFixture floorFixture = new PredictionFixture(fixture.links(), floorLink, player,
                     fixture.connection(), fixture.listener(), fixture.channel(), onPlane);

@@ -842,12 +842,13 @@ public final class PortalTeleportService {
                 payload.mappingFeet(),payload.renderPreviousFeet(),payload.entityPreviousFeet(),
                 payload.partialTick(),player.getEyeHeight());
         Vector3d velocity=PortalTransform.mapRelativeVelocity(src,dst,vector(player.getDeltaMovement()));
-        double exitSign=PortalTransform.exitSign(src,dst,payload.mappingFeet(),velocity);
+        double exitSign=PortalTransform.exitSignForCrossing(src,dst,payload.mappingFeet(),velocity);
         var snappedMappedFeet=PortalExitPlacement.snapPlayerFeetToBottomEdge(dst,mapped.current(),
                 player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
         if(snappedMappedFeet.isEmpty())
             return rejectSweep(player,payload,session,Reason.GEOMETRY,now,true);
-        var placed=PortalExitPlacement.resolveMapped(dst,snappedMappedFeet.get(),exitSign,player.getBbWidth(),player.getBbHeight(),
+        var placed=PortalExitPlacement.resolveCrossing(src,dst,snappedMappedFeet.get(),exitSign,
+                player.getBbWidth(),player.getBbHeight(),
                 point->canPlacePlayer(player.serverLevel(),player,point));
         if(placed.isEmpty()) {
             if(PortalTraversalDiagnostics.enabled()) {
@@ -869,18 +870,15 @@ public final class PortalTeleportService {
                 new Vector3d(player.xo,player.yo,player.zo),player.getEyeHeight()).add(endpointShift);
         Vector3d entityOld=PortalTransform.mapPlayerFeetViaEye(ownOld.get().source(),ownOld.get().destination(),
                 new Vector3d(player.xOld,player.yOld,player.zOld),player.getEyeHeight()).add(endpointShift);
-        PortalTransform.YawPitch rotation=PortalTransform.mapYawPitch(
+        PortalTransform.YawPitch rotation=PortalTransform.mapViewAcross(
                 src,dst,player.getYRot(),player.getXRot(),player.getYRot());
         float yaw=rotation.yaw(),pitch=rotation.pitch();
-        float headYaw=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
-                PortalTransform.lookVector(player.getYHeadRot(),player.getXRot())),player.getYHeadRot()).yaw();
-        float bodyYaw=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
-                PortalTransform.lookVector(player.yBodyRot,0.0F)),player.yBodyRot).yaw();
-        var previousRotation=PortalTransform.mapYawPitch(src,dst,player.yRotO,player.xRotO,yaw);
-        float previousHeadYaw=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
-                PortalTransform.lookVector(player.yHeadRotO,player.xRotO)),headYaw).yaw();
-        float previousBodyYaw=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
-                PortalTransform.lookVector(player.yBodyRotO,0.0F)),bodyYaw).yaw();
+        float headYaw=PortalTransform.mapViewAcross(src,dst,player.getYHeadRot(),player.getXRot(),
+                player.getYHeadRot()).yaw();
+        float bodyYaw=PortalTransform.mapViewAcross(src,dst,player.yBodyRot,0.0F,player.yBodyRot).yaw();
+        var previousRotation=PortalTransform.mapViewAcross(src,dst,player.yRotO,player.xRotO,yaw);
+        float previousHeadYaw=PortalTransform.mapViewAcross(src,dst,player.yHeadRotO,player.xRotO,headYaw).yaw();
+        float previousBodyYaw=PortalTransform.mapViewAcross(src,dst,player.yBodyRotO,0.0F,bodyYaw).yaw();
         var confirmation=predictionHandshake.onClientConfirmation(player.getUUID(),payload.sequence(),payload.linkId(),payload.sideA(),now);
         if(confirmation!=PortalPredictionHandshake.Confirmation.ACCEPTED)
             return rejectSweep(player,payload,session,Reason.REPLAY,now,false);
@@ -1287,27 +1285,45 @@ public final class PortalTeleportService {
         Vec3 delta = entity.getDeltaMovement();
         Vector3d newVel = PortalTransform.mapRelativeVelocity(src, dst,
                 new Vector3d(delta.x, delta.y, delta.z));
-        double exitSign = PortalTransform.exitSign(src, dst, pos, newVel);
+        // 出口侧按穿越方向定：水平地板门的穿越是脚位锚定的，点判定会把"正面进"误判成"背面进"。
+        double exitSign = PortalTransform.exitSignForCrossing(src, dst, pos, newVel);
         ServerLevel target = level.getServer().getLevel(destinationDim);
         if (target == null) {
             return null;
         }
         Vector3d newPos;
         if (entity instanceof ServerPlayer player) {
+            // 水平↔竖直门对的"眼位锚定"会把脚位压到门洞之外（竖直偏移≈2·eyeHeight）：
+            // 先按原语义试一次，失败再退回脚位刚体映射。墙↔墙与地板↔地板永远走第一条分支，行为不变。
+            boolean mixedDoors = PortalCrossingDetector.isHorizontalDoor(src)
+                    != PortalCrossingDetector.isHorizontalDoor(dst);
             Vector3d sourceCrossFeet = crossingPoint != null ? crossingPoint : pos;
             Vector3d destinationCrossFeet = PortalTransform.mapPlayerFeetViaEye(src,dst,sourceCrossFeet,player.getEyeHeight());
             var snappedCrossFeet=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,destinationCrossFeet,
                     player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+            if (mixedDoors && snappedCrossFeet.isEmpty()) {
+                snappedCrossFeet = PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,
+                        PortalTransform.mapPosition(src, dst, sourceCrossFeet),
+                        player.getBbWidth(), player.getBbHeight(),
+                        PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+            }
             Vector3d mappedFeet = PortalTransform.mapPlayerFeetViaEye(src, dst, pos, player.getEyeHeight());
             var snappedMappedFeet=PortalExitPlacement.snapPlayerFeetToBottomEdge(dst,mappedFeet,
                     player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+            if (mixedDoors && snappedMappedFeet.isEmpty()) {
+                mappedFeet = PortalTransform.mapPosition(src, dst, pos);
+                snappedMappedFeet = PortalExitPlacement.snapPlayerFeetToBottomEdge(dst, mappedFeet,
+                        player.getBbWidth(), player.getBbHeight(),
+                        PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+            }
             if(snappedCrossFeet.isEmpty() || snappedMappedFeet.isEmpty()) return null;
             mappedFeet=snappedMappedFeet.get();
             BlockPos mappedCell = BlockPos.containing(mappedFeet.x, mappedFeet.y, mappedFeet.z);
             if (!target.hasChunkAt(mappedCell) && !ensureChunkForPlacement(target, mappedCell)) {
                 return null;
             }
-            var placed = PortalExitPlacement.resolveMapped(dst,mappedFeet,exitSign,player.getBbWidth(),player.getBbHeight(),
+            var placed = PortalExitPlacement.resolveCrossing(src,dst,mappedFeet,exitSign,
+                    player.getBbWidth(),player.getBbHeight(),
                     point -> canPlacePlayer(target, player, point));
             if (placed.isEmpty()) {
                 if(teleportDebugEnabled()) AeroPortals.LOGGER.info("[teleport-debug] player-placement-failed player={} target={} raw={} chunkLoaded={} {}",
@@ -1349,23 +1365,23 @@ public final class PortalTeleportService {
                     com.aeroportal.gametest.VelocityDiagnostics.Source.WORLD));
         }
 
-        PortalTransform.YawPitch rotation = PortalTransform.mapYawPitch(
+        PortalTransform.YawPitch rotation = PortalTransform.mapViewAcross(
                 src, dst, entity.getYRot(), entity.getXRot(), entity.getYRot());
         float yaw = rotation.yaw();
         float pitch = rotation.pitch();
         float headYaw = entity instanceof LivingEntity living
-                ? PortalTransform.mapYawPitch(src, dst, living.getYHeadRot(), entity.getXRot(), living.getYHeadRot()).yaw()
+                ? PortalTransform.mapViewAcross(src, dst, living.getYHeadRot(), entity.getXRot(), living.getYHeadRot()).yaw()
                 : yaw;
         float bodyYaw = entity instanceof LivingEntity living
-                ? PortalTransform.mapYawPitch(src, dst, living.yBodyRot, 0.0F, living.yBodyRot).yaw()
+                ? PortalTransform.mapViewAcross(src, dst, living.yBodyRot, 0.0F, living.yBodyRot).yaw()
                 : yaw;
-        PortalTransform.YawPitch previousRotation = PortalTransform.mapYawPitch(
+        PortalTransform.YawPitch previousRotation = PortalTransform.mapViewAcross(
                 src, dst, entity.yRotO, entity.xRotO, yaw);
         float previousHeadYaw = entity instanceof LivingEntity living
-                ? PortalTransform.mapYawPitch(src, dst, living.yHeadRotO, entity.xRotO, headYaw).yaw()
+                ? PortalTransform.mapViewAcross(src, dst, living.yHeadRotO, entity.xRotO, headYaw).yaw()
                 : previousRotation.yaw();
         float previousBodyYaw = entity instanceof LivingEntity living
-                ? PortalTransform.mapYawPitch(src, dst, living.yBodyRotO, 0.0F, bodyYaw).yaw()
+                ? PortalTransform.mapViewAcross(src, dst, living.yBodyRotO, 0.0F, bodyYaw).yaw()
                 : previousRotation.yaw();
 
         BlockPos anchor = BlockPos.containing(newPos.x, newPos.y, newPos.z);

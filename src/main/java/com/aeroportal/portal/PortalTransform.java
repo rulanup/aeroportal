@@ -106,6 +106,63 @@ public final class PortalTransform {
     }
 
     /**
+     * 按<b>穿越方向</b>判定出口侧：从源门正面穿入 → 落在目标门正面（+N′）。
+     *
+     * <p><b>为什么不能沿用 {@link #exitSign} 的点判定：</b>它按"当前点落在源门哪一侧"取符号。
+     * 水平地板门的穿越是<b>脚位锚定</b>的，检测到穿越的那一 tick，脚位往往还在门面上方
+     * （{@code d_src > 0}），于是被判成"从背面进"→ 出口符号取反 → 玩家被送到目标竖直门的
+     * <b>背面</b>（草方块一侧）。速度方向没有这个歧义：沿法向分量为负就是正面进。
+     *
+     * @param exitVelocity 已映射到目标侧的速度；{@code null} 或近零时退回点判定
+     */
+    public static double exitSignForCrossing(PortalGeometry src, PortalGeometry dst,
+                                             Vector3d sourcePos, Vector3d exitVelocity) {
+        if (exitVelocity != null) {
+            // 源门法向与目标侧速度的点积：正面穿入时相对源门的运动沿 -N，
+            // 经 R（N→-N′）映射后沿 +N′，因此 v′·N′ > 0 即"从正面进"。
+            double mappedInto = exitVelocity.dot(dst.normal());
+            if (Math.abs(mappedInto) > 1.0e-9) {
+                return mappedInto >= 0.0 ? 1.0 : -1.0;
+            }
+        }
+        return exitSign(src, dst, sourcePos, exitVelocity);
+    }
+
+    /**
+     * 水平↔竖直门对允许的最大出口俯仰（度）。
+     *
+     * <p>这类门对之间是 90° 旋转：低头跳进地板门，刚性映射会把视线转成水平甚至翻到万向节附近，
+     * 实机表现是"穿门瞬间被硬掰头"。这里把俯仰钳在一个温和范围内，朝向由出口法向决定。
+     */
+    public static final float MIXED_DOOR_MAX_PITCH = 45.0F;
+
+    /**
+     * 穿门后的视角映射。
+     *
+     * <p>墙↔墙：与 {@link #mapYawPitch} 完全相同（严格刚体，既有行为不变）。
+     *
+     * <p>水平↔竖直：不直接采用刚性 yaw（俯视/仰视经 90° 旋转后会落到任意水平朝向，
+     * 甚至贴着万向节抖动），而是<b>面向目标门出口的外法向</b>，俯仰取刚性结果的钳制值。
+     * 这样穿门后玩家自然面向出口前方，不会出现 180° 甩头。
+     */
+    public static YawPitch mapViewAcross(PortalGeometry src, PortalGeometry dst,
+                                         float yaw, float pitch, float fallbackYaw) {
+        boolean mixed = PortalCrossingDetector.isHorizontalDoor(src)
+                != PortalCrossingDetector.isHorizontalDoor(dst);
+        YawPitch rigid = mapYawPitch(src, dst, yaw, pitch, fallbackYaw);
+        if (!mixed) {
+            return rigid;
+        }
+        Vector3d outward = new Vector3d(dst.normal());
+        outward.y = 0.0;
+        float outwardYaw = outward.lengthSquared() > 1.0e-9
+                ? lookAngles(outward, fallbackYaw).yaw()
+                : rigid.yaw();
+        float clampedPitch = Math.max(-MIXED_DOOR_MAX_PITCH, Math.min(MIXED_DOOR_MAX_PITCH, rigid.pitch()));
+        return new YawPitch(unwrapYawNear(fallbackYaw, outwardYaw), clampedPitch);
+    }
+
+    /**
      * 传送专用安全落点映射（不改变渲染链 {@link #mapPosition} 的严格刚体语义）：
      * <ul>
      *   <li>当传入实体宽高尺寸时，将横向坐标按 {@code max(0.32, bbWidth * 0.5 + 0.02)} 安全内缩到

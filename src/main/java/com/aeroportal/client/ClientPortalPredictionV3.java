@@ -193,7 +193,7 @@ final class ClientPortalPredictionV3 {
         var mapped=PortalEndpointMapping.map(geometry(track.source(),old.source()),geometry(track.destination(),old.destination()),
                 src,dst,current,xo,xOld,alpha,p.getEyeHeight());
         Vector3d velocity=PortalTransform.mapRelativeVelocity(src,dst,new Vector3d(p.getDeltaMovement().x,p.getDeltaMovement().y,p.getDeltaMovement().z));
-        double sign=PortalTransform.exitSign(src,dst,current,velocity);
+        double sign=PortalTransform.exitSignForCrossing(src,dst,current,velocity);
         // 超远门对的目标区块在客户端从未加载：净空无从判定，但门对几何由链接包完整携带，
         // 刚体映射本身就是服务端在净空成立时采用的落点。按它预测，把"能不能站"留给服务端裁决。
         boolean exitChunkLoaded=mc.level.hasChunkAt(BlockPos.containing(mapped.current().x,mapped.current().y,mapped.current().z));
@@ -208,7 +208,7 @@ final class ClientPortalPredictionV3 {
                 p.getBbWidth(),p.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
         var exit=apertureCrossFeet.isPresent()&&mappedPlacementFeet.isPresent()
                 ? (exitChunkLoaded
-                    ? PortalExitPlacement.resolveMapped(dst,mappedPlacementFeet.get(),sign,p.getBbWidth(),p.getBbHeight(),
+                    ? PortalExitPlacement.resolveCrossing(src,dst,mappedPlacementFeet.get(),sign,p.getBbWidth(),p.getBbHeight(),
                         point->mc.level.noCollision(p,p.getBoundingBox().move(point.x-current.x,point.y-current.y,point.z-current.z)))
                     : Optional.of(new Vector3d(mappedPlacementFeet.get())))
                 : Optional.<Vector3d>empty();
@@ -251,14 +251,12 @@ final class ClientPortalPredictionV3 {
     }
     private static void writeState(LocalPlayer p,Vector3d current,Vector3d xo,Vector3d xOld,Vector3d velocity,
             PortalGeometry oldSrc,PortalGeometry oldDst,PortalGeometry src,PortalGeometry dst) {
-        var look=p.getLookAngle();
-        PortalTransform.YawPitch rotation=PortalTransform.lookAngles(
-                PortalTransform.rotateDirection(src,dst,new Vector3d(look.x,look.y,look.z)),p.getYRot());
+        // 与服务端同一套映射：水平↔竖直门对不能直接甩刚性 yaw（会硬掰头/翻到万向节附近）。
+        PortalTransform.YawPitch rotation=PortalTransform.mapViewAcross(
+                src,dst,p.getYRot(),p.getXRot(),p.getYRot());
         float yaw=rotation.yaw(),pitch=rotation.pitch();
-        float head=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
-                PortalTransform.lookVector(p.getYHeadRot(),p.getXRot())),p.getYHeadRot()).yaw();
-        float body=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
-                PortalTransform.lookVector(p.yBodyRot,0.0F)),p.yBodyRot).yaw();
+        float head=PortalTransform.mapViewAcross(src,dst,p.getYHeadRot(),p.getXRot(),p.getYHeadRot()).yaw();
+        float body=PortalTransform.mapViewAcross(src,dst,p.yBodyRot,0.0F,p.yBodyRot).yaw();
         var oldRot=ClientPortalTeleportPrediction.mapPreviousRotation(oldSrc,oldDst,p.yRotO,p.xRotO,yaw);
         var oldHead=ClientPortalTeleportPrediction.mapPreviousRotation(oldSrc,oldDst,p.yHeadRotO,p.xRotO,head);
         var oldBody=ClientPortalTeleportPrediction.mapPreviousRotation(oldSrc,oldDst,p.yBodyRotO,0.0F,body);

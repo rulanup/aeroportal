@@ -87,6 +87,35 @@ public final class PortalExitPlacement {
                 && centerV - supportV >= -1.0e-9 && centerV + supportV <= door.height() + 1.0e-9;
     }
 
+    /**
+     * 穿门落点（按门对朝向选择严格程度）。
+     *
+     * <p><b>为什么需要这一层：</b>水平↔竖直门对的眼位锚定映射会把脚位推到目标门<b>背面</b>
+     * （{@code R(up)} 与世界 up 不共线，竖直偏移 ≈ 2·eyeHeight ≈ 3.24 格）。实机表现就是
+     * "跳进地板门后被送到墙门背面一格、随即穿草方块掉下去"。
+     *
+     * <p>这里只对<b>混合朝向</b>的门对强制"落点在请求侧、离门平面至少一个安全净距"，
+     * 墙↔墙与地板↔地板仍走 {@link #resolveMapped} 的原语义（净空时保持严格刚体落点），
+     * 既有行为与断言因此不变。
+     */
+    public static Optional<Vector3d> resolveCrossing(PortalGeometry src, PortalGeometry dst, Vector3d mappedFeet,
+            double exitSign, double width, double height, Predicate<Vector3d> collisionFree) {
+        boolean mixed = PortalCrossingDetector.isHorizontalDoor(src)
+                != PortalCrossingDetector.isHorizontalDoor(dst);
+        Vector3d raw = new Vector3d(mappedFeet);
+        if (mixed) {
+            double sign = exitSign < 0.0 ? -1.0 : 1.0;
+            double support = PortalTransform.verticalAabbSupport(dst.normal(), width, height);
+            double minDepth = Math.max(PortalTransform.DEFAULT_EXIT_CLEARANCE,
+                    support + PortalTransform.ENTITY_COLLISION_SKIN);
+            double depth = dst.signedDistance(raw);
+            if (sign > 0.0 ? depth < minDepth : depth > -minDepth) {
+                raw.fma(sign * minDepth - depth, dst.normal());
+            }
+        }
+        return resolveMapped(dst, raw, exitSign, width, height, collisionFree);
+    }
+
     public static Optional<Vector3d> resolve(PortalGeometry src, PortalGeometry dst, Vector3d feet,
             double width, double height, Predicate<Vector3d> collisionFree) {
         Vector3d raw = PortalTransform.mapPosition(src,dst,feet);

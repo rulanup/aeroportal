@@ -361,7 +361,7 @@ public final class ClientPortalTeleportPrediction {
         var delta = player.getDeltaMovement();
         Vector3d velocity = PortalTransform.mapRelativeVelocity(src, dst,
                 new Vector3d(delta.x, delta.y, delta.z));
-        double exitSign = PortalTransform.exitSign(src, dst, feet, velocity);
+        double exitSign = PortalTransform.exitSignForCrossing(src, dst, feet, velocity);
         Vector3d eyeMappedFeet = PortalTransform.mapPlayerFeetViaEye(src,dst,feet,player.getEyeHeight());
         var snappedMappedFeet=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,eyeMappedFeet,
                 player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
@@ -369,7 +369,7 @@ public final class ClientPortalTeleportPrediction {
         boolean destinationLoaded=Minecraft.getInstance().level.hasChunkAt(BlockPos.containing(
                 snappedMappedFeet.get().x,snappedMappedFeet.get().y,snappedMappedFeet.get().z));
         Optional<Vector3d> placed=destinationLoaded
-                ? PortalExitPlacement.resolveMapped(dst,snappedMappedFeet.get(),exitSign,
+                ? PortalExitPlacement.resolveCrossing(src,dst,snappedMappedFeet.get(),exitSign,
                     player.getBbWidth(),player.getBbHeight(),point->Minecraft.getInstance().level.noCollision(player,
                             player.getBoundingBox().move(point.x-feet.x,point.y-feet.y,point.z-feet.z)))
                 : Optional.of(new Vector3d(snappedMappedFeet.get()));
@@ -420,13 +420,14 @@ public final class ClientPortalTeleportPrediction {
      */
     static void apply(LocalPlayer player, Vector3d newFeet, Vector3d newPreviousFeet,
                       Vector3d newEntityPreviousFeet, Vector3d velocity, Vector3d look, PortalGeometry src, PortalGeometry dst) {
-        PortalTransform.YawPitch rotation=PortalTransform.lookAngles(look,player.getYRot());
+        // 与服务端同一套映射：水平↔竖直门对不能直接甩刚性 yaw（会硬掰头/翻到万向节附近）。
+        PortalTransform.YawPitch rotation=PortalTransform.mapViewAcross(
+                src,dst,player.getYRot(),player.getXRot(),player.getYRot());
         float yaw=rotation.yaw();
         float pitch=rotation.pitch();
-        float headYaw=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
-                PortalTransform.lookVector(player.getYHeadRot(),player.getXRot())),player.getYHeadRot()).yaw();
-        float bodyYaw=PortalTransform.lookAngles(PortalTransform.rotateDirection(src,dst,
-                PortalTransform.lookVector(player.yBodyRot,0.0F)),player.yBodyRot).yaw();
+        float headYaw=PortalTransform.mapViewAcross(src,dst,player.getYHeadRot(),player.getXRot(),
+                player.getYHeadRot()).yaw();
+        float bodyYaw=PortalTransform.mapViewAcross(src,dst,player.yBodyRot,0.0F,player.yBodyRot).yaw();
         Rotation previous = mapPreviousRotation(src, dst, player.yRotO, player.xRotO, yaw);
         Rotation previousHead = mapPreviousRotation(src, dst, player.yHeadRotO, player.xRotO, headYaw);
         Rotation previousBody = mapPreviousRotation(src, dst, player.yBodyRotO, 0.0F, bodyYaw);
