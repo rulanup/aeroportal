@@ -386,20 +386,57 @@ class PortalCrossingDetectorTest {
     }
 
     /**
-     * 超出贴面容差的下沉（0.2）不得触发。
+     * 坑底静止贴面（{@code signedDistance = -0.5}）必须触发：这正是仓库实机复现的场景——
+     * 门面 {@code y = -59.5}、门框底面实体方块顶面 {@code y = -60.0}，玩家落入坑底后静止
+     * 贴在框底上，超出原 0.08 容差、落在放宽后的负方向窗口 {@code [-0.65, 0.08]} 内。
      *
-     * <p>先自检"仍在孔径内"，保证这条用例的 {@code empty} 只能来自容差边界，
-     * 而不是被孔径判据顺带挡掉——否则容差写多大都测不出来。
+     * <p>先自检"仍在孔径内"，保证这条用例的 {@code present} 只能来自放宽后的深度窗口，
+     * 而不是被孔径判据顺带放过。
+     */
+    @Test
+    void restingAtTheFloorGateSillDepthTriggers() {
+        PortalGeometry floor = flatFloorGate();
+        Vector3d feet = floor.fromLocal(new Vector3d(1.0, 1.0, -0.5));
+        assertEquals(-0.5, floor.signedDistance(feet), 1e-12, "夹具必须真的把脚压在平面下方 0.5");
+        assertTrue(PortalCrossingDetector.isFeetOverAperture(floor, feet, 0.6, 1.8),
+                "夹具必须仍落在孔径内，否则这条用例钉不住深度窗口");
+
+        assertTrue(PortalCrossingDetector.detectRestingCrossing(floor, feet, 1.62, 0.6, 1.8).isPresent(),
+                "坑底静止贴面（-0.5）落在放宽后的负方向窗口内，必须触发，否则落入坑底后不跳一下就永远不传");
+    }
+
+    /**
+     * 超出放宽后负方向窗口的下沉（0.75，窗口上限 0.65）不得触发。
+     *
+     * <p>先自检"仍在孔径内"，保证这条用例的 {@code empty} 只能来自深度窗口边界，
+     * 而不是被孔径判据顺带挡掉——否则窗口写多大都测不出来。
      */
     @Test
     void restingTooDeepDoesNotTrigger() {
         PortalGeometry floor = flatFloorGate();
-        Vector3d feet = floor.fromLocal(new Vector3d(1.0, 1.0, -0.2));
+        Vector3d feet = floor.fromLocal(new Vector3d(1.0, 1.0, -0.75));
+        assertTrue(PortalCrossingDetector.isFeetOverAperture(floor, feet, 0.6, 1.8),
+                "夹具必须仍落在孔径内，否则这条用例钉不住窗口边界");
+
+        assertTrue(PortalCrossingDetector.detectRestingCrossing(floor, feet, 1.62, 0.6, 1.8).isEmpty(),
+                "下沉 0.75 已超出放宽后的 0.65 负方向窗口，不得当成静止贴面");
+    }
+
+    /**
+     * 正方向（脚位在门面上方）没有放宽：超出原 0.08 贴面容差（0.2）的上方悬空姿势不得触发。
+     *
+     * <p>负方向窗口已放宽到 0.65，若正方向也被意外放宽，这条用例会从 empty 变成 present，
+     * 钉住"只放宽负方向"这个不变量。
+     */
+    @Test
+    void restingAboveThePlaneKeepsTheOriginalTolerance() {
+        PortalGeometry floor = flatFloorGate();
+        Vector3d feet = floor.fromLocal(new Vector3d(1.0, 1.0, 0.2));
         assertTrue(PortalCrossingDetector.isFeetOverAperture(floor, feet, 0.6, 1.8),
                 "夹具必须仍落在孔径内，否则这条用例钉不住容差边界");
 
         assertTrue(PortalCrossingDetector.detectRestingCrossing(floor, feet, 1.62, 0.6, 1.8).isEmpty(),
-                "下沉 0.2 已超出 0.08 贴面容差，不得当成静止贴面");
+                "正方向悬空 0.2 已超出未放宽的 0.08 贴面容差，不得当成静止贴面");
     }
 
     /**

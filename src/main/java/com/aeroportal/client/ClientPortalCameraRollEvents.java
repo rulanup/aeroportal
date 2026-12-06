@@ -96,6 +96,25 @@ public final class ClientPortalCameraRollEvents {
     }
 
     /**
+     * 混合朝向门对（水平 ↔ 竖直 90° 旋转）落地时起一段侧倾包络：在速度分量上叠加保底基准脉冲。
+     *
+     * <p>与 {@link #beginFromCrossing} 的唯一区别是改走
+     * {@link PortalCameraRollController#rollForMixedOrientationCrossing}：垂直自由落体穿过水平
+     * 地板门时速度几乎全在法向上，速度分量本身给不出可感知的侧倾，但门对的 90° 朝向突变理应有感，
+     * 所以只对"穿越前后朝向不同"（一端水平、一端竖直）的门对叠加这份保底量。平行/同朝向门对
+     * 继续走 {@link #beginFromCrossing}，不叠加基准脉冲。
+     *
+     * @param sideSign 几何符号：传入"玩家水平朝向与出口门横向轴"的点积符号，不是速度符号——
+     *                 该场景下横向速度趋近 0，其符号在浮点噪声里会随机抖动，用速度符号会让同一次
+     *                 近乎相同的穿越在左右两个方向随机乱跳。
+     */
+    public static void beginFromMixedOrientationCrossing(double lateralSpeed, double normalSpeed, double sideSign) {
+        PortalCameraRollController.begin(
+                PortalCameraRollController.rollForMixedOrientationCrossing(lateralSpeed, normalSpeed, sideSign),
+                System.nanoTime());
+    }
+
+    /**
      * 断线/换世界时清空包络。
      *
      * <p>为什么是 {@code LoggingOut} 而不是 {@code LoggingIn}：{@code Minecraft} 实例在换世界时是复用的，

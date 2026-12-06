@@ -92,6 +92,19 @@ public final class PortalCrossingDetector {
      */
     private static final double RESTING_SURFACE_EPS = 0.08;
 
+    /**
+     * 水平<b>地板</b>门向下沉陷方向的容差扩展（格），仅用于 {@code d} 为负（脚位落在门面下方/框内）的一侧。
+     *
+     * <p>地板门嵌在平地里时，门框底面实体方块顶面可以比门面低整整一格以内——仓库实机复现值正是
+     * 门面 {@code y = -59.5}、门框底面 {@code y = -60.0}，即 {@code signedDistance = -0.5}：玩家落入
+     * 坑底后静止贴在门框底面上，而不是贴在门面上。{@link #RESTING_SURFACE_EPS} 只覆盖 ±0.08 的贴面
+     * 抖动，够不到这个坑；0.65 留出余量覆盖 -0.5 的坑底再加浮点误差，而不是正好卡在 -0.5 的边界上。
+     *
+     * <p>只放宽负方向：正方向（脚位在门面上方）没有"框底更低"这个物理原因，继续用
+     * {@link #RESTING_SURFACE_EPS} 收紧，避免把"刚要往下探出门面"误判成贴面。
+     */
+    private static final double RESTING_SURFACE_DEEP_EPS = 0.65;
+
     private PortalCrossingDetector() {
     }
 
@@ -526,6 +539,12 @@ public final class PortalCrossingDetector {
      * <p>{@code eyeHeight} 只保留在签名里与 {@link #detectEyeApertureCrossing} 对齐：
      * 水平门的孔径判据是<b>脚位锚定</b>的（眼在平面上方 eyeHeight 处，永远等不到符号变化），
      * 这个参数不参与计算，也不做校验。
+     *
+     * <p>容差窗口对水平门是<b>非对称</b>的：{@code d} 落在
+     * {@code [-}{@link #RESTING_SURFACE_DEEP_EPS}{@code , }{@link #RESTING_SURFACE_EPS}{@code ]} 内才算贴面。
+     * 正方向（脚位在门面上方）没有理由放宽，仍收紧在 {@link #RESTING_SURFACE_EPS}；负方向（脚位落在
+     * 门面下方，典型是地板门嵌在平地里、框底比门面低的坑）放宽到 {@link #RESTING_SURFACE_DEEP_EPS}，
+     * 覆盖仓库实机复现的 {@code signedDistance = -0.5} 坑底静止不传的场景。
      */
     public static Optional<Crossing> detectRestingCrossing(PortalGeometry door, Vector3d feet,
             double eyeHeight, double width, double height) {
@@ -535,7 +554,8 @@ public final class PortalCrossingDetector {
         if (!isHorizontalDoor(door)) {
             return Optional.empty();
         }
-        if (!(Math.abs(door.signedDistance(feet)) <= RESTING_SURFACE_EPS)) {
+        double signedDistance = door.signedDistance(feet);
+        if (!(signedDistance <= RESTING_SURFACE_EPS && signedDistance >= -RESTING_SURFACE_DEEP_EPS)) {
             return Optional.empty();
         }
         Vector3d local = door.toLocal(feet);

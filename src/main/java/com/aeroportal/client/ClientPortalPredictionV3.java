@@ -250,7 +250,18 @@ final class ClientPortalPredictionV3 {
         try {
             double lateral = velocity.dot(dst.axisW());
             double normal = Math.abs(velocity.dot(dst.normal()));
-            ClientPortalCameraRollEvents.beginFromCrossing(Math.abs(lateral), normal, lateral >= 0.0 ? 1.0 : -1.0);
+            if (PortalCrossingDetector.isHorizontalDoor(src) != PortalCrossingDetector.isHorizontalDoor(dst)) {
+                // 混合朝向门对（水平 ↔ 竖直 90° 旋转）：垂直自由落体穿地板门时横向速度趋近 0，
+                // 速度分量给不出可感知的侧倾，但 90° 的朝向突变理应有感，叠加一份保底基准脉冲。
+                // sideSign 必须是几何符号而非速度符号——此时横向速度的符号在浮点噪声里会随机抖动，
+                // 用玩家水平朝向与出口门横向轴的点积符号才稳定。
+                double yawRadians = Math.toRadians(p.getYRot());
+                Vector3d facing = new Vector3d(-Math.sin(yawRadians), 0.0, Math.cos(yawRadians));
+                double sideSign = facing.dot(dst.axisW()) >= 0.0 ? 1.0 : -1.0;
+                ClientPortalCameraRollEvents.beginFromMixedOrientationCrossing(Math.abs(lateral), normal, sideSign);
+            } else {
+                ClientPortalCameraRollEvents.beginFromCrossing(Math.abs(lateral), normal, lateral >= 0.0 ? 1.0 : -1.0);
+            }
         } catch (RuntimeException ignored) {
             // 侧倾是纯表现层：任何异常都不该打断预测链路。
         }

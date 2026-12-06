@@ -146,6 +146,41 @@ public final class PortalCameraRollController {
         return clampRoll((float) signed);
     }
 
+    /**
+     * 混合朝向门对（水平 ↔ 竖直 90° 旋转）穿门时的保底基准横滚幅值（弧度）。
+     *
+     * <p>垂直自由落体穿过水平地板门时，速度几乎全在法向上，{@link #rollForCrossing} 算出的
+     * 横向占比趋近 0，穿越后画面没有任何倾斜脉冲。但门对本身做了 90° 旋转——出口是竖直墙门，
+     * 这段朝向突变理应有感。于是给混合门对一份与速度无关的保底基准脉冲，量级落在需求的
+     * 12°~15° 区间（取 13°，居中偏下，给速度分量留出余量再钳到 18° 上限）。
+     */
+    public static final float MIXED_ORIENTATION_BASELINE_ROLL = (float) Math.toRadians(13.0);
+
+    /**
+     * 混合朝向门对的横滚：{@link #rollForCrossing} 的速度分量与保底基准脉冲叠加。
+     *
+     * <p>两者是不同的物理原因，所以是加法而不是取大/取代：速度分量回答"是不是斜着擦过门"，
+     * 基准脉冲回答"门对本身是否做了 90° 旋转"。叠加后仍整体钳到 ±{@link #MAX_ROLL}——
+     * 基准脉冲不是额外配额，上限始终唯一。
+     *
+     * <p><b>{@code sideSign} 必须是几何符号，不是速度符号</b>：调用方应传入"玩家水平朝向
+     * 与出口门横向轴"的点积符号，而不是横向速度的符号。原因是本方法存在的场景——
+     * 垂直自由落体——横向速度本身趋近 0，其符号在浮点噪声里随正负抖动，若仍用速度符号，
+     * 同一次近乎相同的穿越会在左右两个方向随机乱跳。两个分量共用这同一个 {@code sideSign}，
+     * 不会互相矛盾。
+     *
+     * <p>非有限 {@code sideSign} 退化为只返回速度分量（此时 {@link #rollForCrossing} 本身
+     * 也已经因同一校验退化为 0）：坏输入不叠加基准脉冲，不该把 NaN 污染成一个看似正常的角度。
+     */
+    public static float rollForMixedOrientationCrossing(double lateralSpeed, double normalSpeed, double sideSign) {
+        float speedBased = rollForCrossing(lateralSpeed, normalSpeed, sideSign);
+        if (!Double.isFinite(sideSign)) {
+            return speedBased;
+        }
+        float baseline = sideSign >= 0.0 ? MIXED_ORIENTATION_BASELINE_ROLL : -MIXED_ORIENTATION_BASELINE_ROLL;
+        return clampRoll(speedBased + baseline);
+    }
+
     private static float clampRoll(float radians) {
         if (radians > MAX_ROLL) {
             return MAX_ROLL;

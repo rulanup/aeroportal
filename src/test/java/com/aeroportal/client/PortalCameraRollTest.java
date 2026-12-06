@@ -319,6 +319,65 @@ class PortalCameraRollTest {
         }
     }
 
+    // ------------------------------------------------------------------
+    // 混合朝向门对（水平 ↔ 竖直 90° 旋转）基准脉冲（rollForMixedOrientationCrossing）
+    // ------------------------------------------------------------------
+
+    @Test
+    void mixedOrientationZeroLateralSpeedStillGetsBaselinePulse() {
+        PortalCameraRollController.reset();
+        PortalCameraRollController.setEnabled(true);
+
+        // 对零横向速度调用“普通”换算：没有混合朝向补偿时必须是 0（对照组）。
+        assertEquals(0.0f, PortalCameraRollController.rollForCrossing(0.0, 5.0, 1.0), 1e-6f,
+                "普通换算下纯法向穿越不得侧倾（对照组）");
+
+        // 混合朝向门对：同样零横向速度，但门对本身做了 90° 旋转，必须拿到保底基准脉冲。
+        float mixed = PortalCameraRollController.rollForMixedOrientationCrossing(0.0, 5.0, 1.0);
+        assertEquals(PortalCameraRollController.MIXED_ORIENTATION_BASELINE_ROLL, mixed, 1e-4f,
+                "垂直自由落体穿地板门（横向速度≈0）必须拿到混合门对的保底基准脉冲，而不是 0");
+        assertTrue(Math.toDegrees(mixed) >= 12.0 && Math.toDegrees(mixed) <= 15.0,
+                "保底基准脉冲必须落在需求的 12°~15° 区间，实测 " + Math.toDegrees(mixed) + " 度");
+    }
+
+    @Test
+    void mixedOrientationBaselineRollNeverExceedsMaxRoll() {
+        PortalCameraRollController.reset();
+        PortalCameraRollController.setEnabled(true);
+
+        // 速度分量已经顶到 MAX_ROLL，叠加基准脉冲后仍必须被钳制在上限内，不得突破 18°。
+        float value = PortalCameraRollController.rollForMixedOrientationCrossing(1.0e6, 0.0, 1.0);
+        assertEquals(PortalCameraRollController.MAX_ROLL, value, 1e-4f,
+                "速度分量已顶满上限时，叠加基准脉冲后仍必须钳在 MAX_ROLL，不得突破 18°");
+    }
+
+    @Test
+    void mixedOrientationBaselineRollSignFollowsSideSignNotSpeedSign() {
+        PortalCameraRollController.reset();
+        PortalCameraRollController.setEnabled(true);
+
+        // sideSign 取负时，即使横向速度分量是正的幅值输入，结果符号仍必须跟 sideSign 走。
+        float negative = PortalCameraRollController.rollForMixedOrientationCrossing(0.0, 5.0, -1.0);
+        assertEquals(-PortalCameraRollController.MIXED_ORIENTATION_BASELINE_ROLL, negative, 1e-4f,
+                "sideSign 为负时，保底基准脉冲必须取负");
+
+        float positive = PortalCameraRollController.rollForMixedOrientationCrossing(0.0, 5.0, 1.0);
+        assertEquals(PortalCameraRollController.MIXED_ORIENTATION_BASELINE_ROLL, positive, 1e-4f,
+                "sideSign 为正时，保底基准脉冲必须取正");
+    }
+
+    @Test
+    void mixedOrientationNonFiniteSideSignDegradesToSpeedOnlyComponent() {
+        PortalCameraRollController.reset();
+        PortalCameraRollController.setEnabled(true);
+
+        // sideSign 非有限：rollForCrossing 自身也会退化为 0（见 NaN 校验），
+        // 混合朝向版本不得因此意外产生一个非零的基准脉冲。
+        float value = PortalCameraRollController.rollForMixedOrientationCrossing(5.0, 0.0, Double.NaN);
+        assertEquals(0.0f, value, 0.0f,
+                "sideSign 非有限时不得叠加基准脉冲，必须退化为纯速度分量的结果（此处为 0）");
+    }
+
     @Test
     void resetClearsTheState() {
         PortalCameraRollController.reset();
