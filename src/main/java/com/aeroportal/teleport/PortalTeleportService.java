@@ -511,6 +511,14 @@ public final class PortalTeleportService {
                     candidate.crossingPoint());
             if (exit != null) {
                 refreshSampleAfterTeleport(entity.getUUID(), candidate.link(), candidate.sideA(), exit, now);
+                // 单次穿越互斥锁：这条直通分支覆盖跨维度门，以及同维度但 AUTHORITATIVE_TELEPORT
+                // 的情形。玩家可能同时还挂着一个更早 tick 建立、尚未过期的 witness（比如客户端
+                // 稍后才协商成功，或该 witness 对应一扇不相关的门）。若不在此处清掉，expireWitnesses
+                // 之后会把这个陈旧 witness 当作真实候选再做一次独立传送，等效于同一玩家短时间内
+                // 被传送两次。直通传送已经权威地消费了这个实体本次穿越，必须让残留 witness 失效。
+                if (entity instanceof ServerPlayer teleportedPlayer) {
+                    cancelSweepWitness(teleportedPlayer, now);
+                }
             }
         }
     }
@@ -564,7 +572,10 @@ public final class PortalTeleportService {
             return;
         }
         Vector3d velocity=PortalTransform.mapRelativeVelocityForCrossing(src,dst,vector(player.getDeltaMovement()));
-        double sign=PortalTransform.exitSign(src,dst,current,velocity);
+        // 出口侧必须按穿越方向定（与 teleport()/handleClientSweep 同一套判据）：点判定会把
+        // 脚位仍在源门正面上方的水平地板门穿越误判成从背面进，导致 witness 超时恢复把玩家
+        // 送到目标竖门背面。四条传送入口必须统一走 exitSignForCrossing。
+        double sign=PortalTransform.exitSignForCrossing(src,dst,current,velocity);
         Vector3d sourceCrossFeet=candidate.crossingPoint();
         Vector3d mappedCrossEye=PortalTransform.mapPosition(src,dst,
                 new Vector3d(sourceCrossFeet).add(0,player.getEyeHeight(),0));
@@ -1073,10 +1084,13 @@ public final class PortalTeleportService {
         }
         PortalGeometry dst = (sideA ? link.b() : link.a()).resolve(links.frameProvider());
         Vec3 current = player.position();
-        Vector3d mappedVelocity = PortalTransform.mapRelativeVelocity(src, dst,
+        // 与 teleport()/handleClientSweep/recoverExpiredWitness 同一套判据：混合门对要阻尼，
+        // 出口侧要按穿越方向定。V2 协议此前各用了未阻尼的 mapRelativeVelocity 与旧点判定
+        // exitSign，是四条传送入口里另一处会把玩家误判送到目标竖门背面的路径。
+        Vector3d mappedVelocity = PortalTransform.mapRelativeVelocityForCrossing(src, dst,
                 new Vector3d(player.getDeltaMovement().x, player.getDeltaMovement().y,
                         player.getDeltaMovement().z));
-        double exitSign = PortalTransform.exitSign(src, dst, feetBefore, mappedVelocity);
+        double exitSign = PortalTransform.exitSignForCrossing(src, dst, feetBefore, mappedVelocity);
         Vector3d expectedExit = PortalTransform.mapPlayerFeetViaEye(src,dst,feetBefore,player.getEyeHeight());
         var snappedExpectedExit=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,expectedExit,
                 player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);

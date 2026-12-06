@@ -1843,6 +1843,119 @@ public class PortalTeleportGameTest {
         });
     }
 
+    /**
+     * 单次穿越互斥锁回归：直通传送分支（跨维度门）成功后，必须清掉该玩家残留的、尚未确认的
+     * witness —— 否则 {@code expireWitnesses} 会把它当独立候选再触发一次传送，等效于同一玩家
+     * 短时间内被传送两次。
+     *
+     * <p>第一阶段在同维度门对上驱动一次真实穿越采样并喂给 {@code applyPendingTeleports}，走
+     * {@code WAIT_FOR_CONFIRMATION} 分支建立一个挂起的 witness（模拟“客户端已本地预测、服务端
+     * 确认尚未到达”）。第二阶段在一扇独立的跨维度门上再采样一次并再次喂给
+     * {@code applyPendingTeleports}：跨维度候选永远走直通 {@code teleport()} 分支，这正是
+     * {@code cancelSweepWitness} 修复所覆盖的调用点。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "witnessMutex")
+    public static void testDirectTeleportClearsStaleWitnessAndExpireDoesNotRepeat(GameTestHelper helper) {
+        PortalLinkManager links = AeroPortals.links();
+        helper.assertTrue(links != null, "portal link manager not initialised");
+        ServerLevel overworld = helper.getLevel();
+        MinecraftServer server = overworld.getServer();
+        ServerLevel nether = server.getLevel(Level.NETHER);
+        helper.assertTrue(nether != null, "下界 ServerLevel 不存在，无法验证跨维度直通分支清理残留 witness");
+        boolean crossDimensionEnabled;
+        try {
+            crossDimensionEnabled = AeroPortalsConfig.ENABLE_CROSS_DIMENSION.get();
+        } catch (IllegalStateException configNotLoadedYet) {
+            crossDimensionEnabled = true;
+        }
+        helper.assertTrue(crossDimensionEnabled, "enableCrossDimension=false，跨维度直通分支被配置关掉了");
+
+        PredictionFixture f = predictionFixture(helper, 0.3, 0.0, 32.0, 0.0);
+        PortalLink netherLink = null;
+        try {
+            ServerPlayer player = f.player();
+            PortalTeleportService service = PortalTeleportService.instance();
+
+            // 阶段一：在夹具自带的同维度门对上驱动一次真实穿越采样，喂给 applyPendingTeleports。
+            // 连接已协商 V3（NetworkRegistry.configureMockConnection），所以这会走
+            // WAIT_FOR_CONFIRMATION 分支，建立一个挂起的 witness 而不会真正移动玩家——
+            // 这正是“客户端已本地预测、服务端确认尚未到达”的残留 witness 前置条件。
+            helper.assertTrue(scanCandidate(service, f, f.link()) == null,
+                    "首次采样不应直接产生候选，前置条件不成立");
+            setFixtureGameTime(player.serverLevel(), player.serverLevel().getGameTime() + 1);
+            player.setPos(f.sourceFeet().x, f.sourceFeet().y, f.sourceFeet().z);
+            Object witnessCandidate = scanCandidate(service, f, f.link());
+            helper.assertTrue(witnessCandidate != null, "穿门采样未产生候选，无法建立 witness 前置条件");
+            Map<UUID, Object> pendingA = new java.util.HashMap<>();
+            pendingA.put(player.getUUID(), witnessCandidate);
+            invokeApplyPendingTeleports(service, pendingA, server);
+            helper.assertTrue(pendingPredictionWitness(player.getUUID()) != null,
+                    "前置条件失败：同维度穿越没有建立挂起的 witness");
+            helper.assertTrue(f.connection().positionResets() == 0,
+                    "建立 witness 阶段不应下发任何权威位置包");
+
+            // 阶段二：另建一扇跨维度门并驱动一次独立穿越。跨维度候选在 applyPendingTeleports 里
+            // 永远跳过预测握手分支、直接调用 teleport()——这正是修复 cancelSweepWitness 的调用点。
+            BlockPos base = helper.absolutePos(new BlockPos(1, 1, 1));
+            int netherTargetX = NETHER_X + 256;
+            int netherTargetZ = NETHER_Z + 256;
+            ChunkPos destinationChunk = new ChunkPos(netherTargetX >> 4, netherTargetZ >> 4);
+            nether.getChunk(destinationChunk.x, destinationChunk.z);
+            for (int dx = -1; dx <= 3; dx++) {
+                for (int dz = -1; dz <= 3; dz++) {
+                    for (int dy = -2; dy <= 2; dy++) {
+                        nether.setBlockAndUpdate(new BlockPos(netherTargetX + dx, NETHER_Y + dy, netherTargetZ + dz),
+                                Blocks.AIR.defaultBlockState());
+                    }
+                }
+            }
+
+            // 跨维度门的源侧（overworld 侧）故意复用与夹具第一扇门完全相同的世界角点：
+            // 那片区域保证已经加载且可被实体搜索命中（夹具的门和玩家初始位置就在这里）。
+            // 若改用远离结构体的新偏移（例如 z+40），该区块未必处于 entity-ticking，
+            // handleSide 的实体搜索会静默找不到玩家——这正是文件开头
+            // testCrossDimensionTeleport 那段关于“已加载”不等于“entity-ticking”的坑。
+            // 两条 Link 共享同一个源矩形不会相互干扰：这里始终按指定的某一条 PortalLink
+            // 显式调用 scanCandidate，不会真的驱动 onServerTick 让两条 Link 都跑。
+            Vector3d netherSourceOrigin = new Vector3d(base.getX(), base.getY(), base.getZ());
+            Vector3d netherExit = new Vector3d(netherTargetX, NETHER_Y - 1, netherTargetZ);
+            netherLink = links.create(
+                    PortalEndpoint.world(netherSourceOrigin, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                    PortalEndpoint.world(netherExit, AXIS_W, AXIS_H, WIDTH, HEIGHT),
+                    overworld.dimension(), nether.dimension());
+
+            Vector3d beforePlane = new Vector3d(netherSourceOrigin.x + 1.0, netherSourceOrigin.y, netherSourceOrigin.z + 0.3);
+            Vector3d afterPlane = new Vector3d(netherSourceOrigin.x + 1.0, netherSourceOrigin.y, netherSourceOrigin.z - 0.2);
+            player.setPos(beforePlane.x, beforePlane.y, beforePlane.z);
+            helper.assertTrue(scanCandidate(service, f, netherLink) == null,
+                    "跨维度门首次采样不应直接产生候选");
+            setFixtureGameTime(player.serverLevel(), player.serverLevel().getGameTime() + 1);
+            player.setPos(afterPlane.x, afterPlane.y, afterPlane.z);
+            Object crossDimensionCandidate = scanCandidate(service, f, netherLink);
+            helper.assertTrue(crossDimensionCandidate != null, "跨维度穿越采样未产生候选");
+
+            Map<UUID, Object> pendingB = new java.util.HashMap<>();
+            pendingB.put(player.getUUID(), crossDimensionCandidate);
+            invokeApplyPendingTeleports(service, pendingB, server);
+
+            helper.assertTrue(player.level().dimension().equals(nether.dimension()),
+                    "跨维度直通传送没有真正把玩家送到下界");
+            helper.assertTrue(pendingPredictionWitness(player.getUUID()) == null,
+                    "直通传送成功后残留的 witness 没有被清空（单次穿越互斥锁缺失）");
+
+            long resetsAfterDirectTeleport = f.connection().positionResets();
+            helper.assertTrue(resetsAfterDirectTeleport >= 1, "跨维度直通传送没有下发权威位置包");
+
+            invokeExpireWitnesses(service, server);
+            helper.assertTrue(f.connection().positionResets() == resetsAfterDirectTeleport,
+                    "expireWitnesses 仍然对已清空的 witness 二次触发了一次传送");
+            helper.succeed();
+        } finally {
+            if (netherLink != null) links.remove(netherLink.id());
+            f.close();
+        }
+    }
+
     private static PortalPredictSweepPayload prepareSweep(PredictionFixture f,long sequence,Vector3d previous,
             Vector3d current,Vector3d claimOffset,boolean recovery) {
         PortalGeometry src=f.link().a().resolve(f.links().frameProvider());
@@ -2114,6 +2227,30 @@ public class PortalTeleportGameTest {
             Map<UUID,Object> pending=new java.util.HashMap<>();
             method.invoke(service,f.player().server,link,true,pending);
             return pending.get(f.player().getUUID());
+        } catch(ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+    }
+
+    /**
+     * 驱动生产 {@code applyPendingTeleports}（直通传送 + 预测握手两条分支都在这一个私有方法里）。
+     * 单次穿越互斥锁回归需要真实触发它，不能只读状态，所以用反射而不是新开测试专用公共 API。
+     */
+    private static void invokeApplyPendingTeleports(PortalTeleportService service,Map<UUID,Object> pending,
+            MinecraftServer server) {
+        try {
+            java.lang.reflect.Method method=PortalTeleportService.class.getDeclaredMethod("applyPendingTeleports",
+                    Map.class,MinecraftServer.class);
+            method.setAccessible(true);
+            method.invoke(service,pending,server);
+        } catch(ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+    }
+
+    /** 驱动生产 {@code expireWitnesses}，验证清空后的 witness 不会被当作过期候选再触发一次传送。 */
+    private static void invokeExpireWitnesses(PortalTeleportService service,MinecraftServer server) {
+        try {
+            java.lang.reflect.Method method=PortalTeleportService.class.getDeclaredMethod("expireWitnesses",
+                    MinecraftServer.class);
+            method.setAccessible(true);
+            method.invoke(service,server);
         } catch(ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
     }
     private static com.aeroportal.teleport.PortalPoseHistory servicePoseHistory(PortalTeleportService service) {
