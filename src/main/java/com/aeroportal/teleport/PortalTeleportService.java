@@ -619,7 +619,7 @@ public final class PortalTeleportService {
             refreshSampleAfterTeleport(id,candidate.link(),candidate.sideA(),current,now);
             return;
         }
-        var exit=PortalExitPlacement.resolveMapped(dst,snappedExit.orElseThrow(),sign,
+        var exit=PortalExitPlacement.resolveMappedEitherSide(src,dst,snappedExit.orElseThrow(),sign,
                 player.getBbWidth(),player.getBbHeight(),point->canPlacePlayer(player,point));
         if(exit.isEmpty()) {
             PortalTraversalDiagnostics.event("server.witness_cancelled",0L,id,candidate.link().id(),
@@ -893,7 +893,7 @@ public final class PortalTeleportService {
                 player.getBbWidth(),player.getBbHeight());
         if(snappedMappedFeet.isEmpty())
             return rejectSweep(player,payload,session,Reason.GEOMETRY,now,true);
-        var placed=PortalExitPlacement.resolveCrossing(src,dst,snappedMappedFeet.get(),exitSign,
+        var placed=PortalExitPlacement.resolveCrossingEitherSide(src,dst,snappedMappedFeet.get(),exitSign,
                 player.getBbWidth(),player.getBbHeight(), Math.hypot(velocity.x, velocity.z),
                 point->canPlacePlayer(player.serverLevel(),player,point));
         if(placed.isEmpty()) {
@@ -1424,7 +1424,8 @@ public final class PortalTeleportService {
             if (!target.hasChunkAt(mappedCell) && !ensureChunkForPlacement(target, mappedCell)) {
                 return null;
             }
-            var placed = PortalExitPlacement.resolveCrossing(src,dst,mappedFeet,exitSign,
+            // 两侧兜底：约定侧被方块挡住时退到对侧，而不是把"已经穿过去了"判成"什么都没发生"。
+            var placed = PortalExitPlacement.resolveCrossingEitherSide(src,dst,mappedFeet,exitSign,
                     player.getBbWidth(),player.getBbHeight(), Math.hypot(newVel.x, newVel.z),
                     point -> canPlacePlayer(target, player, point));
             if (placed.isEmpty()) {

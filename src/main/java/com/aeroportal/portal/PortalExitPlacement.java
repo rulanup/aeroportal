@@ -29,6 +29,11 @@ public final class PortalExitPlacement {
     public static final double MIXED_DOOR_FAST_EXIT_SPEED = PortalTransform.MIXED_DOOR_MAX_HORIZONTAL_SPEED;
 
     private PortalExitPlacement() { }
+
+    /** 混合朝向门对（水平 ↔ 竖直）：落点侧向需要兜底的唯一一类门对。 */
+    private static boolean isMixedDoorPair(PortalGeometry src, PortalGeometry dst) {
+        return PortalCrossingDetector.isHorizontalDoor(src) != PortalCrossingDetector.isHorizontalDoor(dst);
+    }
     /** Maps a player by eye, requires its projected upright box to fit, then applies collision correction. */
     public static Optional<Vector3d> resolvePlayer(PortalGeometry src, PortalGeometry dst, Vector3d sourceFeet,
             double eyeHeight, double exitSign, double width, double height, Predicate<Vector3d> collisionFree) {
@@ -203,6 +208,59 @@ public final class PortalExitPlacement {
             }
         }
         return resolveMapped(dst, raw, exitSign, width, height, collisionFree);
+    }
+
+    /**
+     * 落点的<b>两侧兜底</b>版本：先按约定侧（{@code exitSign}）放置，放不下再试对侧。
+     *
+     * <p><b>为什么必须有这一层：</b>{@link #resolveCrossing} 只沿<b>一个</b>法向找位置，最多外推
+     * {@code support + ENTITY_COLLISION_SKIN}（≈0.32 格）。目标门某一侧被方块挡住（门框、背面地形、
+     * 刚穿过来的那扇门自己的框体）时它返回 {@code empty}，而上层把 {@code empty} 直接当成
+     * 「这次穿越不成立」：权威传送什么都不做、客户端发 preflight abort 并让服务端取消 witness，
+     * 实机表现就是「人已经穿过门面，却完全没有传送」。
+     *
+     * <p><b>只对混合朝向门对（水平 ↔ 竖直）开放。</b>墙↔墙的映射是精确刚体，落点被方块占住就是
+     * 真的"没地方站"，既有契约要求此时<b>不传送</b>并原地恢复（{@code testBlockedSweepWitnessRecovers...}
+     * 钉住这条安全语义）；而混合门对的眼位锚定本来就会把落点甩到门另一侧 1.6~1.9 格深处，
+     * 约定侧不可站时对侧才是"同一扇门的另一个出口"，退过去比什么都不做更符合玩家预期。
+     *
+     * <p>约定侧能放下时逐位返回它的结果，因此既有行为不变。
+     */
+    public static Optional<Vector3d> resolveCrossingEitherSide(PortalGeometry src, PortalGeometry dst,
+            Vector3d mappedFeet, double exitSign, double width, double height, double exitHorizontalSpeed,
+            Predicate<Vector3d> collisionFree) {
+        Optional<Vector3d> preferred = resolveCrossing(src, dst, mappedFeet, exitSign, width, height,
+                exitHorizontalSpeed, collisionFree);
+        if (preferred.isPresent() || !isMixedDoorPair(src, dst)) {
+            return preferred;
+        }
+        return resolveCrossing(src, dst, mappedFeet, -exitSign, width, height, exitHorizontalSpeed, collisionFree);
+    }
+
+    /**
+     * {@link #resolveCrossingEitherSide} 的"已映射脚位"版本（witness 超时恢复用）。
+     *
+     * <p><b>对侧重试必须先跨过门面。</b>{@link #resolveMapped} 只从给定点沿法向最多外推
+     * {@code support + ENTITY_COLLISION_SKIN}（≈0.32 格）。眼位锚定映射在混合门对下会把落点甩到门
+     * 另一侧 1.6~1.9 格深处，直接拿 {@code -exitSign} 再调一次 {@code resolveMapped} 只能挪 0.32 格，
+     * 永远回不到对侧可站区域——这正是"从下往上飞穿、背面是地形时什么都不发生"的成因。
+     * 所以这里先按对侧把落点归一化到最小净距（与 {@link #resolveCrossing} 同一口径），再外推。
+     */
+    public static Optional<Vector3d> resolveMappedEitherSide(PortalGeometry src, PortalGeometry dst,
+            Vector3d mappedFeet, double exitSign, double width, double height,
+            Predicate<Vector3d> collisionFree) {
+        Optional<Vector3d> preferred = resolveMapped(dst, mappedFeet, exitSign, width, height, collisionFree);
+        if (preferred.isPresent() || !isMixedDoorPair(src, dst)) {
+            return preferred;
+        }
+        double opposite = exitSign < 0.0 ? 1.0 : -1.0;
+        double minDepth = minDepthFor(dst, width, height, 0.0);
+        Vector3d flipped = new Vector3d(mappedFeet);
+        double depth = dst.signedDistance(flipped);
+        if (opposite > 0.0 ? depth < minDepth : depth > -minDepth) {
+            flipped.fma(opposite * minDepth - depth, dst.normal());
+        }
+        return resolveMapped(dst, flipped, opposite, width, height, collisionFree);
     }
 
     /**

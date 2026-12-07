@@ -1037,6 +1037,173 @@ public class PortalTeleportGameTest {
     }
 
     /**
+     * 实机回归：带水平初速度<b>抛物线</b>跳入水平门，必须稳定传送到竖门出口，不得掉穿。
+     *
+     * <p>场景量级取自真实跳跃：横向 0.6 格/tick、竖直 -0.75 格/tick，一帧内同时横向移动并穿过门面。
+     * 这条用例钉住「斜向轨迹 + 水平门」的完整服务端链路：采样连续性、脚位轨迹插值、穿越点吸附、
+     * 落点外推，任何一步返回 empty 都表现为「掉穿过去、不传送」。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 140, batch = "floorparabola")
+    public static void testParabolicJumpIntoFloorGateStillTeleports(GameTestHelper helper) {
+        PredictionFixture fixture = predictionFixture(helper, .3, 10.0, 128.0, 0.0);
+        PortalLink link = null;
+        try {
+            ServerPlayer player = fixture.player();
+            ServerLevel level = player.serverLevel();
+            double planeY = player.getY();
+            Vector3d sourceOrigin = new Vector3d(player.getX() - 1.0, planeY, player.getZ() + 1.58);
+            Vector3d wallOrigin = new Vector3d(player.getX() + 33.0, planeY + 20.0, player.getZ() + 40.0);
+            clearDestinationLandingArea(level, wallOrigin);
+            // 正面出口被方块占住（门框/背侧地形都可能这样）：落点必须退到背面，而不是"不传送"。
+            BlockPos blockedFront = BlockPos.containing(wallOrigin.x + 1.0, wallOrigin.y + 0.5, wallOrigin.z);
+            var savedFront = level.getBlockState(blockedFront);
+            level.setBlockAndUpdate(blockedFront, Blocks.GRASS_BLOCK.defaultBlockState());
+            link = fixture.links().create(
+                    PortalEndpoint.world(sourceOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2.0, 3.0),
+                    PortalEndpoint.world(wallOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0),
+                    level.dimension(), level.dimension());
+            PortalGeometry src = link.a().resolve(fixture.links().frameProvider());
+            PortalGeometry dst = link.b().resolve(fixture.links().frameProvider());
+
+            Vector3d previousFeet = src.fromLocal(new Vector3d(0.6, 1.5, 0.40));
+            Vector3d currentFeet = src.fromLocal(new Vector3d(1.2, 1.5, -0.35));
+            var crossing = PortalCrossingDetector.detectEyeApertureCrossing(src, src, previousFeet, currentFeet,
+                            player.getEyeHeight(), player.getBbWidth(), player.getBbHeight())
+                    .orElseThrow(() -> new net.minecraft.gametest.framework.GameTestAssertException(
+                            "fixture must cross the floor plane diagonally"));
+            helper.assertTrue(crossing.local().x > 0.6 && crossing.local().x < 1.2,
+                    "diagonal crossing point must interpolate horizontally: " + crossing.local());
+
+            scheduleTraversal(helper, fixture, link, previousFeet, currentFeet,
+                    new Vector3d(0.6, -0.75, 0.0), 10, () -> {
+                        try {
+                            Vector3d landed = new Vector3d(player.getX(), player.getY(), player.getZ());
+                            helper.assertTrue(landed.distance(previousFeet) > 16.0,
+                                    "a parabolic jump into a floor gate must teleport; the player fell through "
+                                            + "instead: " + landed);
+                            helper.assertTrue(dst.signedDistance(landed) < -0.2,
+                                    "with the front blocked the landing must fall back to the wall back, depth="
+                                            + dst.signedDistance(landed));
+                            helper.assertTrue(PortalExitPlacement.isPlayerApertureFit(dst, landed,
+                                            player.getBbWidth(), player.getBbHeight()),
+                                    "the exit must fit the destination aperture, got " + landed);
+                            helper.succeed();
+                        } finally {
+                            level.setBlockAndUpdate(blockedFront, savedFront);
+                        }
+                    });
+            link = null; // 清理责任已转交给延时断言回调
+        } finally {
+            if (link != null) {
+                fixture.links().remove(link.id());
+                fixture.close();
+            }
+        }
+    }
+
+    /**
+     * 实机回归：从水平门<b>背面（下方）</b>向上飞穿，必须同样触发穿越并送达目标门。
+     *
+     * <p>量级取自创造飞行/鞘翅：+1.15 格/tick。钉住「双向检测」与「不因单向过滤/滞回而吞掉向上穿越」。
+     * 按刚体约定（{@code d -> -d}），背面进的落点在目标竖门<b>背面</b>（{@code signedDistance < 0}）。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 140, batch = "floorupward")
+    public static void testFlyingUpThroughFloorGateFromBelowTeleports(GameTestHelper helper) {
+        PredictionFixture fixture = predictionFixture(helper, .3, 10.0, 128.0, 0.0);
+        PortalLink link = null;
+        try {
+            ServerPlayer player = fixture.player();
+            ServerLevel level = player.serverLevel();
+            double planeY = player.getY();
+            Vector3d sourceOrigin = new Vector3d(player.getX() - 1.0, planeY, player.getZ() + 1.58);
+            Vector3d wallOrigin = new Vector3d(player.getX() + 33.0, planeY + 20.0, player.getZ() + 40.0);
+            clearDestinationLandingArea(level, wallOrigin);
+            // 背面出口被两格厚的实体地形占住（水平门 ↔ 竖门对里，竖门背面常常正是地形本体）：
+            // 落点必须退到正面，而不是"不传送"。
+            Map<BlockPos, net.minecraft.world.level.block.state.BlockState> savedBack = new java.util.HashMap<>();
+            for (int behind = 1; behind <= 2; behind++) {
+                BlockPos cell = BlockPos.containing(wallOrigin.x + 1.0, wallOrigin.y + 0.5, wallOrigin.z - behind);
+                savedBack.put(cell, level.getBlockState(cell));
+                level.setBlockAndUpdate(cell, Blocks.STONE.defaultBlockState());
+            }
+            link = fixture.links().create(
+                    PortalEndpoint.world(sourceOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2.0, 3.0),
+                    PortalEndpoint.world(wallOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0),
+                    level.dimension(), level.dimension());
+            PortalGeometry src = link.a().resolve(fixture.links().frameProvider());
+            PortalGeometry dst = link.b().resolve(fixture.links().frameProvider());
+
+            Vector3d previousFeet = src.fromLocal(new Vector3d(1.0, 1.5, -0.90));
+            Vector3d currentFeet = src.fromLocal(new Vector3d(1.0, 1.5, 0.25));
+            var crossing = PortalCrossingDetector.detectEyeApertureCrossing(src, src, previousFeet, currentFeet,
+                            player.getEyeHeight(), player.getBbWidth(), player.getBbHeight())
+                    .orElseThrow(() -> new net.minecraft.gametest.framework.GameTestAssertException(
+                            "fixture must cross the floor plane upwards"));
+            helper.assertTrue(Math.abs(crossing.t() - 0.90 / 1.15) < 1e-6,
+                    "upward crossing must interpolate on the swept segment: t=" + crossing.t());
+
+            scheduleTraversal(helper, fixture, link, previousFeet, currentFeet,
+                    new Vector3d(0.0, 1.15, 0.0), 10, () -> {
+                        try {
+                            Vector3d landed = new Vector3d(player.getX(), player.getY(), player.getZ());
+                            helper.assertTrue(landed.distance(previousFeet) > 16.0,
+                                    "flying up through a floor gate must teleport; the player passed straight "
+                                            + "through: " + landed);
+                            helper.assertTrue(dst.signedDistance(landed) > 0.2,
+                                    "with the back blocked the landing must fall back to the wall front, depth="
+                                            + dst.signedDistance(landed));
+                            helper.assertTrue(PortalExitPlacement.isPlayerApertureFit(dst, landed,
+                                            player.getBbWidth(), player.getBbHeight()),
+                                    "the exit must fit the destination aperture, got " + landed);
+                            helper.succeed();
+                        } finally {
+                            savedBack.forEach(level::setBlockAndUpdate);
+                        }
+                    });
+            link = null; // 清理责任已转交给延时断言回调
+        } finally {
+            if (link != null) {
+                fixture.links().remove(link.id());
+                fixture.close();
+            }
+        }
+    }
+
+    /**
+     * 让<b>生产服务端 tick</b>自己完成一次穿越：先把玩家放在穿门前姿势（第 1 tick 建立采样），
+     * 下一 tick 移到穿门后姿势，随后由 {@code onServerTick} 每 tick 扫描、判定、执行传送，
+     * {@code waitTicks} 之后运行断言并清理夹具。
+     *
+     * <p>全程不发任何 {@code ServerboundMovePlayerPacket}，也<b>不改写服务端游戏时钟</b>：
+     * 穿越完全由服务端采样判定（正是「客户端没预测成功时服务端仍须自己兜住」那条路径）。
+     * 曾经用手工推进 {@code setFixtureGameTime} 驱动，实测会把同一批次里 Sable 的物理用例
+     * 打成"子层级穿墙"（{@code physicstest.testcontinuouscollision}），所以改为走真实 tick。
+     */
+    private static void scheduleTraversal(GameTestHelper helper, PredictionFixture fixture, PortalLink link,
+            Vector3d previousFeet, Vector3d currentFeet, Vector3d delta, int waitTicks, Runnable assertions) {
+        ServerPlayer player = fixture.player();
+        player.setNoGravity(true);
+        player.setPos(previousFeet.x, previousFeet.y, previousFeet.z);
+        player.setDeltaMovement(delta.x, delta.y, delta.z);
+        player.xo = previousFeet.x; player.yo = previousFeet.y; player.zo = previousFeet.z;
+        player.xOld = previousFeet.x; player.yOld = previousFeet.y; player.zOld = previousFeet.z;
+        fixture.listener().resetPosition();
+        helper.runAfterDelay(1, () -> {
+            player.setPos(currentFeet.x, currentFeet.y, currentFeet.z);
+            player.setDeltaMovement(delta.x, delta.y, delta.z);
+            player.xo = previousFeet.x; player.yo = previousFeet.y; player.zo = previousFeet.z;
+        });
+        helper.runAfterDelay(waitTicks, () -> {
+            try {
+                assertions.run();
+            } finally {
+                fixture.links().remove(link.id());
+                fixture.close();
+            }
+        });
+    }
+
+    /**
      * 实机回归（{@code f485a5f} 部署后复现）：玩家落在水平地板门的<b>坑底</b>静止、<b>不跳跃</b>，
      * 必须自动触发<b>单次</b>传送，并从目标竖门的<b>正面</b>走出。
      *

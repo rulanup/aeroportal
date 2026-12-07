@@ -212,7 +212,7 @@ final class ClientPortalPredictionV3 {
                 p.getBbWidth(),p.getBbHeight());
         var exit=apertureCrossFeet.isPresent()&&mappedPlacementFeet.isPresent()
                 ? (exitChunkLoaded
-                    ? PortalExitPlacement.resolveCrossing(src,dst,mappedPlacementFeet.get(),sign,p.getBbWidth(),p.getBbHeight(),
+                    ? PortalExitPlacement.resolveCrossingEitherSide(src,dst,mappedPlacementFeet.get(),sign,p.getBbWidth(),p.getBbHeight(),
                         Math.hypot(velocity.x,velocity.z),
                         point->mc.level.noCollision(p,p.getBoundingBox().move(point.x-current.x,point.y-current.y,point.z-current.z)))
                     : Optional.of(new Vector3d(mappedPlacementFeet.get())))

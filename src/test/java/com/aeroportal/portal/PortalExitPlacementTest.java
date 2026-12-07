@@ -1,5 +1,6 @@
 package com.aeroportal.portal;
 
+import java.util.function.Predicate;
 import org.joml.Vector3d;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -165,6 +166,73 @@ class PortalExitPlacementTest {
     @Test void blockedDestinationIsRejectedRatherThanReturningAnEmbeddedEndpoint() {
         assertTrue(PortalExitPlacement.resolve(a,b,new Vector3d(1,0,-.02),.6,1.8,p->false).isEmpty());
     }
+    // ---------------------------------------------------------------------------------------------
+    // 混合朝向门对的"两侧兜底"：约定侧被方块挡住时必须退到对侧，而不是把已经发生的穿越判成没发生。
+    // 墙↔墙不走兜底（映射是精确刚体，被挡住就是真的没地方站，既有安全契约要求不传送）。
+    // ---------------------------------------------------------------------------------------------
+
+    private static PortalGeometry floorDoor() {
+        return new PortalGeometry(new Vector3d(9095, -59.5, 101200), new Vector3d(1, 0, 0),
+                new Vector3d(0, 0, -1), 2, 3);
+    }
+
+    private static PortalGeometry wallDoor() {
+        return new PortalGeometry(new Vector3d(9095, -59.0, 101200), new Vector3d(1, 0, 0),
+                new Vector3d(0, 1, 0), 2, 3);
+    }
+
+    /**
+     * 背面被挡住的混合门对：约定侧（背面）不可站时必须退到正面。
+     *
+     * <p>这条同时钉住"眼位锚定会把落点甩到门另一侧 1.6~1.9 格深处"这个前提：只有先跨过门面，
+     * 对侧才可能被找到；单纯换符号再外推 0.32 格永远回不去。
+     */
+    @Test void mixedDoorExitFallsBackToTheOtherSideWhenTheConventionSideIsBlocked() {
+        PortalGeometry floor = floorDoor();
+        PortalGeometry wall = wallDoor();
+        Vector3d behind = new Vector3d(9096, -59.0, 101198.13);
+        assertEquals(-1.87, wall.signedDistance(behind), 1e-9, "夹具落点必须在竖门背面 1.87 格处");
+        Predicate<Vector3d> onlyFrontFree = point -> wall.signedDistance(point) > 0.2;
+
+        assertTrue(PortalExitPlacement.resolveMapped(wall, behind, -1.0, .6, 1.8, onlyFrontFree).isEmpty(),
+                "约定侧被挡住时必须返回 empty（既有语义）");
+        assertTrue(PortalExitPlacement.resolveMapped(wall, behind, 1.0, .6, 1.8, onlyFrontFree).isEmpty(),
+                "只换符号不够：外推上限 0.32 格，跨不过 1.87 格的深度差");
+
+        var flipped = PortalExitPlacement.resolveMappedEitherSide(floor, wall, behind, -1.0, .6, 1.8, onlyFrontFree);
+        assertTrue(flipped.isPresent(), "混合门对的对侧兜底必须给出落点");
+        assertTrue(wall.signedDistance(flipped.get()) > 0.2,
+                "兜底落点必须在正面，实际深度=" + wall.signedDistance(flipped.get()));
+
+        var placed = PortalExitPlacement.resolveCrossingEitherSide(floor, wall, behind, -1.0, .6, 1.8, 0.0,
+                onlyFrontFree);
+        assertTrue(placed.isPresent(), "resolveCrossing 的对侧兜底同样必须给出落点");
+        assertTrue(wall.signedDistance(placed.get()) > 0.2,
+                "兜底落点必须在正面，实际深度=" + wall.signedDistance(placed.get()));
+    }
+
+    /** 约定侧能放下时，兜底版本必须逐位返回约定侧的结果（既有行为不变）。 */
+    @Test void mixedDoorExitKeepsTheConventionSideWhenItIsFree() {
+        PortalGeometry floor = floorDoor();
+        PortalGeometry wall = wallDoor();
+        Vector3d inFront = new Vector3d(9096, -59.0, 101200.32);
+        var direct = PortalExitPlacement.resolveMapped(wall, inFront, 1.0, .6, 1.8, point -> true).orElseThrow();
+        var either = PortalExitPlacement.resolveMappedEitherSide(floor, wall, inFront, 1.0, .6, 1.8,
+                point -> true).orElseThrow();
+        assertEquals(0.0, either.distance(direct), 0.0, "约定侧可站时必须原样返回，不得改走对侧");
+    }
+
+    /** 墙↔墙不做两侧兜底：落点被挡住就是真的没地方站，必须拒绝（既有安全契约）。 */
+    @Test void wallToWallExitStaysStrictWhenBlocked() {
+        Vector3d behind = new Vector3d(33, 0, 0.0);
+        Predicate<Vector3d> nothingFree = point -> false;
+        assertTrue(PortalExitPlacement.resolveCrossingEitherSide(a, b, behind, 1.0, .6, 1.8, 0.0, nothingFree)
+                        .isEmpty(),
+                "墙↔墙落点被挡住时必须拒绝，不得退到墙的另一侧");
+        assertTrue(PortalExitPlacement.resolveMappedEitherSide(a, b, behind, 1.0, .6, 1.8, nothingFree).isEmpty(),
+                "墙↔墙落点被挡住时必须拒绝，不得退到墙的另一侧");
+    }
+
     /**
      * 落点横向擦边时必须能收进门洞，否则"检测通过、放置失败"会让玩家永久卡在门口。
      *
