@@ -123,17 +123,20 @@ class FloorToWallCrossingTest {
     // ================================================== 混合门对的速度阻尼 / 限速 / 出口净距
 
     /**
-     * 落地速度只能被<b>削掉</b>，不能被 90° 旋转 1:1 搬成水平速度。
+     * 地板门 → 墙门：下落速度按刚体旋转 1:1 变成出口水平速度，<b>不做阻尼衰减</b>。
      *
-     * <p>地板门 → 墙门的 {@code R} 把世界 {@code -Y} 映到世界 {@code +Z}：{@code (0,-0.9,0)}
-     * 映射后是 {@code (0,0,0.9)}。不加阻尼时这就是"0.9 格/tick 的横向炮弹"，实机表现为甩飞；
-     * 混合门对的 0.35 阻尼把它压到 {@code 0.315}，正好是"落地后还剩半步前冲"的设计值。
+     * <p>实机要求：抛物线穿过水平门时入射速度矢量按门对旋转矩阵<b>完整保留</b>。地板门 → 墙门的
+     * {@code R} 把世界 {@code -Y} 映到世界 {@code +Z}，{@code (0,-0.9,0)} 映射后必须是
+     * {@code (0,0,0.9)}——这份 0.9 格/tick 的横向初速就是"跳进地板门被抛出去"的动量本身。
+     * 历史上的 0.35 阻尼把它削成 {@code 0.315}（只剩 35%），实测表现正是"出口冲量丢失"。
+     * 安全阀 {@link PortalTransform#MIXED_DOOR_MAX_HORIZONTAL_SPEED} 只挡终端速度那类极端输入，
+     * 由 {@link #horizontalSpeedIsCappedAtTheSafetyValve()} 单独钉住。
      *
-     * <p>同时钉住反向契约：墙↔墙（{@code R(up) == up}）不得进入阻尼分支，
-     * 必须与 {@link PortalTransform#mapRelativeVelocity} <b>逐位</b>相同——否则既有的墙↔墙手感回归。
+     * <p>同时钉住反向契约：墙↔墙（{@code R(up) == up}）必须与
+     * {@link PortalTransform#mapRelativeVelocity} <b>逐位</b>相同——否则既有的墙↔墙手感回归。
      */
     @Test
-    void floorToWallFallingSpeedIsDampedNotTurnedIntoALaunch() {
+    void floorToWallFallingSpeedIsFullyPreserved() {
         PortalGeometry floor = floorGate();
         PortalGeometry wall = wallGate();
         Vector3d relative = new Vector3d(0, -0.9, 0);
@@ -142,12 +145,13 @@ class FloorToWallCrossingTest {
         assertEquals(0.9, Math.hypot(undamped.x, undamped.z), 1.0e-9,
                 "前提：不加阻尼时下落速度被整根搬成水平速度，实际 " + undamped);
 
-        Vector3d damped = PortalTransform.mapRelativeVelocityForCrossing(floor, wall, relative);
-        double horizontal = Math.hypot(damped.x, damped.z);
-        assertEquals(0.315, horizontal, 1.0e-9,
-                "混合门对的下落速度必须乘 0.35 阻尼（0.9 × 0.35），实际 " + damped);
-        assertTrue(horizontal < Math.abs(relative.y),
-                "输出水平模长必须小于输入的下落速度 " + Math.abs(relative.y) + "，实际 " + horizontal);
+        Vector3d out = PortalTransform.mapRelativeVelocityForCrossing(floor, wall, relative);
+        double horizontal = Math.hypot(out.x, out.z);
+        assertEquals(0.9, horizontal, 1.0e-9,
+                "入射动量必须完整保留（不做阻尼衰减），实际 " + out);
+        assertEquals(0.9, out.z, 1.0e-9, "下落速度必须原样转成出口 +Z 水平速度，实际 " + out);
+        assertEquals(0.0, out.x, 1.0e-9, "纯竖直输入不得凭空造出 X 分量，实际 " + out);
+        assertEquals(0.0, out.y, 1.0e-9, "映射后竖直分量必须为 0，实际 " + out);
 
         PortalGeometry wallA = new PortalGeometry(new Vector3d(0, 64, 0),
                 new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
@@ -161,19 +165,21 @@ class FloorToWallCrossingTest {
     }
 
     /**
-     * 高空砸落：线性阻尼不够（输入越大输出越大），必须再有等比硬顶。
+     * 高空砸落（终端速度）：必须还有一道等比硬顶，且方向不变。
      *
-     * <p>{@code (0,-3.0,0)} 映射成 {@code (0,0,3.0)}，阻尼后仍有 {@code 1.05}，仍远超玩家能理解的量级；
-     * 等比缩放把它压到 {@link PortalTransform#MIXED_DOOR_MAX_HORIZONTAL_SPEED}，且方向（+Z）不变。
+     * <p>{@code (0,-3.0,0)} 映射成 {@code (0,0,3.0)}，超过安全阀
+     * {@link PortalTransform#MIXED_DOOR_MAX_HORIZONTAL_SPEED}（1.5 格/tick ≈ 30 m/s），
+     * 等比缩放把它压到该上限，方向（+Z）不变。正常跳跃/小跳的竖直速度远低于阈值
+     * （1 格高约 0.6、3 格高约 1.5 以内），因此"完整保留"与"极端输入有闸"两条可以同时成立。
      */
     @Test
-    void horizontalSpeedIsCappedAtTheDampedLimit() {
+    void horizontalSpeedIsCappedAtTheSafetyValve() {
         Vector3d relative = new Vector3d(0, -3.0, 0);
         Vector3d out = PortalTransform.mapRelativeVelocityForCrossing(floorGate(), wallGate(), relative);
         double horizontal = Math.hypot(out.x, out.z);
 
-        assertEquals(0.32, horizontal, 1.0e-9,
-                "混合门对出口水平速度必须被硬顶在 0.32 格/tick，实际 " + out);
+        assertEquals(1.5, horizontal, 1.0e-9,
+                "混合门对出口水平速度必须被硬顶在安全阀 1.5 格/tick，实际 " + out);
         assertEquals(PortalTransform.MIXED_DOOR_MAX_HORIZONTAL_SPEED, horizontal, 1.0e-9,
                 "硬顶必须与常量同源，实际 " + horizontal);
         assertTrue(horizontal < Math.abs(relative.y),
@@ -183,15 +189,15 @@ class FloorToWallCrossingTest {
     }
 
     /**
-     * 阻尼只作用在水平面上：y 分量必须<b>逐位</b>沿用 {@link PortalTransform#mapRelativeVelocity} 的结果。
+     * 混合门对的速度映射必须与刚体旋转<b>逐位一致</b>（三个分量都是），不做任何分量级缩放。
      *
      * <p>若连 y 一起缩，从地板门出来的玩家会"掉不动"（重力被凭空吃掉一部分）；
-     * 若 y 走另一套算式，重力积分拿到的就不是同一个数，落地时间会漂。
-     * 末一条断言（水平模长恰为 0.35 × 映射后水平模长）同时证明这一路真的进了混合分支——
+     * 若水平分量另乘系数，抛物线穿门就会丢动量（正是本轮修掉的实机缺陷）。
+     * 末一条断言（水平模长与刚体映射同值）同时证明这一路真的走了混合分支——
      * 否则"y 逐位相等"在方法退化成原样返回时也会通过。
      */
     @Test
-    void verticalComponentSurvivesTheDamping() {
+    void mixedDoorVelocityMatchesTheRigidRotationExactly() {
         PortalGeometry floor = floorGate();
         PortalGeometry wall = wallGate();
         Vector3d relative = new Vector3d(0.3, -0.5, 0.2);
@@ -203,8 +209,8 @@ class FloorToWallCrossingTest {
         assertBitwiseEquals("混合门对的 y 必须逐位取自 mapRelativeVelocity", mapped.y, out.y);
 
         double horizontal = Math.hypot(out.x, out.z);
-        assertEquals(0.35 * Math.hypot(mapped.x, mapped.z), horizontal, 1.0e-9,
-                "水平分量必须恰好乘阻尼系数（证明走的是混合分支），实际 " + out);
+        assertEquals(Math.hypot(mapped.x, mapped.z), horizontal, 1.0e-9,
+                "水平分量必须与刚体映射同值（阻尼已恒等，证明走的是混合分支），实际 " + out);
     }
 
     /**

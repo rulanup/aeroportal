@@ -138,7 +138,7 @@ public final class PortalTeleportService {
     /**
      * 这次候选是否要走"等客户端确认"的预测握手。
      *
-     * <p><b>静置补判的穿越一律不协商。</b>它是 {@link PortalCrossingDetector#detectRestingCrossing}
+     * <p><b>水平门与静置补判的穿越一律不协商。</b>静置补判是 {@link PortalCrossingDetector#detectRestingCrossing}
      * 在没有 {@code prev -> curr} 位移时给出的落点，客户端那条链路（{@code ClientPortalPredictionV3}）
      * 只有扫掠语义，结构上产不出对应的确认包。若仍按同维度 + 已协商就进握手，服务端只会：
      * 建 witness → 等 {@link PortalPredictionHandshake#WITNESS_TTL_TICKS} → 超时走 fallback 恢复。
@@ -150,8 +150,16 @@ public final class PortalTeleportService {
      * {@code ServerLevel}/{@code ServerPlayer}，纯 JUnit 造不出来，而"哪些穿越参与协商"正是
      * 这条链路的分叉点。
      */
-    public static boolean negotiatesClientConfirmation(boolean resting, boolean sameDimension) {
-        return !resting && sameDimension;
+    public static boolean negotiatesClientConfirmation(boolean restingCrossing, boolean horizontalDoor,
+            boolean sameDimension) {
+        // 水平门（地板/天花板）的穿越一律服务端权威执行，理由有两条且都来自实机：
+        // 1) 它只有**一次**机会。跨过门平面那一 tick 之后 d0<0 且 d1<0，检测分支直接返回 empty；
+        //    若这一 tick 交给客户端协商而客户端没接住，这次穿越就永久丢失（挖空托底方块后必然发生）。
+        // 2) 客户端对它的预测结构性不可靠：眼位锚定把脚位压到目标竖门底缘下方 eyeHeight，
+        //    落点吸附又只有 1.0 格容差，于是 preflight 常常直接 abort，服务端只能等 6 tick 的
+        //    witness 超时，那时玩家已经掉到坑底两格以下，恢复落点又算不出来。
+        // 静置补判本来就是服务端自己算的，同样不协商。
+        return !restingCrossing && !horizontalDoor && sameDimension;
     }
 
     private static boolean teleportDebugEnabled() {
@@ -408,8 +416,20 @@ public final class PortalTeleportService {
                 sourceFeetAtCrossing=PortalCrossingDetector.feetAtCrossing(previousDoor,geometry,
                         observedSweep.previous().feet(),observedSweep.current().feet(),crossing.t());
             }
+            // 入射速度由**采样位置差**推导，与穿越判据同源：getDeltaMovement() 在穿越那一 tick
+            // 可能已经被原版落地逻辑清零（Block#updateEntityAfterFallOn 把 y 乘 0），
+            // 用它算出口速度会让"向下落穿 → 竖门水平冲出"这条设计意图整个落空。
+            Vector3d sweepVelocity = null;
+            if (sweep.isPresent()) {
+                PortalPredictionSampler.Sweep observedSweep = sweep.get();
+                double span = observedSweep.current().time() - observedSweep.previous().time();
+                if (span > 1.0e-9) {
+                    sweepVelocity = new Vector3d(observedSweep.current().feet())
+                            .sub(observedSweep.previous().feet()).div(span);
+                }
+            }
             PendingTeleport candidate = new PendingTeleport(crossing.t(), entity, level, link, sideA,
-                    geometry, destination, destinationDim, sourceFeetAtCrossing, restingCrossing);
+                    geometry, destination, destinationDim, sourceFeetAtCrossing, restingCrossing, sweepVelocity);
             pending.merge(entity.getUUID(), candidate,
                     (existing, incoming) -> incoming.t() < existing.t() ? incoming : existing);
         }
@@ -455,8 +475,11 @@ public final class PortalTeleportService {
      */
     private record PendingTeleport(double t, Entity entity, ServerLevel level, PortalLink link, boolean sideA,
                                    PortalGeometry geometry, PortalGeometry destination, ResourceKey<Level> destinationDim,
-                                   Vector3d crossingPoint, boolean resting) {
-        private PendingTeleport { crossingPoint=new Vector3d(crossingPoint); }
+                                   Vector3d crossingPoint, boolean resting, Vector3d sourceVelocity) {
+        private PendingTeleport {
+            crossingPoint=new Vector3d(crossingPoint);
+            sourceVelocity=sourceVelocity==null?null:new Vector3d(sourceVelocity);
+        }
     }
 
     /**
@@ -498,6 +521,7 @@ public final class PortalTeleportService {
             }
             if (entity instanceof ServerPlayer player
                     && negotiatesClientConfirmation(candidate.resting(),
+                            PortalCrossingDetector.isHorizontalDoor(candidate.geometry()),
                             candidate.destinationDim().equals(candidate.level().dimension()))) {
                 boolean predictionSupported = isPredictionEligible(
                         player.connection != null && player.connection.hasChannel(PortalPredictTeleportPayload.TYPE),
@@ -534,7 +558,7 @@ public final class PortalTeleportService {
             }
             Vector3d exit = teleport(candidate.level(), entity, candidate.geometry(),
                     candidate.destination(), candidate.destinationDim(), now, vector(entity.position()), false,
-                    candidate.crossingPoint());
+                    candidate.crossingPoint(), candidate.sourceVelocity());
             if (exit != null) {
                 refreshSampleAfterTeleport(entity.getUUID(), candidate.link(), candidate.sideA(), exit, now);
                 // 单次穿越互斥锁：这条直通分支覆盖跨维度门，以及同维度但 AUTHORITATIVE_TELEPORT
@@ -597,7 +621,10 @@ public final class PortalTeleportService {
                     "distance="+src.signedDistance(current),"witnessDistance="+candidate.geometry().signedDistance(witness.sourceFeet()));
             return;
         }
-        Vector3d velocity=PortalTransform.mapRelativeVelocityForCrossing(src,dst,vector(player.getDeltaMovement()));
+        // 与权威传送同源：优先用采样位置差推导的入射速度，避免"落地那一 tick 的 vy 已被清零"。
+        Vector3d incident=candidate.sourceVelocity()!=null
+                ?new Vector3d(candidate.sourceVelocity()):vector(player.getDeltaMovement());
+        Vector3d velocity=PortalTransform.mapRelativeVelocityForCrossing(src,dst,incident);
         // 出口侧必须按穿越方向定（与 teleport()/handleClientSweep 同一套判据）：点判定会把
         // 脚位仍在源门正面上方的水平地板门穿越误判成从背面进，导致 witness 超时恢复把玩家
         // 送到目标竖门背面。四条传送入口必须统一走 exitSignForCrossing。
@@ -887,7 +914,13 @@ public final class PortalTeleportService {
         PortalEndpointMapping.State mapped=PortalEndpointMapping.map(clientOld.get().source(),clientOld.get().destination(),src,dst,
                 payload.mappingFeet(),payload.renderPreviousFeet(),payload.entityPreviousFeet(),
                 payload.partialTick(),player.getEyeHeight());
-        Vector3d velocity=PortalTransform.mapRelativeVelocityForCrossing(src,dst,vector(player.getDeltaMovement()));
+        // 与权威传送同源：入射速度取客户端上报的两个采样点之差（位置差不会被落地碰撞清零），
+        // 时间跨度无效时退回服务端 deltaMovement。
+        double sampleSpan=payload.currentTime()-payload.previousTime();
+        Vector3d incident=sampleSpan>1.0e-9
+                ?new Vector3d(payload.currentFeet()).sub(payload.previousFeet()).div(sampleSpan)
+                :vector(player.getDeltaMovement());
+        Vector3d velocity=PortalTransform.mapRelativeVelocityForCrossing(src,dst,incident);
         double exitSign=PortalTransform.exitSignForCrossing(src,dst,payload.mappingFeet(),velocity);
         var snappedMappedFeet=fitMappedFeetToDestination(dst,mapped.current(),
                 player.getBbWidth(),player.getBbHeight());
@@ -1389,6 +1422,20 @@ public final class PortalTeleportService {
     private Vector3d teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
                               ResourceKey<Level> destinationDim, long gameTime, Vector3d sourcePos,
                               boolean clientPredicted, Vector3d crossingPoint) {
+        return teleport(level, entity, src, dst, destinationDim, gameTime, sourcePos, clientPredicted,
+                crossingPoint, null);
+    }
+
+    /**
+     * @param incidentVelocity 入射速度（每 tick 格，源侧参考系）。{@code null} 时退回
+     *        {@code entity.getDeltaMovement()}。调用方应当传"由采样位置差推导"的值：
+     *        {@code getDeltaMovement()} 在穿越那一 tick 可能已经被原版落地逻辑清零
+     *        （{@code Block#updateEntityAfterFallOn} 把 y 乘 0），用它算出口速度会让
+     *        "向下落穿 → 竖门水平冲出"这条设计意图整个落空。
+     */
+    private Vector3d teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
+                              ResourceKey<Level> destinationDim, long gameTime, Vector3d sourcePos,
+                              boolean clientPredicted, Vector3d crossingPoint, Vector3d incidentVelocity) {
         Vector3d pos = new Vector3d(sourcePos);
 
         // 速度用**相对语义**：getDeltaMovement() 在 Sable 载具上只含实体自身运动，
@@ -1398,9 +1445,14 @@ public final class PortalTeleportService {
         // 正确语义：相对源门的运动被刚体旋转到目标门，过门后相对目标门保持同样的相对运动。
         //   d' = R · d        （推导：w = d + v_src；w' = R·(w − v_src) + v_dst = R·d + v_dst；d' = w' − v_dst = R·d）
         Vec3 delta = entity.getDeltaMovement();
-        // 混合门对（水平↔竖直）必须用阻尼版本：纯旋转会把下落速度 1:1 变成竖门水平速度，人像炮弹一样被甩出去。
-        Vector3d newVel = PortalTransform.mapRelativeVelocityForCrossing(src, dst,
-                new Vector3d(delta.x, delta.y, delta.z));
+        // 入射速度优先取采样位置差（与穿越判据同源）。**只对 ServerPlayer 生效**：
+        // 原版落地逻辑（Block#updateEntityAfterFallOn 把 y 乘 0）清零 vy 是玩家侧的实际缺陷；
+        // 物品/其它实体沿用 deltaMovement 的既有语义（testVelocityMagnitudePreservedForStaticPortal
+        // 把"穿门前后速度模长不变"钉在实体侧，采样抖动会把静止实体的残差算成入射速度）。
+        Vector3d incident = (incidentVelocity != null && entity instanceof ServerPlayer)
+                ? new Vector3d(incidentVelocity)
+                : new Vector3d(delta.x, delta.y, delta.z);
+        Vector3d newVel = PortalTransform.mapRelativeVelocityForCrossing(src, dst, incident);
         // 出口侧按穿越方向定：水平地板门的穿越是脚位锚定的，点判定会把"正面进"误判成"背面进"。
         double exitSign = PortalTransform.exitSignForCrossing(src, dst, pos, newVel);
         ServerLevel target = level.getServer().getLevel(destinationDim);

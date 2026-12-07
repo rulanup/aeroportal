@@ -351,24 +351,30 @@ public final class PortalTransform {
     }
 
     /**
-     * 混合朝向门对（水平↔竖直）的水平速度阻尼系数。
+     * 混合朝向门对（水平↔竖直）的水平速度系数。
      *
-     * <p><b>为什么是 0.35 而不是 0：</b>取 0 等于让玩家一穿门就"啪"地钉在原地，落地瞬间的失速
-     * 比甩飞更像 bug；0.35 让落地后仍保留一小段前冲（例如 {@code 0.4} 格/tick 的坠落在出口处
-     * 剩约 {@code 0.14} 格/tick，约 2.8 m/s 的半步），玩家能自然过渡到步行或停步。
-     * 取 1 则是未加阻尼的现状——下落速度被 90° 旋转 1:1 搬成水平速度，实机是"炮弹式甩飞"。
+     * <p><b>现在是 1.0（不做衰减）。</b>历史上取 0.35 是为了"不炮弹式甩飞"，但它削掉的正是
+     * 设计上要保留的那一份：地板→竖门这对门里，映射后的 {@code mapped.z} <b>就是</b>旋转后的
+     * 下落速度，乘 0.35 等于把"向下动能转成竖门前方水平速度"砍掉 65%。实机复现的定量结果：
+     * 入射 {@code (0.3, -0.6, 0)} 刚体旋转应得 {@code (-0.30, 0, +0.60)}（模长 0.6708），
+     * 经 0.35 阻尼后只剩 {@code (-0.105, 0, +0.210)}（模长 0.2348，35%）。
+     *
+     * <p>实机要求是"抛物线穿过水平门时入射速度矢量按门对旋转矩阵完整保留"，所以这里改成恒等，
+     * 只保留 {@link #MIXED_DOOR_MAX_HORIZONTAL_SPEED} 作为安全阀：正常跳跃/小跳的竖直速度远低于
+     * 该阈值，因此正常抛物线逐位守恒。
      */
-    public static final double MIXED_DOOR_HORIZONTAL_DAMPING = 0.35;
+    public static final double MIXED_DOOR_HORIZONTAL_DAMPING = 1.0;
 
     /**
-     * 混合朝向门对允许的最大出口水平速度（格/tick，约 6.4 m/s）。
+     * 混合朝向门对允许的最大出口水平速度（格/tick）。
      *
-     * <p><b>为什么取这个量级：</b>玩家步行约 0.216 格/tick、冲刺约 0.28 格/tick，
-     * 0.32 略高于冲刺速度。正常步行/小跳穿过混合门对时映射结果本就在其下，
-     * <b>不会被二次截断</b>（阻尼已把速度压到安全区）；它只削异常尖峰——比如从高空砸进
-     * 地板门、或带鞘翅/弹射物动量的极端输入，防止把出口门当弹射器用。
+     * <p><b>从 0.32 抬到 1.5 的理由：</b>0.32（≈6.4 m/s）只比冲刺略高，换算过来是
+     * {@code |vy| > 0.914} 就开始截平——而玩家从 1 格高跳下就有 0.6~0.9 格/tick、从 3 格高
+     * 就有 1.5 以上，正常抛物线会被整段削掉。1.5 格/tick（≈30 m/s）高于任何"玩家自己跳出来的"
+     * 抛物线，只用来挡住终端速度（3.92 格/tick）坠落、鞘翅俯冲这类极端输入，
+     * 避免把出口门当弹射器。
      */
-    public static final double MIXED_DOOR_MAX_HORIZONTAL_SPEED = 0.32;
+    public static final double MIXED_DOOR_MAX_HORIZONTAL_SPEED = 1.5;
 
     /**
      * 穿门用的相对速度映射：<b>只对混合朝向门对</b>追加水平阻尼与水平限速，
@@ -410,6 +416,7 @@ public final class PortalTransform {
                 || !Double.isFinite(relative.z)) {
             return mapped;
         }
+        // 阻尼现在是恒等（=1.0）：入射动量按刚体旋转完整保留，只保留下面的安全阀。
         double x = mapped.x * MIXED_DOOR_HORIZONTAL_DAMPING;
         double z = mapped.z * MIXED_DOOR_HORIZONTAL_DAMPING;
         double horizontal = Math.hypot(x, z);

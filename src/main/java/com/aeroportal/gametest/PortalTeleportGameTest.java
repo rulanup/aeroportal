@@ -1150,6 +1150,190 @@ public class PortalTeleportGameTest {
     }
 
     /**
+     * 实机回归（水平门<b>下方挖空 2 格、没有托底方块</b>）：带水平速度向下落进水平门，
+     * 必须在跨过门平面那一 tick 内直接传送，并保留入射动量。
+     *
+     * <p>几何与 {@link #testParabolicJumpIntoFloorGateStillTeleports} 相同（同一门对、同一坐标系），
+     * 唯一差别是脚下：那条用例门面下方有托底方块，本条把门面覆盖的 2 个方块层挖成空气，
+     * 复现实机"地板门下面是挖穿的坑"的现场。
+     *
+     * <p>钉住两条缺陷：
+     * <ol>
+     *   <li>{@code waitTicks = 4}：跨过门平面的瞬间必须直接完成传送。走 witness 超时兜底要 7 tick，
+     *       在这条断言下会表现为"玩家仍在原地"；</li>
+     *   <li>动量保留：入射竖直速度 |v_y| = 1.15，经刚体旋转 {@code (u,v,d) -> (width-u, v, -d)}
+     *       后本应原样变成出口的 +Z 水平速度。混合门对（水平门 → 竖门）当前实现对水平分量
+     *       乘 0.35 阻尼并限速到 0.32（历史上就是这两个值），出口只剩 0.4 以下，
+     *       本条断言 {@code deltaMovement().z >= 0.9} 会把它抓出来。</li>
+     * </ol>
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 140, batch = "flooropenpit")
+    public static void testOpenPitFallThroughFloorGateTeleportsWithIncidentMomentum(GameTestHelper helper) {
+        PredictionFixture fixture = predictionFixture(helper, .3, 10.0, 128.0, 0.0);
+        ServerLevel level = fixture.player().serverLevel();
+        java.util.Map<BlockPos, net.minecraft.world.level.block.state.BlockState> savedBlocks =
+                new java.util.HashMap<>();
+        PortalLink link = null;
+        try {
+            ServerPlayer player = fixture.player();
+            double planeY = player.getY();
+            Vector3d sourceOrigin = new Vector3d(player.getX() - 1.0, planeY, player.getZ() + 1.58);
+            Vector3d wallOrigin = new Vector3d(player.getX() + 33.0, planeY + 20.0, player.getZ() + 40.0);
+            clearDestinationLandingArea(level, wallOrigin);
+            digOpenPitBelowFloorGate(level, sourceOrigin, planeY, savedBlocks);
+            helper.assertTrue(isAirAt(level, player.getX(), planeY - 1.0, player.getZ())
+                            && isAirAt(level, player.getX(), planeY - 2.0, player.getZ()),
+                    "open-pit fixture must have both layers under the player dug out");
+            link = fixture.links().create(
+                    PortalEndpoint.world(sourceOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2.0, 3.0),
+                    PortalEndpoint.world(wallOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0),
+                    level.dimension(), level.dimension());
+            PortalGeometry src = link.a().resolve(fixture.links().frameProvider());
+            PortalGeometry dst = link.b().resolve(fixture.links().frameProvider());
+            helper.assertTrue(PortalCrossingDetector.isHorizontalDoor(src),
+                    "source must be a floor gate, got normal " + src.normal());
+
+            Vector3d previousFeet = src.fromLocal(new Vector3d(0.6, 1.5, 0.40));
+            Vector3d currentFeet = src.fromLocal(new Vector3d(1.2, 1.5, -0.75));
+            helper.assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(src, src, previousFeet, currentFeet,
+                            player.getEyeHeight(), player.getBbWidth(), player.getBbHeight()).isPresent(),
+                    "fixture must cross the floor plane downward: " + previousFeet + " -> " + currentFeet);
+
+            scheduleTraversal(helper, fixture, link, previousFeet, currentFeet,
+                    new Vector3d(0.6, -1.15, 0.0), 4, () -> {
+                        try {
+                            Vector3d landed = new Vector3d(player.getX(), player.getY(), player.getZ());
+                            helper.assertTrue(landed.distance(previousFeet) > 16.0,
+                                    "falling into an open-pit floor gate must teleport within the crossing tick; "
+                                            + "the player fell through instead: " + landed);
+                            helper.assertTrue(dst.signedDistance(landed) > 0.2,
+                                    "a front-side (downward) entry must land in front of the wall gate, depth="
+                                            + dst.signedDistance(landed) + " landed=" + landed);
+                            helper.assertTrue(PortalExitPlacement.isPlayerApertureFit(dst, landed,
+                                            player.getBbWidth(), player.getBbHeight()),
+                                    "the exit must fit the destination aperture, got " + landed);
+                            Vec3 velocity = player.getDeltaMovement();
+                            helper.assertTrue(velocity.z >= 0.9,
+                                    "incident |v_y| of 1.15 must survive the rigid rotation as +Z exit momentum, "
+                                            + "got deltaMovement=" + velocity);
+                            helper.succeed();
+                        } finally {
+                            savedBlocks.forEach(level::setBlockAndUpdate);
+                        }
+                    });
+            link = null; // 清理责任已转交给延时断言回调
+        } catch (RuntimeException | Error failure) {
+            try {
+                savedBlocks.forEach(level::setBlockAndUpdate);
+            } finally {
+                if (link != null) fixture.links().remove(link.id());
+                fixture.close();
+            }
+            throw failure;
+        }
+    }
+
+    /**
+     * 实机回归（水平门下方挖空 2 格）：从门面<b>下方</b>的坑里向上飞穿，必须同样送达目标竖门。
+     *
+     * <p>与 {@link #testFlyingUpThroughFloorGateFromBelowTeleports} 的差别同样只在脚下：
+     * 那条用例门下方有托底方块，本条把门面覆盖的 2 个方块层挖成空气。玩家起始脚位在门面下方
+     * 1.20 格（即坑内），+1.50 格/tick 向上穿过门平面。
+     * 按刚体约定背面进 → 背面出，但落点符号先不锁死（只要求离开门面 0.2 格以上）。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 140, batch = "flooropenpitup")
+    public static void testOpenPitUpwardFlightThroughFloorGateTeleports(GameTestHelper helper) {
+        PredictionFixture fixture = predictionFixture(helper, .3, 10.0, 128.0, 0.0);
+        ServerLevel level = fixture.player().serverLevel();
+        java.util.Map<BlockPos, net.minecraft.world.level.block.state.BlockState> savedBlocks =
+                new java.util.HashMap<>();
+        PortalLink link = null;
+        try {
+            ServerPlayer player = fixture.player();
+            double planeY = player.getY();
+            Vector3d sourceOrigin = new Vector3d(player.getX() - 1.0, planeY, player.getZ() + 1.58);
+            Vector3d wallOrigin = new Vector3d(player.getX() + 33.0, planeY + 20.0, player.getZ() + 40.0);
+            clearDestinationLandingArea(level, wallOrigin);
+            digOpenPitBelowFloorGate(level, sourceOrigin, planeY, savedBlocks);
+            helper.assertTrue(isAirAt(level, player.getX(), planeY - 1.0, player.getZ())
+                            && isAirAt(level, player.getX(), planeY - 2.0, player.getZ()),
+                    "open-pit fixture must have both layers under the player dug out");
+            link = fixture.links().create(
+                    PortalEndpoint.world(sourceOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2.0, 3.0),
+                    PortalEndpoint.world(wallOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0),
+                    level.dimension(), level.dimension());
+            PortalGeometry src = link.a().resolve(fixture.links().frameProvider());
+            PortalGeometry dst = link.b().resolve(fixture.links().frameProvider());
+            helper.assertTrue(PortalCrossingDetector.isHorizontalDoor(src),
+                    "source must be a floor gate, got normal " + src.normal());
+
+            Vector3d previousFeet = src.fromLocal(new Vector3d(1.0, 1.5, -1.20));
+            Vector3d currentFeet = src.fromLocal(new Vector3d(1.0, 1.5, 0.30));
+            helper.assertTrue(PortalCrossingDetector.detectEyeApertureCrossing(src, src, previousFeet, currentFeet,
+                            player.getEyeHeight(), player.getBbWidth(), player.getBbHeight()).isPresent(),
+                    "fixture must cross the floor plane upwards: " + previousFeet + " -> " + currentFeet);
+
+            scheduleTraversal(helper, fixture, link, previousFeet, currentFeet,
+                    new Vector3d(0.0, 1.50, 0.0), 4, () -> {
+                        try {
+                            Vector3d landed = new Vector3d(player.getX(), player.getY(), player.getZ());
+                            helper.assertTrue(landed.distance(previousFeet) > 16.0,
+                                    "flying up out of an open pit through a floor gate must teleport within the "
+                                            + "crossing tick; the player passed straight through: " + landed);
+                            helper.assertTrue(Math.abs(dst.signedDistance(landed)) > 0.2,
+                                    "the exit must leave the wall gate plane, depth="
+                                            + dst.signedDistance(landed) + " landed=" + landed);
+                            helper.assertTrue(PortalExitPlacement.isPlayerApertureFit(dst, landed,
+                                            player.getBbWidth(), player.getBbHeight()),
+                                    "the exit must fit the destination aperture, got " + landed);
+                            helper.succeed();
+                        } finally {
+                            savedBlocks.forEach(level::setBlockAndUpdate);
+                        }
+                    });
+            link = null; // 清理责任已转交给延时断言回调
+        } catch (RuntimeException | Error failure) {
+            try {
+                savedBlocks.forEach(level::setBlockAndUpdate);
+            } finally {
+                if (link != null) fixture.links().remove(link.id());
+                fixture.close();
+            }
+            throw failure;
+        }
+    }
+
+    /**
+     * 把水平门（法向 +Y）门面正下方 2 个方块层挖成空气，复现实机"地板门下面被挖穿、没有托底方块"。
+     *
+     * <p>覆盖范围取门面矩形本身：{@code x ∈ [sourceOrigin.x, sourceOrigin.x + 2)}、
+     * {@code z ∈ [sourceOrigin.z - 3, sourceOrigin.z)}（源门 {@code axisH = (0,0,-1)}，门面朝 -Z 展开），
+     * 层高 {@code floor(planeY) - 1} 与 {@code floor(planeY) - 2}。原方块状态存入 {@code savedBlocks}，
+     * 由调用方在断言回调的 finally 与异常路径里恢复。
+     */
+    private static void digOpenPitBelowFloorGate(ServerLevel level, Vector3d sourceOrigin, double planeY,
+            java.util.Map<BlockPos, net.minecraft.world.level.block.state.BlockState> savedBlocks) {
+        int bottom = (int) Math.floor(planeY);
+        int x0 = (int) Math.floor(sourceOrigin.x);
+        int x1 = (int) Math.floor(sourceOrigin.x + 2.0 - 1.0e-6);
+        int z0 = (int) Math.floor(sourceOrigin.z - 3.0);
+        int z1 = (int) Math.floor(sourceOrigin.z - 1.0e-6);
+        for (int y = bottom - 2; y <= bottom - 1; y++) {
+            for (int x = x0; x <= x1; x++) {
+                for (int z = z0; z <= z1; z++) {
+                    BlockPos pos = BlockPos.containing(x, y, z);
+                    savedBlocks.put(pos, level.getBlockState(pos));
+                    level.setBlockAndUpdate(pos, Blocks.AIR.defaultBlockState());
+                }
+            }
+        }
+    }
+
+    private static boolean isAirAt(ServerLevel level, double x, double y, double z) {
+        return level.getBlockState(BlockPos.containing(x, y, z)).isAir();
+    }
+
+    /**
      * 让<b>生产服务端 tick</b>自己完成一次穿越：先把玩家放在穿门前姿势（第 1 tick 建立采样），
      * 下一 tick 移到穿门后姿势，随后由 {@code onServerTick} 每 tick 扫描、判定、执行传送，
      * {@code waitTicks} 之后运行断言并清理夹具。
@@ -1637,89 +1821,69 @@ public class PortalTeleportGameTest {
         });
     }
 
-    @GameTest(template = "portal_platform", timeoutTicks = 120, batch = "preflightabort")
-    public static void testClientPreflightAbortCancelsBlockedServerWitnessWithoutDelayedFallback(GameTestHelper helper) {
-        PredictionFixture fixture=predictionFixture(helper,.3,10.0,128.0,0.0);
-        ServerLevel level=fixture.player().serverLevel();
-        Map<BlockPos,net.minecraft.world.level.block.state.BlockState> saved=new java.util.HashMap<>();
-        PortalLink floorLink=null;
+    /**
+     * 实机回归：水平门穿越改成服务端权威直通之后，客户端**迟到**的 preflight abort
+     * 不得把玩家从出口拽回源侧。
+     *
+     * <p>历史背景：{@code handleClientPreflightAbort} 原本用来取消"水平门穿越等客户端确认"时
+     * 建立的服务端 witness。现在水平门不再协商（见
+     * {@link PortalTeleportService#negotiatesClientConfirmation}），witness 根本不存在，
+     * abort 唯一还可能生效的动作是 {@code hardRecoverToSafeSource(previousFeet)}；
+     * 而它总是在服务端已经完成权威传送之后才到达，必须被距离守卫挡掉——否则玩家会被拽回坑里。
+     *
+     * <p>这条用例取代了原来的 {@code testClientPreflightAbortCancelsBlockedServerWitness...}：
+     * 后者断言"abort 取消 witness"，而 {@code handleClientPreflightAbort} 只处理水平门
+     * （非水平直接 return），水平门又不再建 witness，旧契约已不可达。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 140, batch = "preflightabort")
+    public static void testPreflightAbortCannotUndoAnAuthoritativeHorizontalCrossing(GameTestHelper helper) {
+        PredictionFixture fixture = predictionFixture(helper, .3, 10.0, 128.0, 0.0);
+        ServerPlayer player = fixture.player();
+        ServerLevel level = player.serverLevel();
+        PortalLink link = null;
         try {
-            ServerPlayer player=fixture.player();
-            double floorY=player.getY();
-            Vector3d sourceOrigin=new Vector3d(player.getX()-1.0,floorY,player.getZ()+1.58);
-            Vector3d wallOrigin=new Vector3d(player.getX()+33.0,floorY+20.0,player.getZ()+40.0);
-            Vector3d floorW=new Vector3d(1,0,0),floorH=new Vector3d(0,0,-1);
-            floorLink=fixture.links().create(
-                    PortalEndpoint.world(sourceOrigin,floorW,floorH,2.0,3.0),
-                    PortalEndpoint.world(wallOrigin,new Vector3d(-1,0,0),new Vector3d(0,1,0),2.0,3.0),
-                    level.dimension(),level.dimension());
-            PortalGeometry src=floorLink.a().resolve(fixture.links().frameProvider());
-            PortalGeometry dst=floorLink.b().resolve(fixture.links().frameProvider());
-            Vector3d previous=new Vector3d(player.getX(),floorY+.1,player.getZ());
-            Vector3d current=new Vector3d(player.getX(),floorY-.1,player.getZ());
-            player.setNoGravity(true);
-
-            player.setPos(previous.x,previous.y,previous.z);
-            fixture.listener().resetPosition();
-            long firstTick=level.getGameTime();
-            helper.assertTrue(scanCandidate(PortalTeleportService.instance(),fixture,floorLink)==null,
-                    "first floor sample must only seed server sampler");
-            setFixtureGameTime(level,firstTick+1);
-            player.setPos(current.x,current.y,current.z);
-            Object candidate=scanCandidate(PortalTeleportService.instance(),fixture,floorLink);
-            helper.assertTrue(candidate!=null,"ServerPlayer floor sweep did not produce a server witness candidate");
-            Map<UUID,Object> pending=new java.util.HashMap<>();
-            pending.put(player.getUUID(),candidate);
-            try {
-                java.lang.reflect.Method apply=PortalTeleportService.class.getDeclaredMethod(
-                        "applyPendingTeleports",Map.class,MinecraftServer.class);
-                apply.setAccessible(true);
-                apply.invoke(PortalTeleportService.instance(),pending,player.server);
-            } catch(ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
-            helper.assertTrue(pendingPredictionWitness(player.getUUID())!=null,
-                    "server did not register predicted-client witness before preflight abort");
-
-            Vector3d raw=PortalTransform.mapPlayerFeetViaEye(src,dst,current,player.getEyeHeight());
-            Vector3d snapped=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,raw,player.getBbWidth(),
-                    player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE).orElseThrow();
-            warmAndAssertClearExit(helper,fixture,snapped,"preflight-abort destination before obstacle");
-            BlockPos obstruction=BlockPos.containing(snapped.x,snapped.y+1.0,snapped.z);
-            level.getChunk(obstruction);
-            saved.put(obstruction,level.getBlockState(obstruction));
-            level.setBlockAndUpdate(obstruction,Blocks.STONE.defaultBlockState());
-            helper.assertTrue(!level.noCollision(player,player.getBoundingBox().move(
-                    snapped.x-player.getX(),snapped.y-player.getY(),snapped.z-player.getZ())),
-                    "fixture block must make snapped destination truly colliding");
-
-            var hit=PortalCrossingDetector.detectEyeApertureCrossing(src,src,previous,current,
-                    player.getEyeHeight(),player.getBbWidth(),player.getBbHeight()).orElseThrow();
-            PortalPredictPreflightAbortPayload abort=new PortalPredictPreflightAbortPayload(1L,floorLink.id(),true,
-                    level.dimension().location(),firstTick,firstTick+1.0,previous,current,hit.local(),
-                    PortalPredictPreflightAbortPayload.EXIT_PLACEMENT_BLOCKED);
-            PortalTeleportService.instance().handleClientPreflightAbort(player,abort);
-            helper.assertTrue(fixture.connection().positionResets()==1,
-                    "abort must perform at most one immediate safe source recovery");
-            helper.assertTrue(player.position().distanceToSqr(new Vec3(previous.x,previous.y,previous.z))<1.0e-10,
-                    "safe pre-crossing source point should be restored immediately");
-            helper.assertTrue(pendingPredictionWitness(player.getUUID())==null,
-                    "preflight abort must cancel the corresponding server handshake witness");
-
-            PortalLink cleanupLink=floorLink;
-            helper.runAfterDelay(PortalPredictionHandshake.WITNESS_TTL_TICKS+3,()->{
-                try {
-                    helper.assertTrue(fixture.connection().positionResets()==1,
-                            "cancelled preflight witness must not cause a delayed 7-tick server fallback");
-                    helper.assertTrue(player.position().distanceToSqr(new Vec3(previous.x,previous.y,previous.z))<1.0e-10,
-                            "cancelled witness moved player after the abort recovery");
-                    helper.succeed();
-                } finally {
-                    try { saved.forEach(level::setBlockAndUpdate); }
-                    finally { if(cleanupLink!=null)fixture.links().remove(cleanupLink.id()); fixture.close(); }
-                }
-            });
-        } catch(RuntimeException|Error failure) {
-            try { saved.forEach(level::setBlockAndUpdate); }
-            finally { if(floorLink!=null)fixture.links().remove(floorLink.id()); fixture.close(); }
+            double planeY = player.getY();
+            Vector3d sourceOrigin = new Vector3d(player.getX() - 1.0, planeY, player.getZ() + 1.58);
+            Vector3d wallOrigin = new Vector3d(player.getX() + 33.0, planeY + 20.0, player.getZ() + 40.0);
+            clearDestinationLandingArea(level, wallOrigin);
+            link = fixture.links().create(
+                    PortalEndpoint.world(sourceOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2.0, 3.0),
+                    PortalEndpoint.world(wallOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0),
+                    level.dimension(), level.dimension());
+            PortalGeometry src = link.a().resolve(fixture.links().frameProvider());
+            helper.assertTrue(PortalCrossingDetector.isHorizontalDoor(src),
+                    "source must be a floor gate, got normal " + src.normal());
+            Vector3d previousFeet = src.fromLocal(new Vector3d(0.6, 1.5, 0.40));
+            Vector3d currentFeet = src.fromLocal(new Vector3d(1.2, 1.5, -0.35));
+            var hit = PortalCrossingDetector.detectEyeApertureCrossing(src, src, previousFeet, currentFeet,
+                            player.getEyeHeight(), player.getBbWidth(), player.getBbHeight())
+                    .orElseThrow(() -> new net.minecraft.gametest.framework.GameTestAssertException(
+                            "fixture must cross the floor plane"));
+            PortalLink owned = link;
+            scheduleTraversal(helper, fixture, owned, previousFeet, currentFeet,
+                    new Vector3d(0.6, -0.75, 0.0), 4, () -> {
+                        Vector3d landed = new Vector3d(player.getX(), player.getY(), player.getZ());
+                        helper.assertTrue(landed.distance(previousFeet) > 16.0,
+                                "the authoritative horizontal crossing must complete first, landed=" + landed);
+                        long resetsBefore = fixture.connection().positionResets();
+                        double now = level.getGameTime();
+                        PortalPredictPreflightAbortPayload abort = new PortalPredictPreflightAbortPayload(1L,
+                                owned.id(), true, level.dimension().location(), now - 1.0, now,
+                                previousFeet, currentFeet, hit.local(),
+                                PortalPredictPreflightAbortPayload.EXIT_PLACEMENT_BLOCKED);
+                        PortalTeleportService.instance().handleClientPreflightAbort(player, abort);
+                        helper.assertTrue(new Vector3d(player.getX(), player.getY(), player.getZ())
+                                        .distance(landed) < 1.0e-9,
+                                "a late preflight abort must not pull the player back to the source: "
+                                        + player.position() + " vs " + landed);
+                        helper.assertTrue(fixture.connection().positionResets() == resetsBefore,
+                                "a late preflight abort must not emit another position reset");
+                        helper.succeed();
+                    });
+            link = null; // 清理责任已转交给延时断言回调
+        } catch (RuntimeException | Error failure) {
+            if (link != null) fixture.links().remove(link.id());
+            fixture.close();
             throw failure;
         }
     }

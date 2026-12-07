@@ -183,20 +183,26 @@ class RestingPitCrossingTest {
     }
 
     /**
-     * 静置补判的穿越不得进入"等客户端确认"的预测握手。
+     * 水平门穿越与静置补判都不得进入"等客户端确认"的预测握手。
      *
-     * <p>客户端那条链路只有扫掠语义，结构上产不出对应的确认包；等一个 witness TTL 只会白等，
-     * 之后还要依赖 fallback 恢复（而 fallback 曾经连落点都放不下）。服务端直接权威传送才正确。
+     * <p><b>静置补判</b>：客户端那条链路只有扫掠语义，结构上产不出对应的确认包。
+     *
+     * <p><b>水平门（地板/天花板）扫掠</b>：它只有<b>一次</b>机会——跨过门平面那一 tick 之后
+     * d0&lt;0 且 d1&lt;0，检测分支直接返回 empty；若这一 tick 交给客户端协商而客户端没接住
+     * （眼位锚定把脚位压到目标竖门底缘下方，preflight 常直接 abort），这次穿越就永久丢失，
+     * 而服务端还要白等 6 tick 的 witness 超时、那时玩家已掉到坑底。所以两者都服务端权威执行。
      */
     @Test
-    void restingCrossingsNeverNegotiateAClientConfirmation() {
-        assertFalse(PortalTeleportService.negotiatesClientConfirmation(true, true),
+    void restingAndHorizontalCrossingsNeverNegotiateAClientConfirmation() {
+        assertFalse(PortalTeleportService.negotiatesClientConfirmation(true, false, true),
                 "静置补判的穿越必须服务端权威执行，不参与预测握手");
-        assertTrue(PortalTeleportService.negotiatesClientConfirmation(false, true),
-                "扫掠穿越（同维度）仍走既有预测握手，行为不得回归");
-        assertFalse(PortalTeleportService.negotiatesClientConfirmation(false, false),
+        assertFalse(PortalTeleportService.negotiatesClientConfirmation(false, true, true),
+                "水平门扫掠穿越只有一次机会，必须服务端权威执行，不得等客户端确认");
+        assertTrue(PortalTeleportService.negotiatesClientConfirmation(false, false, true),
+                "竖直门的扫掠穿越（同维度）仍走既有预测握手，行为不得回归");
+        assertFalse(PortalTeleportService.negotiatesClientConfirmation(false, false, false),
                 "跨维度本来就无从预测，必须保持权威传送");
-        assertFalse(PortalTeleportService.negotiatesClientConfirmation(true, false),
+        assertFalse(PortalTeleportService.negotiatesClientConfirmation(true, true, false),
                 "静置 + 跨维度同样不协商");
     }
 }
