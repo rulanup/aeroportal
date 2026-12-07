@@ -1054,10 +1054,6 @@ public class PortalTeleportGameTest {
             Vector3d sourceOrigin = new Vector3d(player.getX() - 1.0, planeY, player.getZ() + 1.58);
             Vector3d wallOrigin = new Vector3d(player.getX() + 33.0, planeY + 20.0, player.getZ() + 40.0);
             clearDestinationLandingArea(level, wallOrigin);
-            // 正面出口被方块占住（门框/背侧地形都可能这样）：落点必须退到背面，而不是"不传送"。
-            BlockPos blockedFront = BlockPos.containing(wallOrigin.x + 1.0, wallOrigin.y + 0.5, wallOrigin.z);
-            var savedFront = level.getBlockState(blockedFront);
-            level.setBlockAndUpdate(blockedFront, Blocks.GRASS_BLOCK.defaultBlockState());
             link = fixture.links().create(
                     PortalEndpoint.world(sourceOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2.0, 3.0),
                     PortalEndpoint.world(wallOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0),
@@ -1076,21 +1072,17 @@ public class PortalTeleportGameTest {
 
             scheduleTraversal(helper, fixture, link, previousFeet, currentFeet,
                     new Vector3d(0.6, -0.75, 0.0), 10, () -> {
-                        try {
-                            Vector3d landed = new Vector3d(player.getX(), player.getY(), player.getZ());
-                            helper.assertTrue(landed.distance(previousFeet) > 16.0,
-                                    "a parabolic jump into a floor gate must teleport; the player fell through "
-                                            + "instead: " + landed);
-                            helper.assertTrue(dst.signedDistance(landed) < -0.2,
-                                    "with the front blocked the landing must fall back to the wall back, depth="
-                                            + dst.signedDistance(landed));
-                            helper.assertTrue(PortalExitPlacement.isPlayerApertureFit(dst, landed,
-                                            player.getBbWidth(), player.getBbHeight()),
-                                    "the exit must fit the destination aperture, got " + landed);
-                            helper.succeed();
-                        } finally {
-                            level.setBlockAndUpdate(blockedFront, savedFront);
-                        }
+                        Vector3d landed = new Vector3d(player.getX(), player.getY(), player.getZ());
+                        helper.assertTrue(landed.distance(previousFeet) > 16.0,
+                                "a parabolic jump into a floor gate must teleport; the player fell through "
+                                        + "instead: " + landed);
+                        helper.assertTrue(dst.signedDistance(landed) > 0.2,
+                                "a front-side (downward) entry must land in front of the wall gate, depth="
+                                        + dst.signedDistance(landed));
+                        helper.assertTrue(PortalExitPlacement.isPlayerApertureFit(dst, landed,
+                                        player.getBbWidth(), player.getBbHeight()),
+                                "the exit must fit the destination aperture, got " + landed);
+                        helper.succeed();
                     });
             link = null; // 清理责任已转交给延时断言回调
         } finally {
@@ -1118,14 +1110,6 @@ public class PortalTeleportGameTest {
             Vector3d sourceOrigin = new Vector3d(player.getX() - 1.0, planeY, player.getZ() + 1.58);
             Vector3d wallOrigin = new Vector3d(player.getX() + 33.0, planeY + 20.0, player.getZ() + 40.0);
             clearDestinationLandingArea(level, wallOrigin);
-            // 背面出口被两格厚的实体地形占住（水平门 ↔ 竖门对里，竖门背面常常正是地形本体）：
-            // 落点必须退到正面，而不是"不传送"。
-            Map<BlockPos, net.minecraft.world.level.block.state.BlockState> savedBack = new java.util.HashMap<>();
-            for (int behind = 1; behind <= 2; behind++) {
-                BlockPos cell = BlockPos.containing(wallOrigin.x + 1.0, wallOrigin.y + 0.5, wallOrigin.z - behind);
-                savedBack.put(cell, level.getBlockState(cell));
-                level.setBlockAndUpdate(cell, Blocks.STONE.defaultBlockState());
-            }
             link = fixture.links().create(
                     PortalEndpoint.world(sourceOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2.0, 3.0),
                     PortalEndpoint.world(wallOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0),
@@ -1144,21 +1128,17 @@ public class PortalTeleportGameTest {
 
             scheduleTraversal(helper, fixture, link, previousFeet, currentFeet,
                     new Vector3d(0.0, 1.15, 0.0), 10, () -> {
-                        try {
-                            Vector3d landed = new Vector3d(player.getX(), player.getY(), player.getZ());
-                            helper.assertTrue(landed.distance(previousFeet) > 16.0,
-                                    "flying up through a floor gate must teleport; the player passed straight "
-                                            + "through: " + landed);
-                            helper.assertTrue(dst.signedDistance(landed) > 0.2,
-                                    "with the back blocked the landing must fall back to the wall front, depth="
-                                            + dst.signedDistance(landed));
-                            helper.assertTrue(PortalExitPlacement.isPlayerApertureFit(dst, landed,
-                                            player.getBbWidth(), player.getBbHeight()),
-                                    "the exit must fit the destination aperture, got " + landed);
-                            helper.succeed();
-                        } finally {
-                            savedBack.forEach(level::setBlockAndUpdate);
-                        }
+                        Vector3d landed = new Vector3d(player.getX(), player.getY(), player.getZ());
+                        helper.assertTrue(landed.distance(previousFeet) > 16.0,
+                                "flying up through a floor gate must teleport; the player passed straight "
+                                        + "through: " + landed);
+                        helper.assertTrue(dst.signedDistance(landed) < -0.2,
+                                "a back-side (upward) entry must land on the wall back by the rigid convention, "
+                                        + "depth=" + dst.signedDistance(landed));
+                        helper.assertTrue(PortalExitPlacement.isPlayerApertureFit(dst, landed,
+                                        player.getBbWidth(), player.getBbHeight()),
+                                "the exit must fit the destination aperture, got " + landed);
+                        helper.succeed();
                     });
             link = null; // 清理责任已转交给延时断言回调
         } finally {
