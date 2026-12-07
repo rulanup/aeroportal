@@ -113,10 +113,24 @@ public final class PortalTransform {
      * （{@code d_src > 0}），于是被判成"从背面进"→ 出口符号取反 → 玩家被送到目标竖直门的
      * <b>背面</b>（草方块一侧）。速度方向没有这个歧义：沿法向分量为负就是正面进。
      *
+     * <p><b>水平门的"坑底姿势"优先于速度判定</b>：脚位落在源门面下方 {@code [-deep, 0)} 区间
+     * （{@link PortalCrossingDetector#RESTING_SURFACE_DEEP_EPS}，典型是地板门嵌在平地里、框底比
+     * 门面低半格，人站在坑底 {@code d = -0.5}）时，人<b>已经站在门洞里</b>，跨面只是离开这个开口，
+     * 方向一律算"从正面进入"（{@code +1}）。若仍按速度判，坑底起跳的向上速度经 {@code R}（{@code N→-N′}）
+     * 映射后 {@code v′·N′ < 0}，会被判成"从背面进"，玩家被送到目标竖门的<b>背面</b>（草方块一侧）——
+     * 这是 {@code f485a5f} 部署后仍复现的实机缺陷。这条规则放在速度判据之前，正是为了让
+     * "站进坑里"这一物理事实压过"这一 tick 往哪边动"。
+     *
      * @param exitVelocity 已映射到目标侧的速度；{@code null} 或近零时退回点判定
      */
     public static double exitSignForCrossing(PortalGeometry src, PortalGeometry dst,
                                              Vector3d sourcePos, Vector3d exitVelocity) {
+        if (src != null && sourcePos != null && PortalCrossingDetector.isHorizontalDoor(src)) {
+            double pitDepth = src.signedDistance(sourcePos);
+            if (pitDepth < 0.0 && pitDepth >= -PortalCrossingDetector.RESTING_SURFACE_DEEP_EPS) {
+                return 1.0;
+            }
+        }
         if (exitVelocity != null) {
             // 源门法向与目标侧速度的点积：正面穿入时相对源门的运动沿 -N，
             // 经 R（N→-N′）映射后沿 +N′，因此 v′·N′ > 0 即"从正面进"。

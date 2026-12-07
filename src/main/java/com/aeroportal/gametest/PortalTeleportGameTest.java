@@ -1037,6 +1037,126 @@ public class PortalTeleportGameTest {
     }
 
     /**
+     * 实机回归（{@code f485a5f} 部署后复现）：玩家落在水平地板门的<b>坑底</b>静止、<b>不跳跃</b>，
+     * 必须自动触发<b>单次</b>传送，并从目标竖门的<b>正面</b>走出。
+     *
+     * <p><b>实机因果链</b>（latest.log 的 {@code [portal-traversal] client.v3_sample}）：
+     * 门面 {@code y = -59.5}、门框底面方块顶面 {@code y = -60.0}，脚位停在 {@code signedDistance = -0.5}；
+     * 该姿势下 {@code crossing=false, enabled=true, pending=false, cooldown=false, exitHysteresis=false}
+     * 连续 4 分钟不变——一次传送都没发生。随后玩家按空格起跳，脚位从 -60.0 向上穿过 -59.5，
+     * 速度判据把它当成"从背面穿入"，于是被送到目标竖门背面（草方块一侧）。
+     *
+     * <p><b>本用例钉住的两条成因</b>：
+     * <ol>
+     *   <li>静置补判的穿越被送进"等客户端确认"的预测握手。客户端那条链路只有扫掠语义，
+     *       结构上产不出确认包 → 服务端只能等 witness 超时；</li>
+     *   <li>落点吸附只做纵向底缘吸附。实机脚位恰好落在孔径 {@code u == width} 的角上，
+     *       眼位锚定又把脚位压到竖门底缘下方 1.62 格，两条路都返回 empty → "检测过了、放置失败"，
+     *       每 tick 重复同一次失败。</li>
+     * </ol>
+     *
+     * <p><b>为什么夹具必须带 {@code NetworkRegistry.configureMockConnection}</b>：只有已协商的客户端
+     * 才会走预测握手。用未协商的裸 ServerPlayer，握手分支根本不会被触发，这条用例就测不到实机路径。
+     */
+    @GameTest(template = "portal_platform", timeoutTicks = 140, batch = "floorpitrest")
+    public static void testRestingInFloorPitTeleportsToWallFrontWithoutJumping(GameTestHelper helper) {
+        PredictionFixture fixture = predictionFixture(helper, .3, 10.0, 128.0, 0.0);
+        PortalLink link = null;
+        try {
+            ServerPlayer player = fixture.player();
+            ServerLevel level = player.serverLevel();
+            double planeY = player.getY();
+            Vector3d sourceOrigin = new Vector3d(player.getX() - 1.0, planeY, player.getZ() + 1.58);
+            Vector3d wallOrigin = new Vector3d(player.getX() + 33.0, planeY + 20.0, player.getZ() + 40.0);
+            // 目标竖门法向 +Z：正面是 z 更大的一侧；背面（z 更小）放草方块，正是实机"背面一格"的位置。
+            clearDestinationLandingArea(level, wallOrigin);
+            level.setBlockAndUpdate(BlockPos.containing(wallOrigin.x + 1.0, wallOrigin.y + 0.5,
+                    wallOrigin.z - 1.0), Blocks.GRASS_BLOCK.defaultBlockState());
+            link = fixture.links().create(
+                    PortalEndpoint.world(sourceOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 0, -1), 2.0, 3.0),
+                    PortalEndpoint.world(wallOrigin, new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2.0, 3.0),
+                    level.dimension(), level.dimension());
+            PortalGeometry src = link.a().resolve(fixture.links().frameProvider());
+            PortalGeometry dst = link.b().resolve(fixture.links().frameProvider());
+            helper.assertTrue(PortalCrossingDetector.isHorizontalDoor(src),
+                    "source must be a floor gate, got normal " + src.normal());
+
+            // 坑底静止：脚位 = 门面 - 0.5，上一 tick 与当前 tick 完全相同（velocity ≈ 0，无任何移动包）。
+            Vector3d pitFeet = new Vector3d(player.getX(), planeY - 0.5, player.getZ());
+            helper.assertTrue(Math.abs(src.signedDistance(pitFeet) + 0.5) < 1.0e-9,
+                    "fixture must reproduce signedDistance = -0.5, got " + src.signedDistance(pitFeet));
+            player.setNoGravity(true);
+            player.setPos(pitFeet.x, pitFeet.y, pitFeet.z);
+            player.setDeltaMovement(0.0, 0.0, 0.0);
+            player.xo = pitFeet.x; player.yo = pitFeet.y; player.zo = pitFeet.z;
+            player.xOld = pitFeet.x; player.yOld = pitFeet.y; player.zOld = pitFeet.z;
+            fixture.listener().resetPosition();
+
+            PortalTeleportService service = PortalTeleportService.instance();
+            MinecraftServer server = level.getServer();
+            long baseTime = server.overworld().getGameTime();
+            long teleportedAt = -1;
+            for (int tick = 1; tick <= 12; tick++) {
+                setFixtureGameTime(level, baseTime + tick);
+                Map<UUID, Object> pending = scanPendingSideA(service, fixture, link);
+                invokeApplyPendingTeleports(service, pending, server);
+                invokeExpireWitnesses(service, server);
+                if (teleportedAt < 0 && player.getZ() > wallOrigin.z + 0.2) {
+                    teleportedAt = tick;
+                }
+            }
+
+            helper.assertTrue(teleportedAt > 0,
+                    String.format(java.util.Locale.ROOT,
+                            "resting in the floor pit must teleport without jumping; still at %.3f/%.3f/%.3f "
+                                    + "(pit=%.3f/%.3f/%.3f wall=%.3f/%.3f/%.3f)",
+                            player.getX(), player.getY(), player.getZ(),
+                            pitFeet.x, pitFeet.y, pitFeet.z,
+                            wallOrigin.x, wallOrigin.y, wallOrigin.z));
+            helper.assertTrue(teleportedAt <= 2,
+                    "the resting crossing must resolve immediately, not after a witness timeout; tick="
+                            + teleportedAt);
+            helper.assertTrue(fixture.connection().positionResets() == 1,
+                    "a resting crossing must produce exactly one authoritative position packet, got "
+                            + fixture.connection().positionResets());
+            helper.assertTrue(pendingPredictionWitness(player.getUUID()) == null,
+                    "a resting crossing must not leave a prediction witness behind");
+            helper.assertTrue(dst.signedDistance(new Vector3d(player.getX(), player.getY(), player.getZ())) > 0.2,
+                    String.format(java.util.Locale.ROOT,
+                            "exit landed behind the wall gate (grass side): pos=%.3f/%.3f/%.3f depth=%.3f",
+                            player.getX(), player.getY(), player.getZ(),
+                            dst.signedDistance(new Vector3d(player.getX(), player.getY(), player.getZ()))));
+            helper.assertTrue(Math.abs(player.getY() - wallOrigin.y) < 1.0e-9,
+                    "authoritative exit feet must stand on the wall sill, got " + player.position());
+            helper.assertTrue(PortalExitPlacement.isPlayerApertureFit(dst,
+                            new Vector3d(player.getX(), player.getY(), player.getZ()),
+                            player.getBbWidth(), player.getBbHeight()),
+                    "the exit must fit the destination aperture, got " + player.position());
+            helper.assertFalse(level.getBlockState(BlockPos.containing(player.getX(), player.getY() + 0.1,
+                    player.getZ())).isSolid(), "exit landed inside a solid block");
+            helper.succeed();
+        } finally {
+            if (link != null) fixture.links().remove(link.id());
+            fixture.close();
+        }
+    }
+
+    /** 驱动生产 {@code handleSide}，返回本 tick 收集到的候选表（与 {@code scanCandidate} 同源）。 */
+    private static Map<UUID, Object> scanPendingSideA(PortalTeleportService service, PredictionFixture f,
+            PortalLink link) {
+        try {
+            java.lang.reflect.Method method = PortalTeleportService.class.getDeclaredMethod("handleSide",
+                    MinecraftServer.class, PortalLink.class, boolean.class, Map.class);
+            method.setAccessible(true);
+            Map<UUID, Object> pending = new java.util.HashMap<>();
+            method.invoke(service, f.player().server, link, true, pending);
+            return pending;
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+
+    /**
      * 复现实机几何：地板门面停在门框中心（nCoord+0.5），玩家先站在门框沿上（脚位 = 平面 + 0.5），
      * 再落入门框凹槽（脚位 = 平面 - 0.5），必须在中点穿越且不发生二次强拉回弹。
      *

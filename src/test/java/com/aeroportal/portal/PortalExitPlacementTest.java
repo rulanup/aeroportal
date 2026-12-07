@@ -165,6 +165,43 @@ class PortalExitPlacementTest {
     @Test void blockedDestinationIsRejectedRatherThanReturningAnEmbeddedEndpoint() {
         assertTrue(PortalExitPlacement.resolve(a,b,new Vector3d(1,0,-.02),.6,1.8,p->false).isEmpty());
     }
+    /**
+     * 落点横向擦边时必须能收进门洞，否则"检测通过、放置失败"会让玩家永久卡在门口。
+     *
+     * <p>实机姿势：脚位映射到目标竖门 {@code u == 0} 的角上，整只 AABB 横向溢出 0.3 格。
+     * 旧路径只有纵向底缘吸附，横向溢出直接返回 empty。
+     */
+    @Test void feetAtTheAperturePostAreSlidInsideSoTheWholeBodyFits() {
+        Vector3d atPost = b.fromLocal(new Vector3d(0, 0, 0));
+        assertFalse(PortalExitPlacement.isPlayerApertureFit(b, atPost, .6, 1.8),
+                "角上的落点整只 AABB 横向溢出，旧判据必须拒绝");
+        Vector3d fitted = PortalExitPlacement.fitPlayerFeetIntoApertureWidth(b, atPost, .6, 1.8);
+        assertTrue(PortalExitPlacement.isPlayerApertureFit(b, fitted, .6, 1.8),
+                "横向内缩后必须整只装进 2 格宽门洞：" + fitted);
+        assertEquals(0.32, b.toLocal(fitted).x, 1e-12, "内缩量必须取 max(0.32, 半宽 + 0.02)");
+        assertEquals(0.0, b.toLocal(fitted).y, 1e-12, "横向内缩不得改动纵向坐标");
+    }
+
+    /** 居中落点必须逐位不变：横向内缩只在真的溢出时才动。 */
+    @Test void centeredFeetAreReturnedUnchanged() {
+        Vector3d centered = b.fromLocal(new Vector3d(1, 1, 0));
+        Vector3d fitted = PortalExitPlacement.fitPlayerFeetIntoApertureWidth(b, centered, .6, 1.8);
+        assertEquals(0.0, fitted.distance(centered), 0.0, "居中落点必须原样返回");
+    }
+
+    /**
+     * 落点本身已经在开口跨度之外（斜向高速冲过门洞）时不得硬拽回来。
+     *
+     * <p>孔径归属由<b>穿越点</b>决定（{@code testDetectedDiagonalPayloadReachesRealServerAdmission}
+     * 钉住的那条语义）；把整段冲过门的落点拉回门洞会改变落点、并把合法的斜向过门判成落点不符。
+     */
+    @Test void feetBeyondTheOpeningSpanAreLeftAlone() {
+        Vector3d overshot = b.fromLocal(new Vector3d(-1.2, 0.5, 0));
+        Vector3d fitted = PortalExitPlacement.fitPlayerFeetIntoApertureWidth(b, overshot, .6, 1.8);
+        assertEquals(0.0, fitted.distance(overshot), 0.0,
+                "落点已在开口之外时不得横向内缩，孔径归属由穿越点决定");
+    }
+
     @ParameterizedTest @ValueSource(doubles={.05,.5,.95})
     void clearPlacementRetainsDistinctOldEndpointsAndCameraPhase(double alpha) {
         Vector3d old=new Vector3d(.8,.2,.3),current=new Vector3d(1,.25,-.2);

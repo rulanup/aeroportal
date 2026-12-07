@@ -8,6 +8,9 @@ import org.joml.Vector3d;
 public final class PortalExitPlacement {
     public static final double DEFAULT_BOTTOM_SNAP_TOLERANCE = 1.0;
 
+    /** 横向归属判定容差（格）：与 {@link PortalGeometry#containsLocal} 同一量级，只吸收浮点误差。 */
+    private static final double WIDTH_BOUNDS = 1.0e-6;
+
     /**
      * 混合朝向门对的"高速出口"阈值（格/tick）：超过它就不再追加保守正面净距，只保留贴住 AABB 的量。
      *
@@ -84,6 +87,54 @@ public final class PortalExitPlacement {
         }
         if(Math.abs(correction)>bottomOverhangTolerance+1.0e-9)return Optional.empty();
         return Optional.of(new Vector3d(feet).fma(correction,door.axisH()));
+    }
+
+    /**
+     * 把落点脚位<b>横向</b>夹进目标门洞（只动 {@code axisW} 方向，纵向交给
+     * {@link #snapPlayerFeetToBottomEdge}）。
+     *
+     * <p><b>为什么必须有这一层：</b>孔径归属是"实体投影与孔径<b>有重叠</b>"语义
+     * （{@link PortalCrossingDetector#isLocalFeetOverAperture}），所以从门洞边缘擦进来的穿越是合法的；
+     * 而落点放置原本只做纵向底缘吸附，横向偏出就直接返回 {@code empty} —— 结果是
+     * "检测说过了、放置说没地方站"，玩家跨过门面却什么都没发生，下一 tick 再判一次，永久卡住。
+     * 实机 {@code f485a5f} 后复现的正是这一条：脚位落在孔径 {@code u == width} 的角上
+     * （门面 {@code y=-59.5}、框底 {@code y=-60.0} 的坑底静止姿势）。
+     *
+     * <p><b>只在"落点本身还在开口跨度内"时收拢。</b>斜向高速穿过门洞时，映射后的当前脚位会整段
+     * 冲到开口之外（例如 {@code u = -1.2}），那是"人已经飞过这扇门"，孔径归属应当由<b>穿越点</b>
+     * 决定而不是把落点硬拽回门洞——硬拽会改变落点、并把合法的斜向过门判成落点不符。
+     * 本条边界由 {@code portalteleportgametest.testdetecteddiagonalpayloadreachesrealserveradmission} 钉住。
+     *
+     * <p>口径与非玩家实体的 {@link PortalTransform#mapExitPosition} 一致：内缩量取
+     * {@code max(0.32, bbWidth/2 + 0.02)}，门洞窄于两倍内缩量时居中。最终能否站人仍由世界碰撞校验
+     * （{@link #resolveMapped}）裁决，这里只回答"横向该站在哪儿"。
+     */
+    public static Vector3d fitPlayerFeetIntoApertureWidth(PortalGeometry door, Vector3d feet,
+            double width, double height) {
+        double safeWidth = width > 0.0 && Double.isFinite(width) ? width : 0.0;
+        double safeHeight = height > 0.0 && Double.isFinite(height) ? height : 0.0;
+        double marginU = PortalTransform.safeHorizontalMargin(safeWidth);
+        double halfHeight = safeHeight * 0.5;
+        double supportU = PortalTransform.verticalAabbSupport(door.axisW(), safeWidth, safeHeight);
+        Vector3d local = door.toLocal(feet);
+        if (!(local.x >= -WIDTH_BOUNDS && local.x <= door.width() + WIDTH_BOUNDS)) {
+            // 落点本身已经在开口跨度之外（斜向冲过门洞）：不动它，交给世界碰撞与落点比对裁决。
+            return new Vector3d(feet);
+        }
+        double centerU = local.x + halfHeight * door.axisW().y;
+        double target;
+        if (marginU * 2.0 >= door.width()) {
+            target = door.width() * 0.5;
+        } else {
+            target = Math.max(marginU, Math.min(door.width() - marginU, centerU));
+        }
+        double lowest = Math.min(supportU, door.width() - supportU);
+        double highest = Math.max(supportU, door.width() - supportU);
+        target = Math.max(lowest, Math.min(highest, target));
+        if (!Double.isFinite(target) || Math.abs(target - centerU) <= 1.0e-9) {
+            return new Vector3d(feet);
+        }
+        return new Vector3d(feet).fma(target - centerU, door.axisW());
     }
 
     public static boolean isPlayerApertureFit(PortalGeometry door, Vector3d feet, double width, double height) {

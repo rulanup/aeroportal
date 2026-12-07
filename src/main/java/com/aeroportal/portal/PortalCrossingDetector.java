@@ -102,8 +102,14 @@ public final class PortalCrossingDetector {
      *
      * <p>只放宽负方向：正方向（脚位在门面上方）没有"框底更低"这个物理原因，继续用
      * {@link #RESTING_SURFACE_EPS} 收紧，避免把"刚要往下探出门面"误判成贴面。
+     *
+     * <p><b>它同时是"坑底深度"的公开定义</b>：脚位落在 {@code [-RESTING_SURFACE_DEEP_EPS, 0)}
+     * 区间内，意味着人已经站在门洞里（坑底），而不是"站在门面外侧"。出口方向判定
+     * （{@link PortalTransform#exitSignForCrossing}）要按这条边界把这种姿势算作<b>正面进入</b>，
+     * 否则玩家在坑底起跳时会被速度判据当成"从背面穿入"，出口符号取反送到目标门背面。
+     * 两处共用同一个常量，避免"多深算坑底"出现两份互相漂移的数字。
      */
-    private static final double RESTING_SURFACE_DEEP_EPS = 0.65;
+    public static final double RESTING_SURFACE_DEEP_EPS = 0.65;
 
     private PortalCrossingDetector() {
     }

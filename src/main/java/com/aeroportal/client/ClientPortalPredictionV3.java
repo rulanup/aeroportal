@@ -204,10 +204,12 @@ final class ClientPortalPredictionV3 {
         Vector3d exitCrossEye=PortalTransform.mapPosition(src,dst,
                 new Vector3d(sourceCrossFeet).add(0,p.getEyeHeight(),0));
         Vector3d exitCrossFeet=new Vector3d(exitCrossEye).sub(0,p.getEyeHeight(),0);
-        var apertureCrossFeet=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,exitCrossFeet,
-                p.getBbWidth(),p.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
-        var mappedPlacementFeet=PortalExitPlacement.snapPlayerFeetToBottomEdge(dst,mapped.current(),
-                p.getBbWidth(),p.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        // 落点吸附必须与服务端共用同一份实现（含混合朝向门对的刚体兜底与孔径横向内缩），
+        // 否则客户端声称的落点会被服务端按 CLAIM 拒掉、玩家被拉回源侧（橡皮筋）。
+        var apertureCrossFeet=PortalTeleportService.snapCrossFeetToDestination(src,dst,sourceCrossFeet,
+                p.getEyeHeight(),p.getBbWidth(),p.getBbHeight());
+        var mappedPlacementFeet=PortalTeleportService.fitMappedFeetToDestination(dst,mapped.current(),
+                p.getBbWidth(),p.getBbHeight());
         var exit=apertureCrossFeet.isPresent()&&mappedPlacementFeet.isPresent()
                 ? (exitChunkLoaded
                     ? PortalExitPlacement.resolveCrossing(src,dst,mappedPlacementFeet.get(),sign,p.getBbWidth(),p.getBbHeight(),

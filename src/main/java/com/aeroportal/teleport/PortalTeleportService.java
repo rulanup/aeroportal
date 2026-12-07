@@ -135,6 +135,25 @@ public final class PortalTeleportService {
         return cooldownBlocked || exitHysteresisBlocked;
     }
 
+    /**
+     * 这次候选是否要走"等客户端确认"的预测握手。
+     *
+     * <p><b>静置补判的穿越一律不协商。</b>它是 {@link PortalCrossingDetector#detectRestingCrossing}
+     * 在没有 {@code prev -> curr} 位移时给出的落点，客户端那条链路（{@code ClientPortalPredictionV3}）
+     * 只有扫掠语义，结构上产不出对应的确认包。若仍按同维度 + 已协商就进握手，服务端只会：
+     * 建 witness → 等 {@link PortalPredictionHandshake#WITNESS_TTL_TICKS} → 超时走 fallback 恢复。
+     * 一旦 fallback 的落点吸附失败（混合朝向门对，见 {@link #snapCrossFeetToDestination}），
+     * 它就每轮"取消并原地恢复"，玩家站在坑底一动不动、永远不传——实机 {@code f485a5f} 后仍复现。
+     * 静置穿越没有任何可预测的位移，服务端直接权威传送既正确也更省一次 RTT。
+     *
+     * <p>抽成纯函数的理由与 {@link #shouldAcceptPrediction} 相同：真正的传送路径需要
+     * {@code ServerLevel}/{@code ServerPlayer}，纯 JUnit 造不出来，而"哪些穿越参与协商"正是
+     * 这条链路的分叉点。
+     */
+    public static boolean negotiatesClientConfirmation(boolean resting, boolean sameDimension) {
+        return !resting && sameDimension;
+    }
+
     private static boolean teleportDebugEnabled() {
         return Boolean.getBoolean("aeroportal.teleportDebug");
     }
@@ -349,15 +368,21 @@ public final class PortalTeleportService {
                         link.id(), sideA, now, current, geometry.toLocal(current), enabled, cooldownBlocked, exitBlocked,
                         sweep.map(value -> value.crossing().t()).orElse(null));
             }
+            boolean restingCrossing = false;
             if (sweep.isEmpty() && enabled && PortalCrossingDetector.isHorizontalDoor(geometry)) {
                 // 贴面滞留补判：被上一扇门抛到门面上之后，采样"已经在孔径内"会被幂等守卫一直拒绝，
                 // 实机表现是"踩在门面上不触发、跳一下才传"。冷却/迟滞都放行时，这里补一次贴面穿越。
+                // 记下"这次是静置补判"：它没有 prev→curr 位移，客户端预测链路结构上给不出确认包
+                // （ClientPortalPredictionV3 只有扫掠语义），走握手只会白等一个 witness TTL，
+                // 再依赖 fallback 恢复——而 fallback 的落点吸附对混合朝向门对不够用（见
+                // {@link #snapCrossFeetToDestination}），实机表现为"站在坑底一动不动，永远不传"。
                 double eyeHeight = entity instanceof net.minecraft.world.entity.LivingEntity living
                         ? living.getEyeHeight() : 0.0;
                 Optional<PortalCrossingDetector.Crossing> resting = PortalCrossingDetector.detectRestingCrossing(
                         geometry, current, eyeHeight, entity.getBbWidth(), entity.getBbHeight());
                 if (resting.isPresent()) {
                     sweep = Optional.of(new PortalPredictionSampler.Sweep(observation, observation, resting.get()));
+                    restingCrossing = true;
                 }
             }
             if (sweep.isEmpty()) {
@@ -384,7 +409,7 @@ public final class PortalTeleportService {
                         observedSweep.previous().feet(),observedSweep.current().feet(),crossing.t());
             }
             PendingTeleport candidate = new PendingTeleport(crossing.t(), entity, level, link, sideA,
-                    geometry, destination, destinationDim, sourceFeetAtCrossing);
+                    geometry, destination, destinationDim, sourceFeetAtCrossing, restingCrossing);
             pending.merge(entity.getUUID(), candidate,
                     (existing, incoming) -> incoming.t() < existing.t() ? incoming : existing);
         }
@@ -430,7 +455,7 @@ public final class PortalTeleportService {
      */
     private record PendingTeleport(double t, Entity entity, ServerLevel level, PortalLink link, boolean sideA,
                                    PortalGeometry geometry, PortalGeometry destination, ResourceKey<Level> destinationDim,
-                                   Vector3d crossingPoint) {
+                                   Vector3d crossingPoint, boolean resting) {
         private PendingTeleport { crossingPoint=new Vector3d(crossingPoint); }
     }
 
@@ -472,7 +497,8 @@ public final class PortalTeleportService {
                 continue;
             }
             if (entity instanceof ServerPlayer player
-                    && candidate.destinationDim().equals(candidate.level().dimension())) {
+                    && negotiatesClientConfirmation(candidate.resting(),
+                            candidate.destinationDim().equals(candidate.level().dimension()))) {
                 boolean predictionSupported = isPredictionEligible(
                         player.connection != null && player.connection.hasChannel(PortalPredictTeleportPayload.TYPE),
                         player.isPassenger(), player.isSleeping(), player.isDeadOrDying());
@@ -577,14 +603,13 @@ public final class PortalTeleportService {
         // 送到目标竖门背面。四条传送入口必须统一走 exitSignForCrossing。
         double sign=PortalTransform.exitSignForCrossing(src,dst,current,velocity);
         Vector3d sourceCrossFeet=candidate.crossingPoint();
-        Vector3d mappedCrossEye=PortalTransform.mapPosition(src,dst,
-                new Vector3d(sourceCrossFeet).add(0,player.getEyeHeight(),0));
-        Vector3d destinationCrossFeet=new Vector3d(mappedCrossEye).sub(0,player.getEyeHeight(),0);
         Vector3d mappedExit=PortalTransform.mapPlayerFeetViaEye(src,dst,current,player.getEyeHeight());
-        var snappedCross=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,destinationCrossFeet,
-                player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
-        var snappedExit=PortalExitPlacement.snapPlayerFeetToBottomEdge(dst,mappedExit,
-                player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        // 与权威传送共用同一份吸附：混合朝向门对（地板门 ↔ 竖门）的眼位锚定会把脚位压到门洞外
+        // 约 2·eyeHeight，必须再用脚位刚体映射兜底，否则恢复路径每轮都在这里返回 empty 并原地取消。
+        var snappedCross=snapCrossFeetToDestination(src,dst,sourceCrossFeet,
+                player.getEyeHeight(),player.getBbWidth(),player.getBbHeight());
+        var snappedExit=snapMappedFeetToDestination(src,dst,current,
+                player.getEyeHeight(),player.getBbWidth(),player.getBbHeight());
         if(snappedCross.isEmpty() || snappedExit.isEmpty()) {
             PortalTraversalDiagnostics.event("server.witness_cancelled",0L,id,candidate.link().id(),"reason=destination aperture obstructed",
                     "mappedExit="+mappedExit,"snappedExit="+snappedExit.orElse(null),"source="+current);
@@ -850,11 +875,9 @@ public final class PortalTeleportService {
             return rejectSweep(player,payload,session,Reason.GEOMETRY,now,true);
         Vector3d sourceCrossFeet=PortalCrossingDetector.feetAtCrossing(previous.get().source(),src,
                 payload.previousFeet(),payload.currentFeet(),crossing.get().t());
-        Vector3d mappedCrossEye=PortalTransform.mapPosition(src,dst,
-                new Vector3d(sourceCrossFeet).add(0,player.getEyeHeight(),0));
-        Vector3d mappedCrossFeet=new Vector3d(mappedCrossEye).sub(0,player.getEyeHeight(),0);
-        var snappedCrossFeet=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,mappedCrossFeet,
-                player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        // 与权威传送/恢复共用同一份落点吸附：混合朝向门对要退到脚位刚体映射，擦边穿越还要横向内缩。
+        var snappedCrossFeet=snapCrossFeetToDestination(src,dst,sourceCrossFeet,
+                player.getEyeHeight(),player.getBbWidth(),player.getBbHeight());
         if(snappedCrossFeet.isEmpty())
             return rejectSweep(player,payload,session,Reason.GEOMETRY,now,true);
         if(cooldown.isOnCooldownForCrossing(player.getUUID(),dst,now)
@@ -866,8 +889,8 @@ public final class PortalTeleportService {
                 payload.partialTick(),player.getEyeHeight());
         Vector3d velocity=PortalTransform.mapRelativeVelocityForCrossing(src,dst,vector(player.getDeltaMovement()));
         double exitSign=PortalTransform.exitSignForCrossing(src,dst,payload.mappingFeet(),velocity);
-        var snappedMappedFeet=PortalExitPlacement.snapPlayerFeetToBottomEdge(dst,mapped.current(),
-                player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        var snappedMappedFeet=fitMappedFeetToDestination(dst,mapped.current(),
+                player.getBbWidth(),player.getBbHeight());
         if(snappedMappedFeet.isEmpty())
             return rejectSweep(player,payload,session,Reason.GEOMETRY,now,true);
         var placed=PortalExitPlacement.resolveCrossing(src,dst,snappedMappedFeet.get(),exitSign,
@@ -1223,6 +1246,72 @@ public final class PortalTeleportService {
                 link.id(), destinationDim.location());
     }
 
+    /**
+     * 把「穿越点脚位」映射到目标门洞并吸附到可站立高度。
+     *
+     * <p><b>为什么需要两条路径：</b>{@link PortalTransform#mapPlayerFeetViaEye} 是眼位连续性契约，
+     * 水平↔竖直门对下 {@code R(up)} 与世界 up 不共线，脚位会被压到目标门洞外约 {@code 2·eyeHeight}
+     * （=3.24 格）。混合朝向门对时再用脚位刚体映射 {@link PortalTransform#mapPosition} 兜底，
+     * 落点才回到门洞内。墙↔墙、地板↔地板永远走第一条分支，行为逐位不变。
+     *
+     * <p><b>为什么必须抽出来共用：</b>权威传送与 witness 超时恢复原本各写一份，语义还不一致
+     * （前者眼位锚定 + 刚体兜底，后者只有刚体）。两份各说各话正是"同一次穿越、两条落点"的来源，
+     * 所以这里只留一份实现，两个调用点都打它。
+     */
+    public static Optional<Vector3d> snapCrossFeetToDestination(PortalGeometry src, PortalGeometry dst,
+            Vector3d sourceCrossFeet, double eyeHeight, double width, double height) {
+        Vector3d eyeAnchored = PortalTransform.mapPlayerFeetViaEye(src, dst, sourceCrossFeet, eyeHeight);
+        Optional<Vector3d> snapped = PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst, eyeAnchored,
+                width, height, PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        if (snapped.isPresent()) {
+            return snapped;
+        }
+        Vector3d rigid = isMixedDoorPair(src, dst)
+                ? PortalTransform.mapPosition(src, dst, sourceCrossFeet) : eyeAnchored;
+        snapped = PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst, rigid,
+                width, height, PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+        if (snapped.isPresent()) {
+            return snapped;
+        }
+        // 第三步：横向内缩。孔径归属是"有重叠"语义，擦边穿越合法，落点必须能横向收进门洞。
+        return PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,
+                PortalExitPlacement.fitPlayerFeetIntoApertureWidth(dst, rigid, width, height),
+                width, height, PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
+    }
+
+    /**
+     * 把「已映射到目标侧」的脚位收进目标孔径：纵向底缘吸附 + 横向内缩。
+     *
+     * <p>客户端预测链路手里的落点本来就是映射后的值（{@code PortalEndpointMapping.map} 的
+     * {@code current()}），所以它直接打这里，与服务端权威传送得到逐位相同的落点。
+     */
+    public static Optional<Vector3d> fitMappedFeetToDestination(PortalGeometry dst, Vector3d mappedFeet,
+            double width, double height) {
+        return PortalExitPlacement.snapPlayerFeetToBottomEdge(dst, mappedFeet, width, height,
+                        PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE)
+                .map(feet -> PortalExitPlacement.fitPlayerFeetIntoApertureWidth(dst, feet, width, height));
+    }
+
+    /**
+     * {@link #snapCrossFeetToDestination} 的「当前脚位」版本：只做底缘吸附，不做整只装入判定。
+     *
+     * <p>当前脚位可能已经斜向越出孔径（掉落一帧就冲出去了），要求整只装进去会把合法落点判死；
+     * 最终能否站人仍由世界碰撞校验（{@link PortalExitPlacement#resolveMapped}）裁决。
+     */
+    public static Optional<Vector3d> snapMappedFeetToDestination(PortalGeometry src, PortalGeometry dst,
+            Vector3d sourceFeet, double eyeHeight, double width, double height) {
+        Vector3d eyeAnchored = PortalTransform.mapPlayerFeetViaEye(src, dst, sourceFeet, eyeHeight);
+        Optional<Vector3d> snapped = fitMappedFeetToDestination(dst, eyeAnchored, width, height);
+        if (snapped.isPresent() || !isMixedDoorPair(src, dst)) {
+            return snapped;
+        }
+        return fitMappedFeetToDestination(dst, PortalTransform.mapPosition(src, dst, sourceFeet), width, height);
+    }
+
+    private static boolean isMixedDoorPair(PortalGeometry src, PortalGeometry dst) {
+        return PortalCrossingDetector.isHorizontalDoor(src) != PortalCrossingDetector.isHorizontalDoor(dst);
+    }
+
     private Vector3d teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
                               ResourceKey<Level> destinationDim, long gameTime) {
         return teleport(level, entity, src, dst, destinationDim, gameTime,
@@ -1322,29 +1411,15 @@ public final class PortalTeleportService {
         if (entity instanceof ServerPlayer player) {
             // 水平↔竖直门对的"眼位锚定"会把脚位压到门洞之外（竖直偏移≈2·eyeHeight）：
             // 先按原语义试一次，失败再退回脚位刚体映射。墙↔墙与地板↔地板永远走第一条分支，行为不变。
-            boolean mixedDoors = PortalCrossingDetector.isHorizontalDoor(src)
-                    != PortalCrossingDetector.isHorizontalDoor(dst);
+            // 两条吸附都在 {@link #snapCrossFeetToDestination}/{@link #snapMappedFeetToDestination}
+            // 里，与 witness 超时恢复共用同一份实现。
             Vector3d sourceCrossFeet = crossingPoint != null ? crossingPoint : pos;
-            Vector3d destinationCrossFeet = PortalTransform.mapPlayerFeetViaEye(src,dst,sourceCrossFeet,player.getEyeHeight());
-            var snappedCrossFeet=PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,destinationCrossFeet,
-                    player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
-            if (mixedDoors && snappedCrossFeet.isEmpty()) {
-                snappedCrossFeet = PortalExitPlacement.fitOrSnapPlayerFeetToAperture(dst,
-                        PortalTransform.mapPosition(src, dst, sourceCrossFeet),
-                        player.getBbWidth(), player.getBbHeight(),
-                        PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
-            }
-            Vector3d mappedFeet = PortalTransform.mapPlayerFeetViaEye(src, dst, pos, player.getEyeHeight());
-            var snappedMappedFeet=PortalExitPlacement.snapPlayerFeetToBottomEdge(dst,mappedFeet,
-                    player.getBbWidth(),player.getBbHeight(),PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
-            if (mixedDoors && snappedMappedFeet.isEmpty()) {
-                mappedFeet = PortalTransform.mapPosition(src, dst, pos);
-                snappedMappedFeet = PortalExitPlacement.snapPlayerFeetToBottomEdge(dst, mappedFeet,
-                        player.getBbWidth(), player.getBbHeight(),
-                        PortalExitPlacement.DEFAULT_BOTTOM_SNAP_TOLERANCE);
-            }
+            var snappedCrossFeet = snapCrossFeetToDestination(src, dst, sourceCrossFeet,
+                    player.getEyeHeight(), player.getBbWidth(), player.getBbHeight());
+            var snappedMappedFeet = snapMappedFeetToDestination(src, dst, pos,
+                    player.getEyeHeight(), player.getBbWidth(), player.getBbHeight());
             if(snappedCrossFeet.isEmpty() || snappedMappedFeet.isEmpty()) return null;
-            mappedFeet=snappedMappedFeet.get();
+            Vector3d mappedFeet=snappedMappedFeet.get();
             BlockPos mappedCell = BlockPos.containing(mappedFeet.x, mappedFeet.y, mappedFeet.z);
             if (!target.hasChunkAt(mappedCell) && !ensureChunkForPlacement(target, mappedCell)) {
                 return null;
