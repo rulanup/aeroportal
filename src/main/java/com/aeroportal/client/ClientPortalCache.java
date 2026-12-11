@@ -45,6 +45,7 @@ public final class ClientPortalCache {
     public static void setSynced(Collection<PortalLink> links) {
         SYNCED.clear();
         SYNCED.addAll(links);
+        ClientPortalApertureClip.refreshCurrentLevel();
     }
 
     /**
@@ -64,7 +65,11 @@ public final class ClientPortalCache {
         Set<UUID> removed = new HashSet<>(ids);
         int before = SYNCED.size();
         SYNCED.removeIf(link -> link != null && removed.contains(link.id()));
-        return before - SYNCED.size();
+        int count = before - SYNCED.size();
+        if (count > 0) {
+            ClientPortalApertureClip.refreshCurrentLevel();
+        }
+        return count;
     }
 
     public static int syncedCount() {
@@ -73,9 +78,11 @@ public final class ClientPortalCache {
 
     public static void addLocal(PortalLink link) {
         LOCAL.add(link);
+        ClientPortalApertureClip.refreshCurrentLevel();
     }
 
     public static void clearLocal() {
         LOCAL.clear();
+        ClientPortalApertureClip.refreshCurrentLevel();
     }
 }

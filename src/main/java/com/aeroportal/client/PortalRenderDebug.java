@@ -1,5 +1,6 @@
 package com.aeroportal.client;
 
+import com.aeroportal.portal.PortalApertureCells;
 import com.aeroportal.portal.PortalGeometry;
 import java.util.Locale;
 import org.joml.Vector3d;
@@ -82,8 +83,6 @@ public record PortalRenderDebug(
         boolean applyFrustumBlocked,
         String note) {
 
-    private static final double EPS = 1e-9;
-
     /** 门的几何摘要：原点、法向、宽高。 */
     public static String geometry(PortalGeometry g) {
         if (g == null) {
@@ -122,24 +121,7 @@ public record PortalRenderDebug(
      * @return 观察者一侧被门框占据的厚度（格），0 表示门框不越过门平面
      */
     public static double frameHalfThickness(PortalGeometry g) {
-        if (g == null) {
-            return 0.0;
-        }
-        Vector3d n = g.normal();
-        // 取法向的主轴，用该轴上的平面坐标判断"平面落在方块中心还是方块边界"
-        double ax = Math.abs(n.x);
-        double ay = Math.abs(n.y);
-        double az = Math.abs(n.z);
-        double coord;
-        if (ax >= ay && ax >= az) {
-            coord = g.origin().x;
-        } else if (ay >= az) {
-            coord = g.origin().y;
-        } else {
-            coord = g.origin().z;
-        }
-        double fractional = Math.abs(coord - Math.round(coord));
-        return Math.abs(fractional - 0.5) <= EPS ? 0.5 : 0.0;
+        return g != null && PortalApertureCells.isCenteredOnBlockLayer(g) ? 0.5 : 0.0;
     }
 
     /** 单帧快照的完整文本（一段，多行）。 */

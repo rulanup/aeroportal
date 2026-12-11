@@ -1,0 +1,20 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.aeroportal.compat.create.bridge.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "plugin": "com.aeroportal.compat.create.bridge.CreateMixinPlugin",
+  "mixins": [
+    "RotationPropagatorMixin"
+  ],
+  "client": [
+    "KineticBlockEntityRendererMixin",
+    "FlywheelVisualMixin",
+    "SingleAxisRotatingVisualAccessor",
+    "AbstractVisualAccessor",
+    "FlywheelLateInitMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

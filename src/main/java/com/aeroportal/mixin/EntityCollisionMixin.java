@@ -27,6 +27,12 @@ public abstract class EntityCollisionMixin {
         if (movement == null || movement.lengthSqr() < 1.0e-12) {
             return;
         }
+        if (com.aeroportal.compat.IpCompat.pipelineDelegated() || com.aeroportal.compat.IpCompat.isIpPortal(self)) {
+            // IP 全权托管：IP 自己的跨门碰撞是「门外约束 + 门内约束合并」两段求解。
+            // 这里再叠加一次投影就是双重约束（贴门抖动 / 被推回），所以托管期间整体跳过；
+            // 同时 IP 的传送门实体本身也不参与我们的投影。
+            return;
+        }
         List<VoxelShape> projected;
         try {
             projected = CrossPortalCollisionQuery.shapesFor(self, self.getBoundingBox(), movement);

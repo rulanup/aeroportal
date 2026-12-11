@@ -1,5 +1,6 @@
 package com.aeroportal.mixin;
 
+import com.aeroportal.portal.CavityMirror;
 import com.aeroportal.teleport.RemoteViewBlockWatcher;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -55,5 +56,8 @@ public abstract class LevelChunkBlockChangeMixin {
         // 只有新旧对比才判得准（只看新状态无法识别「把火把挖掉」这种变暗）。
         // 原版 `setBlockState` 的返回值就是旧状态（null 已在上面跳过）。
         RemoteViewBlockWatcher.onBlockChanged(level, pos, cir.getReturnValue(), chunk.getBlockState(pos));
+        // 门洞内腔的双向镜像：挂在这一层是因为它覆盖玩家放置、破坏、爆炸、活塞推动等所有落定路径
+        // 传参数里的 state：它是"本次要写入的新状态"，而 RETURN 时回读 chunk 可能还是旧状态
+        CavityMirror.onBlockChanged((ServerLevel) level, pos, state);
     }
 }

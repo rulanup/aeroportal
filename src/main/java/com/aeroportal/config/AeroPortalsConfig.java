@@ -30,6 +30,7 @@ public final class AeroPortalsConfig {
     public static final ModConfigSpec.BooleanValue DEBUG_RENDER_LOG;
     public static final ModConfigSpec.BooleanValue PLAY_TELEPORT_SOUND;
     public static final ModConfigSpec.BooleanValue ENABLE_CAMERA_ROLL;
+    public static final ModConfigSpec.BooleanValue IP_DELEGATION;
 
     static {
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
@@ -93,6 +94,15 @@ public final class AeroPortalsConfig {
                         "读取方（归属）：客户端 ClientPortalCameraRollEvents —— 穿门时注入横滚并在 0.4 秒内指数回正。",
                         "服务端零引用；关闭后完全不加 roll，位置与命中不受影响。")
                 .define("enableCameraRoll", true);
+        IP_DELEGATION = builder
+                .comment("Delegate portal rendering, teleportation and collision to Immersive Portals when installed.",
+                        "读取方：com.aeroportal.compat.IpCompat#delegating —— 客户端渲染、客户端预测、服务端传送、跨门碰撞四处共用同一个开关。",
+                        "探测依据（本地源码 D:/mc-mod/ImmersivePortalsModForNeo 的 neoforge.mods.toml）：",
+                        "IP 在同一 jar 内注册 imm_ptl / immersive_portals_core / q_misc_util 三个 modId，任一命中即视为在场。",
+                        "开启且检测到 IP 时：aeroportal 停用自家透视渲染、穿门预测、服务端传送与跨门碰撞，",
+                        "改由 IP 的传送门实体接管；aeroportal 只保留建门/拆门规则与 Sable 子层级兼容钩子。",
+                        "关闭或未装 IP 时：完全走 aeroportal 原生管线，行为与改动前一致。")
+                .define("delegateToImmersivePortals", true);
         builder.pop();
         SPEC = builder.build();
     }
@@ -123,6 +133,20 @@ public final class AeroPortalsConfig {
             return DEFAULT_ADAPTIVE_RECURSION_MIN_FPS;
         }
         return Math.max(0, configured);
+    }
+
+    /**
+     * 是否把传送门行为全权委托给 Immersive Portals。
+     *
+     * <p>配置未加载（单元测试、专用服务器早期阶段）时返回 {@code false}：
+     * 宁可走原生管线，也不要在配置还没读到的时候贸然停掉自家逻辑。
+     */
+    public static boolean ipDelegationEnabled() {
+        try {
+            return IP_DELEGATION.get();
+        } catch (RuntimeException notLoadedYet) {
+            return false;
+        }
     }
 
     /** 读取并修正客户端实际生效的最大递归层数。 */

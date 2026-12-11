@@ -1,6 +1,8 @@
 package com.aeroportal.portal;
 
 import com.aeroportal.AeroPortalsNetwork;
+import com.aeroportal.compat.create.CreateCompat;
+import com.aeroportal.portal.CavityMirror;
 import com.aeroportal.data.PortalSavedData;
 import com.aeroportal.teleport.PortalChunkWarmer;
 import java.util.Collection;
@@ -8,9 +10,23 @@ import java.util.Optional;
 import java.util.UUID;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 
-/** 服务端的门对索引；真正的存储在 {@link PortalSavedData}。 */
+/**
+ * 服务端的门对索引；真正的存储在 {@link PortalSavedData}。
+ *
+ * <h2>与 Immersive Portals 的关系：只做「让位」，不做桥接</h2>
+ * <p>2026-12-07 之前这里挂过一条几何桥：把 aeroportal 的 {@link PortalGeometry} 手工换算成
+ * IP 的 4 个传送门实体（中心 + 双轴 + 目标点），并在进服时 reconcile 补建。
+ * 实机证明这条路不成立——中心换算、朝向旋转、特殊框架与生命周期同步四处都要各写一遍，
+ * 任何一处写错都只在实机暴露，且错误会被 IP 的「从基准门反推其余三个」放大四倍。
+ *
+ * <p>现在的边界很干脆：<b>装 IP 时不在这里创建任何东西</b>。
+ * 建门触发点（{@code PortalLinkBuilder#confirm}）在 IP 托管期间直接放弃建门，
+ * 门实体、朝向、跨门交互与破坏自毁全部由 IP 自己的机制负责；
+ * 本类只服务 aeroportal 的原生管线。
+ */
 public final class PortalLinkManager {
 
     /** 一对双向传送门：正向（A → B）与反向（B → A）共享 {@code pairId}，各自持有独立 {@code id}。 */
@@ -48,6 +64,8 @@ public final class PortalLinkManager {
         PortalLink link = new PortalLink(id, id, a, b, dimA, dimB);
         data().put(link);
         syncClients();
+        // 新门可能正好把两侧已放好的传动轴连起来（"先放轴后开传送门"）
+        CreateCompat.onLinksChanged(server);
         return link;
     }
 
@@ -63,6 +81,7 @@ public final class PortalLinkManager {
         store.put(forward);
         store.put(reverse);
         syncClients();
+        CreateCompat.onLinksChanged(server);
         return new PortalPair(pairId, forward, reverse);
     }
 
@@ -83,6 +102,9 @@ public final class PortalLinkManager {
             return 0;
         }
         PortalSavedData store = data();
+        // 拆门前先把内腔里的方块静默清掉，否则会留下"门没了、洞里还卡着一根轴"的孤儿方块
+        clearCavities(ids.stream().map(id -> store.links().get(id))
+                .filter(java.util.Objects::nonNull).toList());
         int removed = 0;
         for (UUID id : ids) {
             if (id != null && store.remove(id)) {
@@ -92,19 +114,96 @@ public final class PortalLinkManager {
         if (removed > 0) {
             PortalChunkWarmer.releaseAll(server);
             syncClients();
+            CreateCompat.onLinksChanged(server);
         }
         return removed;
     }
 
     /** 按 Link ID 或 {@code pairId} 成对移除整组双向门；返回移除的 Link 数量。 */
     public int removePair(UUID linkOrPairId) {
-        int removed = data().removePairByLinkOrPairId(linkOrPairId);
+        PortalSavedData store = data();
+        clearCavities(store.links().values().stream()
+                .filter(link -> link.id().equals(linkOrPairId) || link.pairId().equals(linkOrPairId))
+                .toList());
+        int removed = store.removePairByLinkOrPairId(linkOrPairId);
         if (removed > 0) {
             // 解链即释放对侧区块预热票据；仍在门口的其他门会在下一 tick 重新挂上。
             PortalChunkWarmer.releaseAll(server);
             syncClients();
+            // 拆门后两侧的动能必须重算：旧索引已经没这扇门了，CreateCompat 会先抓旧格子再刷
+            CreateCompat.onLinksChanged(server);
         }
         return removed;
+    }
+
+    /**
+     * 把所有 {@code a}/{@code b} 端点等于 {@code old} 的 Link 替换成 {@code newEndpoint}。
+     *
+     * <p><b>为什么按端点而不是按 Link id 替换：</b>双向门是两条独立记录（正向 A→B、反向 B→A），
+     * 它们共享的是<b>端点对象</b>而不是 id。只改"当前扫到的那一条"会留下另一条仍指向旧的
+     * World 端点，于是同一个门面在正向渲染里跟着船、在反向渲染里留在原地。
+     * 一次替换覆盖所有匹配项，正/反向自然一起更新；对不匹配的记录完全不动。
+     *
+     * <p>端点比较用 {@link PortalEndpoint#equals}（record + {@code Vector3d} 分量比较），
+     * 所以调用方可以直接把从 Link 里读出的那个实例传进来。
+     *
+     * @return 实际被改写的 Link 条数（0 表示没有匹配项，不会触发任何广播/索引失效）
+     */
+    public int rebindEndpoint(PortalEndpoint old, PortalEndpoint newEndpoint) {
+        if (old == null || newEndpoint == null || old.equals(newEndpoint)) {
+            return 0;
+        }
+        PortalSavedData store = data();
+        int updated = 0;
+        // 必须先快照：store.put 会改同一个 LinkedHashMap，边遍历边写会抛 ConcurrentModificationException
+        for (PortalLink link : java.util.List.copyOf(store.links().values())) {
+            PortalLink rebound = rebindLink(link, old, newEndpoint);
+            if (rebound != null) {
+                store.put(rebound);
+                updated++;
+            }
+        }
+        if (updated > 0) {
+            // 客户端缓存里仍是旧端点，必须重推；Create 的动能索引按端点记账，也必须整体作废
+            syncClients();
+            CreateCompat.onLinksChanged(server);
+        }
+        return updated;
+    }
+
+    /**
+     * 纯函数：单条 Link 的端点替换；没有字段变化时返回 {@code null}。
+     *
+     * <p>抽出来是为了能脱离 {@code MinecraftServer} 单测——{@link #rebindEndpoint} 本身
+     * 每一步都要 {@code server.overworld().getDataStorage()}，纯 JUnit 里造不出来。
+     */
+    public static PortalLink rebindLink(PortalLink link, PortalEndpoint old, PortalEndpoint newEndpoint) {
+        if (link == null || old == null || newEndpoint == null) {
+            return null;
+        }
+        PortalEndpoint a = old.equals(link.a()) ? newEndpoint : link.a();
+        PortalEndpoint b = old.equals(link.b()) ? newEndpoint : link.b();
+        if (a == link.a() && b == link.b()) {
+            return null;
+        }
+        return new PortalLink(link.id(), link.pairId(), a, b, link.dimA(), link.dimB());
+    }
+
+    /** 把即将消失的门两侧内腔清空（静默，不掉落）。 */
+    private void clearCavities(Collection<PortalLink> doomed) {
+        for (PortalLink link : doomed) {
+            if (!link.dimA().equals(link.dimB())
+                    || !(link.a().space() instanceof FrameSpace.World)
+                    || !(link.b().space() instanceof FrameSpace.World)) {
+                continue;
+            }
+            ServerLevel level = server.getLevel(link.dimA());
+            if (level == null) {
+                continue;
+            }
+            CavityMirror.clearCavity(level, link.a().resolve(frameProvider));
+            CavityMirror.clearCavity(level, link.b().resolve(frameProvider));
+        }
     }
 
     private void syncClients() {

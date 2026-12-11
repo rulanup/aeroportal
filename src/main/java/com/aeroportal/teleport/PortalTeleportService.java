@@ -214,6 +214,12 @@ public final class PortalTeleportService {
 
     @SubscribeEvent
     public void onServerTick(ServerTickEvent.Post event) {
+        if (com.aeroportal.compat.IpCompat.pipelineDelegated()) {
+            // IP 全权托管：IP 自己每 tick 采样实体、判定跨越并在服务端校验客户端位置。
+            // 这里再跑一遍采样就会与它抢同一批实体（双重触发 / 双重 setPos），
+            // 所以整段让位；aeroportal 只保留建门、拆门与 Sable 钩子。
+            return;
+        }
         MinecraftServer server = event.getServer();
         Collection<PortalLink> allLinks = links.all();
         Map<UUID, Integer> pairCounts = new HashMap<>();
@@ -308,7 +314,17 @@ public final class PortalTeleportService {
             return;
         }
         PortalEndpoint endpoint = sideA ? link.a() : link.b();
-        PortalGeometry geometry = endpoint.resolve(links.frameProvider());
+        // SubLevel 姿态缺失时必须跳过本 tick，绝不能退回恒等姿态：那会把 plot 局部坐标
+        // （如 27848/-24139/-25623）当世界坐标用于穿门判定/传送，玩家会直接落进远端虚空。
+        Optional<PortalGeometry> sourceGeometry = endpoint.resolveOrEmpty(links.frameProvider());
+        if (sourceGeometry.isEmpty()) {
+            if (teleportDebugEnabled()) {
+                AeroPortals.LOGGER.info("[teleport-debug] skip unresolved source endpoint link={} sideA={} space={}",
+                        link.id(), sideA, endpoint.space());
+            }
+            return;
+        }
+        PortalGeometry geometry = sourceGeometry.get();
         // 声明关注范围：以这扇门的世界位置为中心 32 格。传送每 tick 都要解析几何，
         // 把子层级索引限制在门附近，避免为视野外的船做姿态换算与速度差分。
         com.aeroportal.compat.SableCompat.declareInterestAround(level,
@@ -405,7 +421,15 @@ public final class PortalTeleportService {
                 continue;
             }
             PortalEndpoint dstEndpoint = sideA ? link.b() : link.a();
-            PortalGeometry destination = dstEndpoint.resolve(links.frameProvider());
+            Optional<PortalGeometry> destinationGeometry = dstEndpoint.resolveOrEmpty(links.frameProvider());
+            if (destinationGeometry.isEmpty()) {
+                if (teleportDebugEnabled()) {
+                    AeroPortals.LOGGER.info("[teleport-debug] skip unresolved destination endpoint link={} sideA={} space={}",
+                            link.id(), sideA, dstEndpoint.space());
+                }
+                continue;
+            }
+            PortalGeometry destination = destinationGeometry.get();
             // 只登记候选，不在遍历过程中立刻传送：跨门的长弦会同时命中多扇门，
             // 必须先收集、再按 t 排序取最小，否则遍历顺序会决定结果。
             Vector3d sourceFeetAtCrossing=current;
@@ -1128,7 +1152,12 @@ public final class PortalTeleportService {
         if (level == null) {
             return;
         }
-        PortalGeometry src = (sideA ? link.a() : link.b()).resolve(links.frameProvider());
+        Optional<PortalGeometry> sourceGeometry = (sideA ? link.a() : link.b())
+                .resolveOrEmpty(links.frameProvider());
+        if (sourceGeometry.isEmpty()) {
+            return;
+        }
+        PortalGeometry src = sourceGeometry.get();
         long now = level.getGameTime();
         Vector3d srcLocal = src.toLocal(feetBefore);
         boolean insideAperture = PortalCrossingDetector.isInsidePlayerAperture(
@@ -1138,7 +1167,12 @@ public final class PortalTeleportService {
         if (!fromDim.equals(toDim)) {
             return;
         }
-        PortalGeometry dst = (sideA ? link.b() : link.a()).resolve(links.frameProvider());
+        Optional<PortalGeometry> destinationGeometry = (sideA ? link.b() : link.a())
+                .resolveOrEmpty(links.frameProvider());
+        if (destinationGeometry.isEmpty()) {
+            return;
+        }
+        PortalGeometry dst = destinationGeometry.get();
         Vec3 current = player.position();
         // 与 teleport()/handleClientSweep/recoverExpiredWitness 同一套判据：混合门对要阻尼，
         // 出口侧要按穿越方向定。V2 协议此前各用了未阻尼的 mapRelativeVelocity 与旧点判定

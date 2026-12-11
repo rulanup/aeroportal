@@ -256,6 +256,13 @@ public final class PortalRenderHook {
         if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
             return;
         }
+        if (com.aeroportal.compat.IpCompat.pipelineDelegated()) {
+            // IP 全权托管：本方法是 aeroportal 透视渲染的**唯一**入口。
+            // 在这里返回等价于整条离屏链路停用——PortalSurfaceRenderer 的门面/虚空四边形、
+            // LevelRenderer 的递归重入、FrustumMixin 与 SectionOcclusionGraphMixin 的视锥/遮挡图重写，
+            // 全部只在 renderDepth > 0 时才动作，而 renderDepth 只由本方法递增。
+            return;
+        }
         List<PortalLink> links = ClientPortalCache.links();
         lastLinkCount = links.size();
         if (links.isEmpty()) {
@@ -294,10 +301,11 @@ public final class PortalRenderHook {
                     new org.joml.Vector3d(cameraPos.x, cameraPos.y, cameraPos.z), 96.0);
             com.aeroportal.compat.SableCompat.refresh(minecraft.level, minecraft.level.getGameTime());
         }
-        // 视野里可能有多扇门：每扇都要能看穿，不能只渲染第一扇
-        List<PortalGeometry> viewPortals = new java.util.ArrayList<>();
-        List<PortalGeometry> viewMirrors = new java.util.ArrayList<>();
-        List<PortalLink> viewLinks = new java.util.ArrayList<>();
+        record PortalCandidate(PortalLink link, PortalGeometry geometry, PortalGeometry mirror,
+                               boolean sameDim, boolean useFbPortal, double distSq) {}
+        // Keep the source-side orientation with each render candidate so Create visuals do not need
+        // to infer it from the winding-flipped destination plane or virtual camera position.
+        List<PortalCandidate> viewPortals = new java.util.ArrayList<>();
         List<PortalGeometry> overlayPortals = new java.util.ArrayList<>();
         List<Integer> overlayColors = new java.util.ArrayList<>();
         ShaderInstance fbShader = PortalRenderShaders.portalFbShader();
@@ -309,14 +317,17 @@ public final class PortalRenderHook {
         Vector3d camVec = new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z);
         PortalRenderContext.Layer activeLayer = PortalRenderContext.current();
         PortalGeometry currentExit = (renderDepth >= 1 && activeLayer != null) ? activeLayer.destination() : null;
-        record PortalCandidate(PortalLink link, PortalGeometry geometry, PortalGeometry mirror,
-                               boolean sameDim, boolean useFbPortal, double distSq) {}
         List<PortalCandidate> candidates = new java.util.ArrayList<>();
         for (PortalLink link : links) {
             if (!link.dimA().equals(minecraft.level.dimension())) {
                 continue;
             }
-            PortalGeometry rawGeometry = link.a().resolve(frames);
+            // SubLevel 姿态缺失时不要退回恒等姿态：那会把 plot 局部坐标当世界坐标，
+            // 虚拟相机会被摆到几百万格外，画面/裁剪全错。跳过本帧候选，等 Sable 索引恢复。
+            PortalGeometry rawGeometry = link.a().resolveOrEmpty(frames).orElse(null);
+            if (rawGeometry == null) {
+                continue;
+            }
             // 离屏通道内（renderDepth >= 1）忽略当前出口门本身（例如双向门的反向连接 B->A）及完全落在出口背面的门，
             // 防止在出口门洞上递归自身或覆盖一层 #000000 纯黑遮罩把最外层主门涂黑。
             if (currentExit != null && isPortalHiddenByCurrentExit(rawGeometry, currentExit)) {
@@ -354,8 +365,11 @@ public final class PortalRenderHook {
                 }
                 continue;
             }
-            PortalGeometry rawMirror = link.b().resolve(frames);
-            PortalGeometry mirror = (rawMirror != null && backSide) ? rawMirror.flipped() : rawMirror;
+            PortalGeometry rawMirror = link.b().resolveOrEmpty(frames).orElse(null);
+            if (rawMirror == null) {
+                continue;
+            }
+            PortalGeometry mirror = backSide ? rawMirror.flipped() : rawMirror;
             candidates.add(new PortalCandidate(link, geometry, mirror, sameDim, useFbPortal, distSq));
         }
         if (candidates.size() > 1) {
@@ -379,9 +393,7 @@ public final class PortalRenderHook {
             }
 
             if (useFbPortal) {
-                viewPortals.add(geometry);
-                viewMirrors.add(mirror);
-                viewLinks.add(link);
+                viewPortals.add(candidate);
             } else if (!sameDim) {
                 // FBO 不可用时只显示原有门面提示层，不能将源维度地形伪装成目标维度。
             } else if (renderDepth >= 1) {
@@ -407,7 +419,7 @@ public final class PortalRenderHook {
         if (drawNestedVoid) {
             // 仅嵌套子门（targetDepth >= 2）超过允许深度时停止重入并绘制纯黑（#000000）不透明虚空遮罩
             probeSkipDepthLimit += viewPortals.size();
-            voidFallbackPortals.addAll(viewPortals);
+            viewPortals.forEach(candidate -> voidFallbackPortals.add(candidate.geometry()));
             if (!voidFallbackPortals.isEmpty()) {
                 probeNestedSkipped += voidFallbackPortals.size();
                 probeNestedFallback = "void";
@@ -419,12 +431,12 @@ public final class PortalRenderHook {
 
         // 同维度与跨维度门都在隔离 FBO 中渲染；跨维度分支从不重入源 LevelRenderer。
         if (canRecurse && !viewPortals.isEmpty() && fbPipelineReady) {
-            for (int i = 0; i < viewPortals.size(); i++) {
-                PortalGeometry portal = viewPortals.get(i);
-                if (renderPortalView(minecraft, event, portal, viewMirrors.get(i), viewLinks.get(i), fbShader)) {
+            for (PortalCandidate candidate : viewPortals) {
+                if (renderPortalView(minecraft, event, candidate.geometry(), candidate.mirror(),
+                        candidate.link(), fbShader)) {
                     probeRenderedPortals++;
                 } else if (renderDepth >= 1) {
-                    voidFallbackPortals.add(portal);
+                    voidFallbackPortals.add(candidate.geometry());
                 }
             }
         }
@@ -1111,7 +1123,8 @@ public final class PortalRenderHook {
                 if (!crossDimension) {
                     minecraft.levelRenderer.prepareCullFrustum(eye, view, baseProjection);
                 }
-                PortalRenderContext.push(portal, mirrorTarget, eye, standardFrustum, baseProjection, childScissor);
+                PortalRenderContext.push(portal, mirrorTarget, eye, standardFrustum, baseProjection,
+                        childScissor, !crossDimension);
                 // 显式按虚拟视锥重建离屏区段列表：不依赖 SectionOcclusionGraph 的连通扩散。
                 // 两扇门相距较远时，目标侧区段不在主相机的扩散链上，靠原版那张图一个都收不到。
                 // 收集后立即将完整列表快照存入 SectionListLock，确保 setupRender/renderSectionLayer 期间不被篡改。

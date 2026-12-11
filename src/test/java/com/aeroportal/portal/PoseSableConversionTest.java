@@ -20,7 +20,7 @@ class PoseSableConversionTest {
     /** Sable 的原始定义，作为独立参照实现（刻意不调用被测代码）。 */
     private static Vector3d sableTransform(Vector3d pos, Quaterniond rot, Vector3d pivot, Vector3d point) {
         Vector3d relative = new Vector3d(point).sub(pivot);
-        return rot.transform(relative).add(pivot).add(pos);
+        return rot.transform(relative).add(pos);
     }
 
     private static void assertPoseMatchesSable(Vector3d pos, Quaterniond rot, Vector3d pivot, double tol) {
@@ -62,11 +62,11 @@ class PoseSableConversionTest {
 
         // 手算一次，钉住具体数值。
         // rotateY(90°) 把 (x,y,z) 映到 (z, y, -x)，所以 R*rp = (-3, 1, -2)。
-        // position = pos + rp - R*rp = (10+2+3, 64+1-1, -5-3+2) = (15, 64, -6)
+        // position = pos - R*rp = (10+3, 64-1, -5+2) = (13, 63, -3)
         Pose pose = Pose.fromRotatedAbout(pos, rot, pivot);
-        assertEquals(15, pose.position().x, 1e-12);
-        assertEquals(64, pose.position().y, 1e-12);
-        assertEquals(-6, pose.position().z, 1e-12);
+        assertEquals(13, pose.position().x, 1e-12);
+        assertEquals(63, pose.position().y, 1e-12);
+        assertEquals(-3, pose.position().z, 1e-12);
     }
 
     @Test

@@ -209,6 +209,14 @@ public final class ClientPortalTeleportPrediction {
 
     /** 本地检测 + 本地原子更新（渲染帧开始，早于相机计算）。 */
     static void detectAndApplyLocally() {
+        if (com.aeroportal.compat.IpCompat.pipelineDelegated()) {
+            // IP 全权托管：IP 的传送发生在**每帧渲染前**且以相机（≈眼部）为基准，
+            // aeroportal 的脚位预测再抢跑一次就会变成双写位置（IP 先挪、我们再挪），
+            // 表现为服务端拉回。这里整段让位，权威落点由 IP 自己同步。
+            lastFeet = null;
+            lastFeetTick = Long.MIN_VALUE;
+            return;
+        }
         if (ClientPortalPredictionV3.negotiated()) {
             ClientPortalPredictionV3.render();
             return;

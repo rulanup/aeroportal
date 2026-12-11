@@ -174,16 +174,40 @@ public final class PortalCrossingDetector {
      * </ul>
      */
     public static Optional<Crossing> detectApertureCrossing(PortalGeometry portal, Vector3d previous, Vector3d current) {
+        if (delegatedToImmersivePortals()) {
+            return Optional.empty();
+        }
         Objects.requireNonNull(portal, "portal");
         Objects.requireNonNull(previous, "previous");
         Objects.requireNonNull(current, "current");
         return intersectAperture(portal, previous, current);
     }
 
+    /**
+     * IP 全权托管期间，实体穿门判定整体让位。
+     *
+     * <p>为什么守在这里而不是只守在调用方：{@code detectApertureCrossing} 是「实体跨门」的
+     * 唯一判定入口（服务端采样器与客户端预测都走它）。IP 的跨越语义是<b>眼部位置 + 每帧渲染前</b>，
+     * 与本类的脚位线段求交不是同一套；两套同时生效会各判一次，产生二次触发。
+     *
+     * <p>刻意<b>不</b>守 {@link #detect} / {@link #intersect}：那两个是纯几何工具，
+     * 还被斜裁剪、调试快照与单元测试直接使用，与「谁负责传送」无关。
+     */
+    private static boolean delegatedToImmersivePortals() {
+        try {
+            return com.aeroportal.compat.IpCompat.pipelineDelegated();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** 严格按实体碰撞箱尺寸收窄门洞内孔；旧无尺寸入口保留点轨迹语义。 */
     public static Optional<Crossing> detectApertureCrossing(PortalGeometry portal, Vector3d previous,
                                                             Vector3d current, double entityWidth,
                                                             double entityHeight) {
+        if (delegatedToImmersivePortals()) {
+            return Optional.empty();
+        }
         Optional<Crossing> hit = intersectAperture(portal, previous, current, entityHeight);
         if (hit.isEmpty() || !isInsidePlayerAperture(portal, hit.get().local(), entityWidth, entityHeight)) {
             return Optional.empty();

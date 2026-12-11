@@ -32,6 +32,31 @@ public record PortalEndpoint(FrameSpace space, Vector3d localOrigin, Vector3d ax
         return new PortalGeometry(pose.transform(localOrigin), pose.rotate(axisW), pose.rotate(axisH), width, height);
     }
 
+    /**
+     * 严格解析：子层级姿态缺失时返回 empty，而不是把局部 plot 坐标当世界坐标。
+     *
+     * <p>传送/渲染必须使用这个入口。{@link #resolve} 的恒等降级只适用于 World 端点
+     * 或无 Sable 的历史兼容路径；对 SubLevel 静默降级会把几百万格的 plot 坐标直接
+     * 交给 {@code teleportTo}，实机表现为玩家被扔进远端虚空。
+     */
+    public java.util.Optional<PortalGeometry> resolveOrEmpty(PortalFrameProvider provider) {
+        // World 端点的恒等姿态是定义，不依赖 provider 是否返回 Pose。
+        if (space instanceof FrameSpace.World) {
+            return java.util.Optional.of(new PortalGeometry(new Vector3d(localOrigin),
+                    new Vector3d(axisW), new Vector3d(axisH), width, height));
+        }
+        if (provider == null) {
+            return java.util.Optional.empty();
+        }
+        java.util.Optional<Pose> pose = provider.poseOf(space);
+        if (pose.isEmpty()) {
+            return java.util.Optional.empty();
+        }
+        Pose resolved = pose.get();
+        return java.util.Optional.of(new PortalGeometry(resolved.transform(localOrigin),
+                resolved.rotate(axisW), resolved.rotate(axisH), width, height));
+    }
+
     public CompoundTag toTag() {
         CompoundTag tag = new CompoundTag();
         if (space instanceof FrameSpace.SubLevel sl) {

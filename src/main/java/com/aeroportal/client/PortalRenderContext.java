@@ -42,12 +42,12 @@ public final class PortalRenderContext {
     public record Layer(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos,
                         Frustum standardFrustum, Matrix4f standardProjection,
                         PortalScreenBounds.Bounds scissorBounds,
-                        AtomicBoolean localPlayerRendered) {
+                        AtomicBoolean localPlayerRendered, boolean sameDimension) {
         public Layer(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos,
                      Frustum standardFrustum, Matrix4f standardProjection,
                      PortalScreenBounds.Bounds scissorBounds) {
             this(source, destination, virtualCameraPos, standardFrustum, standardProjection,
-                    scissorBounds, new AtomicBoolean(false));
+                    scissorBounds, new AtomicBoolean(false), true);
         }
     }
 
@@ -104,8 +104,16 @@ public final class PortalRenderContext {
     public static void push(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos,
                             Frustum standardFrustum, Matrix4f standardProjection,
                             PortalScreenBounds.Bounds scissorBounds) {
+        push(source, destination, virtualCameraPos, standardFrustum, standardProjection,
+                scissorBounds, true);
+    }
+
+    public static void push(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos,
+                            Frustum standardFrustum, Matrix4f standardProjection,
+                            PortalScreenBounds.Bounds scissorBounds, boolean sameDimension) {
         STACK.push(new Layer(source, destination, virtualCameraPos, standardFrustum,
-                standardProjection == null ? null : new Matrix4f(standardProjection), scissorBounds));
+                standardProjection == null ? null : new Matrix4f(standardProjection), scissorBounds,
+                new AtomicBoolean(false), sameDimension));
     }
 
     /** 当前离屏通道受到的外层门洞屏幕裁剪窗口（无外层约束时返回 {@code null}）。 */

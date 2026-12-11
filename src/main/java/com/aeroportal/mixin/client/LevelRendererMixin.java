@@ -252,6 +252,11 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
      */
     @Inject(method = "applyFrustum", at = @At("HEAD"), cancellable = true)
     private void aeroportal$lockVisibleSections(Frustum frustum, CallbackInfo ci) {
+        if (com.aeroportal.compat.IpCompat.pipelineDelegated()) {
+            // IP 全权托管：IP 会用自己的 inner/outer 视锥重写 visibleSections。
+            // 我们这套「锁住收集结果、禁止 applyFrustum 重填」的做法与它直接冲突，托管期间退让。
+            return;
+        }
         int depth = PortalRenderHook.currentRenderDepth();
         // 显式空判定优先于"收集数"判据：虚拟相机落在 ViewArea 外时收集数本就是 0，
         // 若不单独拦，shouldSkipApplyFrustum(collected=0) 会判 false，放任原版用主相机的

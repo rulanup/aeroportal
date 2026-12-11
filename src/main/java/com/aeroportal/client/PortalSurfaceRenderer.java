@@ -1,5 +1,6 @@
 package com.aeroportal.client;
 
+import com.aeroportal.portal.PortalApertureCells;
 import com.aeroportal.portal.PortalGeometry;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.platform.GlStateManager;
@@ -157,9 +158,7 @@ public final class PortalSurfaceRenderer {
             }
             shader.apply();
 
-            Vector3d[] corners = quadCornersWithMarginAndOffset(
-                    geometry, PORTAL_QUAD_EDGE_MARGIN, apertureCapOffset(geometry));
-            emitSolidQuad(corners, cameraPos, 255, 255, 255, 255);
+            emitApertureCells(geometry, cameraPos);
 
             shader.clear();
         } finally {
@@ -169,6 +168,66 @@ public final class PortalSurfaceRenderer {
             GlStateManager._depthMask(true);
             GlStateManager._enableCull();
         }
+    }
+
+    /**
+     * 按格发射门面：**被门洞内腔方块占据的格子不开窗**。
+     *
+     * <p>为什么必须逐格：门洞层里塞了传动轴/齿轮之后，那一格的世界方块在门面<b>后方</b>。
+     * 整块门面四边形会把它整个盖住，玩家只看到传送门画面、看不到轴。
+     * 格子位置与服务端镜像索引共用同一采样规则。只在区块已加载时读取方块状态；未知格按空气处理，
+     * 保留门面，不触发区块加载。可见格子的三角形合并到单次缓冲区提交。
+     *
+     * <p>没有 {@code Level} 时（早期初始化/无客户端世界）退回整块四边形，保持旧行为。
+     */
+    private static void emitApertureCells(PortalGeometry geometry, Vec3 cameraPos) {
+        net.minecraft.world.level.Level level = null;
+        net.minecraft.client.Minecraft minecraft = net.minecraft.client.Minecraft.getInstance();
+        if (minecraft != null) {
+            level = minecraft.level;
+        }
+        if (level == null) {
+            Vector3d[] corners = quadCornersWithMarginAndOffset(
+                    geometry, PORTAL_QUAD_EDGE_MARGIN, apertureCapOffset(geometry));
+            emitSolidQuad(corners, cameraPos, 255, 255, 255, 255);
+            return;
+        }
+        int width = (int) Math.round(geometry.width());
+        int height = (int) Math.round(geometry.height());
+        double offset = apertureCapOffset(geometry);
+        BufferBuilder builder = null;
+        for (int u = 0; u < width; u++) {
+            for (int v = 0; v < height; v++) {
+                net.minecraft.core.BlockPos cell = PortalApertureCells.blockAt(geometry, u, v);
+                if (level.isLoaded(cell)
+                        && level.getBlockState(cell).isSolidRender(level, cell)) {
+                    continue;
+                }
+                if (builder == null) {
+                    builder = RenderSystem.renderThreadTesselator()
+                            .begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
+                }
+                appendSolidQuad(builder, cellCorners(geometry, u, v, offset), cameraPos,
+                        255, 255, 255, 255);
+            }
+        }
+        if (builder != null) {
+            BufferUploader.draw(builder.buildOrThrow());
+        }
+    }
+
+    /** 单个内腔格子在门面上的四边形，绕序与 {@link #quadCorners} 一致。 */
+    private static Vector3d[] cellCorners(PortalGeometry geometry, int u, int v, double normalOffset) {
+        Vector3d origin = geometry.origin();
+        Vector3d w = geometry.axisW();
+        Vector3d h = geometry.axisH();
+        Vector3d lift = new Vector3d(geometry.normal()).mul(normalOffset);
+        return new Vector3d[]{
+                new Vector3d(origin).fma(u, w).fma(v, h).add(lift),
+                new Vector3d(origin).fma(u + 1, w).fma(v, h).add(lift),
+                new Vector3d(origin).fma(u + 1, w).fma(v + 1, h).add(lift),
+                new Vector3d(origin).fma(u, w).fma(v + 1, h).add(lift)
+        };
     }
 
     /**
@@ -297,13 +356,18 @@ public final class PortalSurfaceRenderer {
     private static void emitSolidQuad(Vector3d[] corners, Vec3 cameraPos, int r, int g, int b, int a) {
         Tesselator tesselator = RenderSystem.renderThreadTesselator();
         BufferBuilder builder = tesselator.begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
+        appendSolidQuad(builder, corners, cameraPos, r, g, b, a);
+        BufferUploader.draw(builder.buildOrThrow());
+    }
+
+    private static void appendSolidQuad(BufferBuilder builder, Vector3d[] corners, Vec3 cameraPos,
+                                        int r, int g, int b, int a) {
         addRelativeColoredVertex(builder, corners[0], cameraPos, r, g, b, a);
         addRelativeColoredVertex(builder, corners[1], cameraPos, r, g, b, a);
         addRelativeColoredVertex(builder, corners[2], cameraPos, r, g, b, a);
         addRelativeColoredVertex(builder, corners[0], cameraPos, r, g, b, a);
         addRelativeColoredVertex(builder, corners[2], cameraPos, r, g, b, a);
         addRelativeColoredVertex(builder, corners[3], cameraPos, r, g, b, a);
-        BufferUploader.draw(builder.buildOrThrow());
     }
 
     private static void addRelativeColoredVertex(BufferBuilder builder, Vector3d corner, Vec3 cameraPos,

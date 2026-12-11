@@ -19,7 +19,10 @@
     "client.MinecraftAttackMixin",
     "client.MinecraftMixin",
     "client.MinecraftUseItemMixin",
-    "client.SectionOcclusionGraphMixin"
+    "client.SectionOcclusionGraphMixin",
+    "client.RenderChunkRegionAccessor",
+    "client.SectionCompilerPortalClipMixin",
+    "client.BlockRenderDispatcherMixin"
   ],
   "injectors": {
     "defaultRequire": 1

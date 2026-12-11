@@ -4,11 +4,14 @@ import com.aeroportal.frame.InterestRanges;
 import com.aeroportal.frame.PoseDiffVelocityTracker;
 import com.aeroportal.frame.SableVelocityUnits;
 import com.aeroportal.frame.SubLevelRefreshPolicy;
+import com.aeroportal.portal.FrameSpace;
 import com.aeroportal.portal.FrameVelocity;
+import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.Pose;
 import dev.ryanhcode.sable.companion.SableCompanion;
 import dev.ryanhcode.sable.companion.SubLevelAccess;
 import dev.ryanhcode.sable.companion.math.BoundingBox3d;
+import dev.ryanhcode.sable.companion.math.BoundingBox3dc;
 import dev.ryanhcode.sable.companion.math.Pose3dc;
 import java.lang.ref.WeakReference;
 import java.util.List;
@@ -156,6 +159,25 @@ public final class SableCompat {
 
     /** 一条服务端索引：access 本身由 {@link #CACHE} 强引用，这里不重复持有 Level 的强引用。 */
     private record ServerAccess(SubLevelAccess access, WeakReference<Level> level) {
+    }
+
+    /**
+     * 重绑后必须<b>持续</b>可解析的 access。
+     *
+     * <p><b>为什么需要单独一份：</b>{@link #refresh} 只枚举调用方传进来的那个 {@link Level}
+     * （服务端目前恒为主世界）。一扇重绑到<b>下界/末地</b>子层级的门，其 access 只会在重绑那一刻
+     * 被 {@link #remember} 塞进 {@link #CACHE}；之后没有任何扫描会再"看见"它，
+     * 于是 {@link #evictStale} 会在 {@link #INDEX_TTL_GENERATIONS} 代之后把它回收。
+     * 一旦回收，{@code poseOfSubLevel} 返回 empty，{@code resolve()} 退回恒等姿态——
+     * 门会从旧世界坐标<b>瞬移到 plot 网格的局部坐标</b>（几百万格之外），比不重绑还糟。
+     *
+     * <p>所以重绑用到的 access 在这里额外记一份，并由 {@link #refreshPinned()} 每次刷新时
+     * 重新盖一个当前代次（不递增 {@link #GENERATION}，避免加速其他条目的淘汰）。
+     * 子层级真的被销毁时 {@code logicalPose()} 会抛异常，那时才移除——不会永久泄漏。
+     */
+    private static final ConcurrentMap<UUID, Pinned> PINNED = new ConcurrentHashMap<>();
+
+    private record Pinned(SubLevelAccess access, WeakReference<Level> level) {
     }
 
     /** 每次真正执行的扫描递增一次；索引条目的"最近见到"时间以它为准。 */
@@ -391,6 +413,7 @@ public final class SableCompat {
             // Sable 被移除/加载失败：索引已经没有意义，清掉让上层按恒等姿态降级
             CACHE.clear();
             SERVER_ACCESS.clear();
+            PINNED.clear();
             MISS_HINTS.clear();
             CLIENT.ranges().clear();
             SERVER.ranges().clear();
@@ -419,7 +442,43 @@ public final class SableCompat {
             // 保持旧索引 + 下一 tick 重试，是更安全的降级。
             warnCompanionOnce(t);
         }
+        refreshPinned();
         evictStale();
+    }
+
+    /**
+     * 给重绑得到的 access 续命（见 {@link #PINNED}）。
+     *
+     * <p>用当前代次覆盖，不递增 {@link #GENERATION}：否则每多一条 pinned 条目，
+     * 其他条目的"400 代 TTL"在墙钟时间上就被缩短一次。
+     */
+    private static void refreshPinned() {
+        if (PINNED.isEmpty()) {
+            return;
+        }
+        long generation = GENERATION.get();
+        for (Map.Entry<UUID, Pinned> entry : PINNED.entrySet()) {
+            Pinned pinned = entry.getValue();
+            if (pinned == null || pinned.access() == null) {
+                PINNED.remove(entry.getKey());
+                continue;
+            }
+            try {
+                if (pinned.access().logicalPose() == null) {
+                    PINNED.remove(entry.getKey());
+                    continue;
+                }
+            } catch (Throwable t) {
+                // 子层级已销毁：撤销 pin，让正常淘汰把它收走
+                PINNED.remove(entry.getKey());
+                continue;
+            }
+            CACHE.put(entry.getKey(), new Indexed(pinned.access(), generation));
+            Level level = pinned.level().get();
+            if (level != null && !level.isClientSide()) {
+                SERVER_ACCESS.put(entry.getKey(), new ServerAccess(pinned.access(), pinned.level()));
+            }
+        }
     }
 
     /**
@@ -537,6 +596,18 @@ public final class SableCompat {
         if (subLevelId == null) {
             return Optional.empty();
         }
+        // 服务端优先 SERVER_ACCESS：单机集成服务器里 CACHE 会被客户端扫描覆盖，
+        // 而且重绑路径只保证 SERVER_ACCESS 里有服务端 access。只查 CACHE 会在
+        // 索引被覆盖/淘汰时返回 empty，PortalEndpoint.resolve 随即退回 IDENTITY，
+        // 把子层级 plot 坐标当成世界坐标——实机表现为传送落点 27848/-24139/-25623。
+        ServerAccess server = SERVER_ACCESS.get(subLevelId);
+        if (server != null && server.access() != null) {
+            try {
+                return Optional.of(toPose(server.access().logicalPose()));
+            } catch (Throwable ignored) {
+                // 服务端条目失效时继续尝试 CACHE，而不是直接放弃。
+            }
+        }
         Indexed indexed = CACHE.get(subLevelId);
         if (indexed == null) {
             noteMiss(subLevelId);
@@ -599,7 +670,13 @@ public final class SableCompat {
         }
         try {
             SubLevelAccess access = SableCompanion.INSTANCE.getContaining(level, worldPos);
-            return access == null ? java.util.Optional.empty() : java.util.Optional.of(access.getUniqueId());
+            if (access == null || access.getUniqueId() == null) {
+                return java.util.Optional.empty();
+            }
+            // 建门路径拿到 access 后立即并入索引：否则下一次 resolve 若 CACHE 尚未刷新，
+            // 会把刚写入的 plot 局部坐标当世界坐标。这里与重绑路径共用同一份 remember。
+            remember(level, access);
+            return java.util.Optional.of(access.getUniqueId());
         } catch (Throwable t) {
             return java.util.Optional.empty();
         }
@@ -628,6 +705,170 @@ public final class SableCompat {
         } catch (Throwable t) {
             return java.util.Optional.empty();
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 物理化重绑：World 端点 -> 子层级端点
+    // ------------------------------------------------------------------
+
+    /** 世界包围盒兜底查询用的探针半边长（格）。只要包住一个点即可，不参与精度计算。 */
+    private static final double CONTAIN_PROBE = 1.0e-3;
+
+    /**
+     * 查一个<b>世界坐标</b>当前落在哪个子层级里；不在任何子层级里返回 {@code null}。
+     *
+     * <h2>为什么不能只调一次 {@code getContaining}</h2>
+     * <p>{@code getContaining(level, pos)} 是对 <b>plot 网格</b>的 O(1) 查表
+     * （{@code SubLevelContainer#getPlot(chunkX, chunkZ)}，见 {@code ActiveSableCompanion} 的字节码），
+     * 它回答的是"这个坐标所在的 chunk 是不是某个子层级的 plot"——也就是给<b>方块自身坐标</b>用的。
+     * 建门时玩家在船上点出来的 {@code BlockPos} 恰好就是 plot 坐标，所以那条路径一直是对的。
+     *
+     * <p>但"门先在世界里建好、之后才被 Sable 物理化"时，端点里冻结的是<b>旧世界坐标</b>，
+     * 方块已经搬到 plot 网格去了，这个坐标不再是任何 plot chunk。此时只能反过来问：
+     * 哪个子层级的<b>世界包围盒</b>（{@code SubLevel#boundingBox()} 返回的是
+     * {@code globalBounds}，即已按姿态变换到世界的 AABB）还盖着这个点。
+     * 所以这里先走廉价的 plot 查表，查不到再用一个极小的探针盒子过一遍
+     * {@code getAllIntersecting}（它本身就是 O(N) 过滤，见类注释）。
+     *
+     * <p>多个子层级的 AABB 重叠时取<b>体积最小</b>的那个：门贴在船上，通常属于包住它的
+     * 最紧凑的那一层，而不是外面套着的另一艘更大的船。
+     *
+     * <p>成本：plot 查表是 O(1)；兜底是 O(N) 子层级过滤。调用方必须自己限频/限次
+     * （{@code PortalRebindService} 每 N tick 只处理少量端点），不要每 tick 对每扇门调用。
+     */
+    public static SubLevelAccess subLevelContaining(Level level, Vector3d worldPos) {
+        if (level == null || worldPos == null || !isAvailable()) {
+            return null;
+        }
+        try {
+            SubLevelAccess direct = SableCompanion.INSTANCE.getContaining(level, worldPos);
+            if (direct != null) {
+                return direct;
+            }
+            return smallestContainingBox(level, worldPos);
+        } catch (Throwable t) {
+            // 兼容层的老规矩：另一个 mod 的问题不许把主 mod 带崩，降级成"查不到"。
+            warnCompanionOnce(t);
+            return null;
+        }
+    }
+
+    /** 用极小探针盒子筛出世界 AABB 真正包含该点的子层级，取体积最小者。 */
+    private static SubLevelAccess smallestContainingBox(Level level, Vector3d worldPos) {
+        BoundingBox3d probe = new BoundingBox3d(
+                worldPos.x - CONTAIN_PROBE, worldPos.y - CONTAIN_PROBE, worldPos.z - CONTAIN_PROBE,
+                worldPos.x + CONTAIN_PROBE, worldPos.y + CONTAIN_PROBE, worldPos.z + CONTAIN_PROBE);
+        SubLevelAccess best = null;
+        double bestVolume = Double.POSITIVE_INFINITY;
+        for (SubLevelAccess candidate : SableCompanion.INSTANCE.getAllIntersecting(level, probe)) {
+            if (candidate == null) {
+                continue;
+            }
+            BoundingBox3dc box;
+            try {
+                box = candidate.boundingBox();
+            } catch (Throwable ignored) {
+                // 刚被销毁/还没算好包围盒的条目：跳过这一条，不影响其他候选
+                continue;
+            }
+            if (box == null || !box.contains(worldPos)) {
+                continue;
+            }
+            double volume = box.volume();
+            if (volume < bestVolume) {
+                bestVolume = volume;
+                best = candidate;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * 把一条 {@link FrameSpace.World} 端点重绑成它当前所在子层级的局部端点。
+     *
+     * <p>找不到子层级、Sable 不在场、端点本来就不是 World、或换算抛异常时一律返回 empty，
+     * 调用方保持原样——<b>重绑是修复手段，不是必须成功的步骤</b>，失败绝不能让门消失或报错。
+     *
+     * <p>成功后顺手把 access 并入索引（{@link #remember}），这样同一 tick 里随后的
+     * {@code resolve()} / {@code poseOfSubLevel()} 立刻能查到姿态，不用等下一轮扫描。
+     */
+    public static Optional<PortalEndpoint> rebindToSubLevel(Level level, PortalEndpoint endpoint) {
+        if (level == null || endpoint == null || !isAvailable()
+                || !(endpoint.space() instanceof FrameSpace.World)) {
+            return Optional.empty();
+        }
+        SubLevelAccess access = subLevelContaining(level, endpoint.localOrigin());
+        if (access == null) {
+            return Optional.empty();
+        }
+        UUID id = access.getUniqueId();
+        if (id == null) {
+            return Optional.empty();
+        }
+        try {
+            PortalEndpoint rebound = toSubLevelEndpoint(id, toPose(access.logicalPose()), endpoint);
+            remember(level, access);
+            return Optional.of(rebound);
+        } catch (Throwable t) {
+            warnCompanionOnce(t);
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * 纯数学核心：把 World 端点换算成"同一世界几何"在给定姿态下的局部端点。
+     *
+     * <h2>为什么逆的是 {@link Pose} 而不是直接逆 {@code Pose3dc}</h2>
+     * <p>契约是 {@code rebound.resolve(provider) == 原世界几何}，而 {@code resolve()} 用的是
+     * {@link #toPose} 产出的 {@link Pose}（{@code p' = R*p + position}）。因此这里必须逆<b>同一份</b>
+     * Pose：{@code local = R⁻¹·(world - position)}、{@code axis = normalize(R⁻¹·axis)}。
+     *
+     * <p>对 {@code Pose3dc.transformPositionInverse} 不能直接照抄：它按
+     * {@code R⁻¹·(p - pos) + rotationPoint} 求逆（2026-12 对 companion 1.6.0 字节码实读），
+     * 而 {@link Pose#fromRotatedAbout} 把 pivot 折成 {@code position = pos + rp - R·rp}。
+     * 两者在 {@code rotationPoint != 0} 时会差一个 {@code R⁻¹·rp}，直接混用会让重绑后的门
+     * 整体跳一个 pivot 位移。逆 Pose 则无论 pivot 是否为 0 都能精确回环。
+     *
+     * <p>法向/轴：Sable 的 {@code transformNormalInverse} 是 {@code R⁻¹·n / scale}，归一化后
+     * 与这里的 {@code R⁻¹·n} 完全一致，所以轴方向不受影响；<b>scale 被有意忽略</b>
+     * （{@link Pose} 本身不表达缩放，{@code resolve()} 也不会施加缩放）。
+     */
+    public static PortalEndpoint toSubLevelEndpoint(UUID subLevelId, Pose pose, PortalEndpoint worldEndpoint) {
+        if (subLevelId == null || pose == null || worldEndpoint == null) {
+            throw new IllegalArgumentException("subLevelId, pose and endpoint must not be null");
+        }
+        Quaterniond inverse = new Quaterniond(pose.rotation()).invert();
+        Vector3d localOrigin = inverse.transform(
+                new Vector3d(worldEndpoint.localOrigin()).sub(pose.position()));
+        Vector3d localW = normalizeOrKeep(inverse.transform(new Vector3d(worldEndpoint.axisW())));
+        Vector3d localH = normalizeOrKeep(inverse.transform(new Vector3d(worldEndpoint.axisH())));
+        return PortalEndpoint.onSubLevel(subLevelId, localOrigin, localW, localH,
+                worldEndpoint.width(), worldEndpoint.height());
+    }
+
+    /** 单位化；零向量原样返回（退化端点的错误留给几何层去拒绝，不在这里造 NaN）。 */
+    private static Vector3d normalizeOrKeep(Vector3d v) {
+        return v.lengthSquared() > 1.0e-24 ? v.normalize() : v;
+    }
+
+    /**
+     * 把刚发现/重绑用到的 access 并入索引，让 {@code poseOfSubLevel} 立刻可解析。
+     *
+     * <p>只写成员关系、不采样速度：这条路径跑在服务端 tick 里，速度由常规刷新负责。
+     */
+    private static void remember(Level level, SubLevelAccess access) {
+        UUID id = access == null ? null : access.getUniqueId();
+        if (id == null) {
+            return;
+        }
+        CACHE.put(id, new Indexed(access, GENERATION.incrementAndGet()));
+        if (level != null && !level.isClientSide()) {
+            SERVER_ACCESS.put(id, new ServerAccess(access, new WeakReference<>(level)));
+        }
+        // 记进 PINNED：常规 refresh 只枚举主世界，非主世界/未被声明范围的子层级不会被
+        // 再次枚举到，不 pin 的话 400 代后会被淘汰，门随即瞬移到 plot 坐标。
+        PINNED.put(id, new Pinned(access, new WeakReference<>(level)));
+        MISS_HINTS.remove(id);
     }
 
     /**

@@ -15,6 +15,7 @@
   "message.aeroportal.frame.linked": "Portal linked: %s x %s, id %s.",
   "message.aeroportal.frame.link_failed": "Portal creation failed: %s. Corner A kept; right-click the opposite corner to retry.",
   "message.aeroportal.frame.cleared": "Corner selection cleared.",
+  "message.aeroportal.delegated_to_ip": "Immersive Portals detected — portal creation is delegated to IP. Use IP's own portal generation (portal helper block / /portal commands / datapack).",
   "message.aeroportal.connector.cleared": "Cleared this connector's corner and recorded frames.",
   "message.aeroportal.connector.already_empty": "This connector has no selection to clear.",
   "message.aeroportal.connector.undo": "Undid the last selection step. Sneak-left-click clears everything.",

@@ -139,6 +139,29 @@ class PortalRenderContextTest {
     }
 
     @Test
+    void portalRenderLayerCarriesWhetherTheDestinationIsInTheRenderedDimension() {
+        PortalRenderContext.clear();
+        PortalGeometry source = new PortalGeometry(new Vector3d(0, 0, 0),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        PortalGeometry destination = new PortalGeometry(new Vector3d(0, 0, 10),
+                new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), 2, 3);
+        try {
+            PortalRenderContext.push(source, destination, new Vec3(1, 1, 12),
+                    null, null, null, false);
+
+            assertTrue(PortalRenderContext.isRendering());
+            assertFalse(PortalRenderContext.current().sameDimension());
+
+            PortalRenderContext.pop();
+            PortalRenderContext.push(source, destination, new Vec3(1, 1, 12),
+                    null, null, null, true);
+            assertTrue(PortalRenderContext.current().sameDimension());
+        } finally {
+            PortalRenderContext.clear();
+        }
+    }
+
+    @Test
     void closeUpCenteredPortalTightensQuadMarginAndObliqueOffsetToAvoidPillarSplit() {
         assertEquals(0.0, PortalSurfaceRenderer.PORTAL_QUAD_EDGE_MARGIN, 1e-9,
                 "门面内径边缘必须收紧至 0.0，避免贴近斜看时切入黑曜石柱体");

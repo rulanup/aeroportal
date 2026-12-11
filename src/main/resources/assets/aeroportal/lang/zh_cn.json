@@ -15,6 +15,7 @@
   "message.aeroportal.frame.linked": "传送门已建立：%s x %s，编号 %s。",
   "message.aeroportal.frame.link_failed": "建门失败：%s。角点 A 已保留，右键对角位置可重试。",
   "message.aeroportal.frame.cleared": "已取消角点选择。",
+  "message.aeroportal.delegated_to_ip": "检测到沉浸式传送门（Immersive Portals），本模组已让位：请用 IP 自己的方式建门（传送门辅助方块 / /portal 命令 / 数据包）。",
   "message.aeroportal.connector.cleared": "已清除这把连接器上的选点与已记录的门框。",
   "message.aeroportal.connector.already_empty": "这把连接器上没有选点记录，无需清除。",
   "message.aeroportal.connector.undo": "已撤销上一个选点。潜行左键可清空全部。",

@@ -1,6 +1,7 @@
 package com.aeroportal;
 
 import com.aeroportal.command.AeroPortalsCommand;
+import com.aeroportal.compat.create.CreateCompat;
 import com.aeroportal.config.AeroPortalsConfig;
 import com.aeroportal.frame.WorldFrameProvider;
 import com.aeroportal.portal.PortalEndpoint;
@@ -39,10 +40,17 @@ public class AeroPortals {
 
     @SubscribeEvent
     public void onServerStarted(ServerStartedEvent event) {
+        CreateCompat.onServerStarted();
         links = new PortalLinkManager(event.getServer(), new WorldFrameProvider());
         NeoForge.EVENT_BUS.register(new PortalTeleportService(links,
                 new TeleportCooldown(AeroPortalsConfig.TELEPORT_COOLDOWN_TICKS.get())));
         LOGGER.info("{} loaded {} portal link(s)", MODID, links.all().size());
+        if (com.aeroportal.compat.IpCompat.pipelineDelegated()) {
+            // IP 托管：不再做任何门实体对账。门由 IP 自己的机制创建与销毁，
+            // 存档里遗留的 Link 只是历史数据，不参与渲染/传送/碰撞（六处管线守卫已停用）。
+            LOGGER.info("{} delegated portal behaviour to Immersive Portals; native pipeline disabled",
+                    MODID);
+        }
 
 
     }
@@ -53,7 +61,8 @@ public class AeroPortals {
             return;
         }
         // 冒烟环境：按玩家当前朝向把门造在他前方 4 格，客户端只负责渲染与断言
-        if ("1".equals(System.getenv("AEROPORTAL_SMOKE")) && links != null) {
+        if ("1".equals(System.getenv("AEROPORTAL_SMOKE")) && links != null
+                && !com.aeroportal.compat.IpCompat.pipelineDelegated()) {
             createSmokePortal(player);
         }
         AeroPortalsNetwork.syncTo(player);
@@ -210,6 +219,11 @@ public class AeroPortals {
         // 曾经把它一起挪到 LOWEST，结果是载具移动时门几何晚一 tick，实机表现为门抖一格。
         com.aeroportal.compat.SableCompat.refresh(
                 event.getServer().overworld(), event.getServer().getTickCount());
+        // 物理化重绑：门先建在世界里、之后 Sable 才把门框搬进子层级时，端点里冻结的 World
+        // 坐标系已经过期。放在 refresh 之后（本 tick 的 access 已在索引里）、CreateCompat.tick
+        // 之前（重绑触发的 onLinksChanged 能在同一 tick 的索引重建里被消费）。
+        com.aeroportal.portal.PortalRebindService.tick(event.getServer());
+        CreateCompat.tick(event.getServer());
     }
 
     /**
@@ -261,6 +275,8 @@ public class AeroPortals {
     @SubscribeEvent
     public void onServerStopping(net.neoforged.neoforge.event.server.ServerStoppingEvent event) {
         com.aeroportal.teleport.RemoteViewBlockWatcher.reset();
+        // 重绑服务的轮转游标/上次 tick 是静态的，跨世界必须清掉（tick 计数会重置）
+        com.aeroportal.portal.PortalRebindService.reset();
         // 实体的追踪表按「玩家 × 实体」记账，里面存着真实 Entity 引用；
         // 集成服务器重开世界时不清就会指着上一个世界的实体发 update（甚至 NPE）。
         com.aeroportal.teleport.RemoteEntityStreamer.reset();

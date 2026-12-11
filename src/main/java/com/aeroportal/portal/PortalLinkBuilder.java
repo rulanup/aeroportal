@@ -147,6 +147,13 @@ public final class PortalLinkBuilder {
      */
     public static void confirm(MinecraftServer server, ServerPlayer player, ItemStack stack,
                                PortalConnectorState selection) {
+        // IP 让位：这是「一扇门完成 → 配对 → 建 Link」的唯一闭合点，也是唯一需要拦的地方。
+        // 托管期间不创建任何 aeroportal 门记录——门实体、朝向、跨门交互与破坏自毁全交给 IP，
+        // 我们连几何都不翻译（2026-12-07 之前的中心/轴向换算桥已整体删除）。
+        if (com.aeroportal.compat.IpCompat.pipelineDelegated()) {
+            tell(player, ChatFormatting.YELLOW, "message.aeroportal.delegated_to_ip");
+            return;
+        }
         PortalDoorGeometry first = selection.awaiting();
         PortalDoorGeometry second = selection.fresh();
 
