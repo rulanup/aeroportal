@@ -9,3 +9,10 @@ tmp/
 # Create 兼容层依赖（本机放置，不入库）
 libs/
 gate-*.log
+
+# 本机凭据与本地工具产物（不入库）
+ssh_config.json
+ip_ref.txt
+.vscode/
+错误报告-*.zip
+启动 *.bat
