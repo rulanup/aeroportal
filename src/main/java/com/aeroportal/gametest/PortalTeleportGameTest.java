@@ -1546,38 +1546,61 @@ public class PortalTeleportGameTest {
     }
 
     /**
-     * 玩家站在门口（≤ 24 格）时预热对侧区块；解链后票据必须归还。
-     *
-     * <p>预热的意义是把「穿门那一刻同步生成地形」提前到玩家还在走路的时候；
-     * 票据是两参 {@code TicketType.create}（timeout=0，永不过期），所以必须显式释放，
-     * 否则远端的 5×5 区块会被永久钉在内存里。
+     * 等过初始票据的两个有效期，确认远端的真实实体仍在 tick；解链要立即归还票据。
+     * 单独一个 batch，避免其他用例解链时 releaseAll() 重挂票据而掩盖续期失效。
      */
-    @GameTest(template = "portal_platform", timeoutTicks = 240, batch = "far")
+    @GameTest(template = "portal_platform", timeoutTicks = 240, batch = "far_warm_renewal")
     public static void testFarPairWarmsOppositeChunkWhileWaitingAtDoorAndReleasesOnUnlink(GameTestHelper helper) {
         PredictionFixture f = predictionFixture(helper, 0.3, 0.0, FAR_WARM_DISTANCE, 0.0);
         ServerLevel level = f.player().serverLevel();
         PortalGeometry dst = f.link().b().resolve(f.links().frameProvider());
-        BlockPos far = BlockPos.containing(dst.origin().x + 1.0, dst.origin().y, dst.origin().z);
+        BlockPos far = BlockPos.containing(dst.origin().x, dst.origin().y, dst.origin().z);
         ChunkPos farChunk = new ChunkPos(far);
-        helper.assertTrue(!level.hasChunkAt(far), "far destination chunk must start unloaded: " + far);
+        // Same chunk as the exit but well outside the teleporter's search box.
+        int probeZ = (farChunk.z << 4) + ((far.getZ() & 15) < 8 ? 14 : 1);
+        BlockPos probePos = new BlockPos((farChunk.x << 4) + 8, far.getY(), probeZ);
+        ItemEntity probe = new ItemEntity(level, probePos.getX() + 0.5, probePos.getY() + 0.5,
+                probePos.getZ() + 0.5, new ItemStack(Items.DIRT));
+        probe.setDeltaMovement(Vec3.ZERO);
+        probe.setNoGravity(true);
+        probe.setNeverPickUp();
+        try {
+            helper.assertTrue(!level.hasChunkAt(far), "far destination chunk must start unloaded: " + far);
+        } catch (RuntimeException | Error failure) {
+            f.close();
+            throw failure;
+        }
         helper.runAfterDelay(6, () -> {
             try {
                 helper.assertTrue(PortalChunkWarmer.heldChunks(level.dimension()).contains(farChunk),
                         "opposite chunk was not warmed while the player waited at the door: " + farChunk);
                 helper.assertTrue(level.hasChunkAt(far), "warmed chunk never actually loaded: " + far);
+                level.setBlockAndUpdate(probePos, Blocks.AIR.defaultBlockState());
+                helper.assertTrue(level.addFreshEntity(probe), "could not add the far portal ticking probe");
             } catch (RuntimeException | Error failure) {
+                probe.discard();
                 f.close();
                 throw failure;
             }
-            f.links().removePair(f.link().id());
-            helper.runAfterDelay(4, () -> {
+            int initialTicks = probe.tickCount;
+            helper.runAfterDelay(125, () -> {
                 try {
+                    int elapsed = probe.tickCount - initialTicks;
+                    helper.assertTrue(elapsed >= 120 && !probe.isRemoved()
+                                    && farChunk.equals(probe.chunkPosition()) && level.isPositionEntityTicking(probePos),
+                            "opposite probe stopped ticking while the player waited: " + elapsed + " of 125 ticks");
+                    helper.assertTrue(f.links().removePair(f.link().id()) > 0, "could not unlink the warmed portal");
                     helper.assertTrue(!PortalChunkWarmer.heldChunks(level.dimension()).contains(farChunk),
                             "unlink did not release the warm ticket for " + farChunk);
-                    helper.succeed();
                 } finally {
+                    probe.discard();
                     f.close();
                 }
+                helper.runAfterDelay(10, () -> {
+                    helper.assertTrue(!level.isPositionEntityTicking(probePos),
+                            "opposite chunk is still entity-ticking after unlink: " + farChunk);
+                    helper.succeed();
+                });
             });
         });
     }

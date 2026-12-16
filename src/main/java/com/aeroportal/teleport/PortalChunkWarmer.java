@@ -36,7 +36,7 @@ import net.minecraft.world.phys.Vec3;
  * <p><b>为什么用自定义票据而不是 {@code setChunkForced}：</b>后者会把区块写进
  * {@code ForcedChunksSavedData} 并落盘，重启后仍然强制加载，属于"永久"语义；
  * 这里需要的是"玩家在门口时才保持加载"，因此用只在内存生效的 region ticket，
- * 且两参 {@code TicketType.create} 的 timeout 为 0（永不过期），所以必须由本类显式释放。
+ * 票据会定期续期；玩家走远、解链或停服时，本类仍会显式释放。
  *
  * <p><b>等级算术：</b>{@code addRegionTicket(type, pos, distance, key)} 的票据等级是
  * {@code byStatus(FULL) - distance = 33 - distance}；{@code distance=2} → 31 = entity-ticking，
@@ -69,7 +69,7 @@ public final class PortalChunkWarmer {
             TicketType.create("aeroportal_portal_warm", Comparator.comparingLong(ChunkPos::toLong),
                     TICKET_TIMEOUT_TICKS);
 
-    /** 上次续期的 tick；-1 表示还没续过。 */
+    /** 上次续期的服务器 tick；释放所有票据时同时清除。 */
     private static long lastRefreshTick = Long.MIN_VALUE;
 
     private record Key(ResourceKey<Level> dimension, ChunkPos chunk) {
@@ -104,8 +104,8 @@ public final class PortalChunkWarmer {
             release(server, held);
             HELD.remove(held);
         }
-        long now = server.overworld().getGameTime();
-        boolean refresh = now - lastRefreshTick >= REFRESH_INTERVAL_TICKS;
+        long now = server.getTickCount();
+        boolean refresh = shouldRefreshTickets(lastRefreshTick, now);
         if (refresh) {
             lastRefreshTick = now;
         }
@@ -124,6 +124,12 @@ public final class PortalChunkWarmer {
                 level.getChunkSource().addRegionTicket(WARM, wanted.chunk(), TICKET_RADIUS, wanted.chunk());
             }
         }
+    }
+
+    static boolean shouldRefreshTickets(long lastRefresh, long now) {
+        // First use must not subtract Long.MIN_VALUE. Re-arm if the server tick counter wraps or restarts.
+        return lastRefresh == Long.MIN_VALUE || now < lastRefresh
+                || now - lastRefresh >= REFRESH_INTERVAL_TICKS;
     }
 
     /** 站在 {@code sideA} 这扇门口时，把另一侧门所在区块加进期望集合。 */
@@ -175,14 +181,13 @@ public final class PortalChunkWarmer {
 
     /** 解链、门被移除、服务端停止时调用：立刻归还全部票据。 */
     public static void releaseAll(MinecraftServer server) {
-        if (server == null) {
-            HELD.clear();
-            return;
-        }
-        for (Key held : new ArrayList<>(HELD)) {
-            release(server, held);
+        if (server != null) {
+            for (Key held : HELD) {
+                release(server, held);
+            }
         }
         HELD.clear();
+        lastRefreshTick = Long.MIN_VALUE;
     }
 
     private static void release(MinecraftServer server, Key key) {
