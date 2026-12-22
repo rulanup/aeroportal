@@ -17,6 +17,7 @@ public final class PortalSavedData extends SavedData {
     public static final String NAME = "aeroportal_links";
 
     private final Map<UUID, PortalLink> links = new LinkedHashMap<>();
+    private final Map<UUID, UUID> owners = new LinkedHashMap<>();
 
     public static SavedData.Factory<PortalSavedData> factory() {
         return new SavedData.Factory<>(PortalSavedData::new, PortalSavedData::load);
@@ -32,6 +33,8 @@ public final class PortalSavedData extends SavedData {
             try {
                 PortalLink link = PortalLink.fromTag(list.getCompound(i));
                 data.links.put(link.id(), link);
+                CompoundTag entry = list.getCompound(i);
+                if (entry.hasUUID("anchorOwner")) data.owners.put(link.id(), entry.getUUID("anchorOwner"));
             } catch (RuntimeException broken) {
                 skipped++;
                 com.aeroportal.AeroPortals.LOGGER.warn(
@@ -49,7 +52,10 @@ public final class PortalSavedData extends SavedData {
     public CompoundTag save(CompoundTag tag, HolderLookup.Provider provider) {
         ListTag list = new ListTag();
         for (PortalLink link : links.values()) {
-            list.add(link.toTag());
+            CompoundTag entry = link.toTag();
+            UUID owner = owners.get(link.id());
+            if (owner != null) entry.putUUID("anchorOwner", owner);
+            list.add(entry);
         }
         tag.put("links", list);
         return tag;
@@ -66,6 +72,7 @@ public final class PortalSavedData extends SavedData {
 
     public boolean remove(UUID id) {
         if (links.remove(id) != null) {
+            owners.remove(id);
             setDirty();
             return true;
         }
@@ -80,7 +87,9 @@ public final class PortalSavedData extends SavedData {
         int removed = 0;
         var iterator = links.values().iterator();
         while (iterator.hasNext()) {
-            if (pairId.equals(iterator.next().pairId())) {
+            PortalLink entry = iterator.next();
+            if (pairId.equals(entry.pairId())) {
+                owners.remove(entry.id());
                 iterator.remove();
                 removed++;
             }
@@ -99,5 +108,16 @@ public final class PortalSavedData extends SavedData {
         PortalLink target = links.get(id);
         UUID pairId = target != null ? target.pairId() : id;
         return removeByPairId(pairId);
+    }
+
+    public void setOwner(UUID id, UUID owner) {
+        if (!links.containsKey(id) || owner == null) return;
+        owners.put(id, owner);
+        setDirty();
+    }
+
+    /** Existing saves have no ownership information. Only operators may edit those portals. */
+    public boolean editable(UUID id, UUID player, boolean operator) {
+        return links.containsKey(id) && (operator || (player != null && player.equals(owners.get(id))));
     }
 }

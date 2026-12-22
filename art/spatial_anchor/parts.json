@@ -1,0 +1,340 @@
+[
+  {
+    "channel": 0,
+    "name": "body",
+    "faces": 797,
+    "sources": [
+      "01 / Arc 00 A",
+      "01 / Arc 00 B",
+      "01 / Arc 01 A",
+      "01 / Arc 01 B",
+      "01 / Arc 02 A",
+      "01 / Arc 02 B",
+      "01 / Arc 03 A",
+      "01 / Arc 03 B",
+      "01 / Arc 04 A",
+      "01 / Arc 04 B",
+      "01 / Arc 05 A",
+      "01 / Arc 05 B",
+      "01 / Arc 06 A",
+      "01 / Arc 06 B",
+      "01 / Arc 07 A",
+      "01 / Arc 07 B",
+      "02 / Arc 00 A",
+      "02 / Arc 00 B",
+      "02 / Arc 01 A",
+      "02 / Arc 01 B",
+      "02 / Arc 02 A",
+      "02 / Arc 02 B",
+      "02 / Arc 03 A",
+      "02 / Arc 03 B",
+      "02 / Arc 04 A",
+      "02 / Arc 04 B",
+      "02 / Arc 05 A",
+      "02 / Arc 05 B",
+      "02 / Arc 06 A",
+      "02 / Arc 06 B",
+      "02 / Arc 07 A",
+      "02 / Arc 07 B",
+      "03 / Arc 00 A",
+      "03 / Arc 00 B",
+      "03 / Arc 01 A",
+      "03 / Arc 01 B",
+      "03 / Arc 02 A",
+      "03 / Arc 02 B",
+      "03 / Arc 03 A",
+      "03 / Arc 03 B",
+      "03 / Arc 04 A",
+      "03 / Arc 04 B",
+      "03 / Arc 05 A",
+      "03 / Arc 05 B",
+      "03 / Arc 06 A",
+      "03 / Arc 06 B",
+      "03 / Arc 07 A",
+      "03 / Arc 07 B",
+      "06.0 / Axle",
+      "06.0 / Journal",
+      "06.0 / Pivot",
+      "06.1 / Axle",
+      "06.1 / Journal",
+      "06.1 / Pivot",
+      "06.2 / Axle",
+      "06.2 / Journal",
+      "06.2 / Pivot",
+      "07 / Battery",
+      "07 / End plate",
+      "07 / Keel",
+      "07 / Power",
+      "07 / Receiver",
+      "07 / Service port",
+      "08 / Belt",
+      "08 / Bevel",
+      "08 / Bolt",
+      "08 / Boss",
+      "08 / Brow",
+      "08 / Bus",
+      "08 / Cheek",
+      "08 / Coupler",
+      "08 / Elbow",
+      "08 / Heat sink",
+      "08 / Lip",
+      "08 / Lock",
+      "08 / Pipe",
+      "08 / Pipe end",
+      "08 / Relay",
+      "08 / Shear pin",
+      "08 / Shoulder",
+      "08 / Skirt",
+      "08 / Trunnion",
+      "09 / Clamp",
+      "09 / Console",
+      "09 / Hood",
+      "09 / Index",
+      "09 / Panel",
+      "09 / Ready",
+      "09 / Selector",
+      "09 / Sight rail",
+      "09 / Socket",
+      "09 / Spine",
+      "09 / Strap",
+      "10 / Counterweight",
+      "10 / Ferrule",
+      "10 / Rib",
+      "10 / Rubber",
+      "10 / Sole",
+      "10 / Tang",
+      "11 / Bow",
+      "11 / Guard",
+      "11 / Hook",
+      "11 / Switch",
+      "11 / Toe"
+    ]
+  },
+  {
+    "channel": 1,
+    "name": "crown",
+    "faces": 66,
+    "sources": [
+      "06.0 / Chamfer",
+      "06.0 / Collimator",
+      "06.0 / Cuff",
+      "06.0 / Emitter",
+      "06.0 / Inner knuckle",
+      "06.0 / Jaw",
+      "06.0 / Piston",
+      "06.0 / Porcelain shroud",
+      "06.0 / Slide",
+      "06.0 / Socket",
+      "06.0 / Spar"
+    ]
+  },
+  {
+    "channel": 2,
+    "name": "port",
+    "faces": 66,
+    "sources": [
+      "06.1 / Chamfer",
+      "06.1 / Collimator",
+      "06.1 / Cuff",
+      "06.1 / Emitter",
+      "06.1 / Inner knuckle",
+      "06.1 / Jaw",
+      "06.1 / Piston",
+      "06.1 / Porcelain shroud",
+      "06.1 / Slide",
+      "06.1 / Socket",
+      "06.1 / Spar"
+    ]
+  },
+  {
+    "channel": 3,
+    "name": "starboard",
+    "faces": 66,
+    "sources": [
+      "06.2 / Chamfer",
+      "06.2 / Collimator",
+      "06.2 / Cuff",
+      "06.2 / Emitter",
+      "06.2 / Inner knuckle",
+      "06.2 / Jaw",
+      "06.2 / Piston",
+      "06.2 / Porcelain shroud",
+      "06.2 / Slide",
+      "06.2 / Socket",
+      "06.2 / Spar"
+    ]
+  },
+  {
+    "channel": 4,
+    "name": "light_crown",
+    "faces": 18,
+    "sources": [
+      "06.0 / Inner diode",
+      "06.0 / Lens",
+      "06.0 / Trace"
+    ]
+  },
+  {
+    "channel": 5,
+    "name": "light_port",
+    "faces": 18,
+    "sources": [
+      "06.1 / Inner diode",
+      "06.1 / Lens",
+      "06.1 / Trace"
+    ]
+  },
+  {
+    "channel": 6,
+    "name": "light_starboard",
+    "faces": 18,
+    "sources": [
+      "06.2 / Inner diode",
+      "06.2 / Lens",
+      "06.2 / Trace"
+    ]
+  },
+  {
+    "channel": 7,
+    "name": "amethyst_shadow",
+    "faces": 44,
+    "sources": [
+      "05 / Bipyramid",
+      "05 / Facet"
+    ]
+  },
+  {
+    "channel": 8,
+    "name": "amethyst_mid",
+    "faces": 25,
+    "sources": [
+      "05 / Bipyramid",
+      "05 / Facet"
+    ]
+  },
+  {
+    "channel": 9,
+    "name": "amethyst_light",
+    "faces": 28,
+    "sources": [
+      "05 / Bipyramid",
+      "05 / Facet"
+    ]
+  },
+  {
+    "channel": 10,
+    "name": "amethyst_flash",
+    "faces": 11,
+    "sources": [
+      "05 / Bipyramid",
+      "05 / Facet"
+    ]
+  },
+  {
+    "channel": 11,
+    "name": "point_1",
+    "faces": 18,
+    "sources": [
+      "08 / Cell",
+      "09 / Point 1"
+    ]
+  },
+  {
+    "channel": 12,
+    "name": "point_2",
+    "faces": 18,
+    "sources": [
+      "08 / Cell",
+      "09 / Point 2"
+    ]
+  },
+  {
+    "channel": 13,
+    "name": "point_3",
+    "faces": 18,
+    "sources": [
+      "08 / Cell",
+      "09 / Point 3"
+    ]
+  },
+  {
+    "channel": 14,
+    "name": "scope",
+    "faces": 1,
+    "sources": [
+      "09 / Panel"
+    ]
+  },
+  {
+    "channel": 15,
+    "name": "flux_0",
+    "faces": 10,
+    "sources": [
+      "04 / Arc 00 A",
+      "04 / Arc 00 B"
+    ]
+  },
+  {
+    "channel": 16,
+    "name": "flux_1",
+    "faces": 10,
+    "sources": [
+      "04 / Arc 01 A",
+      "04 / Arc 01 B"
+    ]
+  },
+  {
+    "channel": 17,
+    "name": "flux_2",
+    "faces": 10,
+    "sources": [
+      "04 / Arc 02 A",
+      "04 / Arc 02 B"
+    ]
+  },
+  {
+    "channel": 18,
+    "name": "flux_3",
+    "faces": 10,
+    "sources": [
+      "04 / Arc 03 A",
+      "04 / Arc 03 B"
+    ]
+  },
+  {
+    "channel": 19,
+    "name": "flux_4",
+    "faces": 10,
+    "sources": [
+      "04 / Arc 04 A",
+      "04 / Arc 04 B"
+    ]
+  },
+  {
+    "channel": 20,
+    "name": "flux_5",
+    "faces": 10,
+    "sources": [
+      "04 / Arc 05 A",
+      "04 / Arc 05 B"
+    ]
+  },
+  {
+    "channel": 21,
+    "name": "flux_6",
+    "faces": 10,
+    "sources": [
+      "04 / Arc 06 A",
+      "04 / Arc 06 B"
+    ]
+  },
+  {
+    "channel": 22,
+    "name": "flux_7",
+    "faces": 10,
+    "sources": [
+      "04 / Arc 07 A",
+      "04 / Arc 07 B"
+    ]
+  }
+]

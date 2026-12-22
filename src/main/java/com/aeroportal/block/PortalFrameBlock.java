@@ -1,16 +1,10 @@
 package com.aeroportal.block;
 
 import com.aeroportal.item.PortalConnectorItem;
-import com.aeroportal.item.PortalConnectorState;
 import com.aeroportal.portal.PortalDoorGeometry;
-import com.aeroportal.portal.PortalEndpoint;
-import com.aeroportal.portal.PortalLinkBuilder;
-import com.aeroportal.portal.PortalLinkManager;
 import com.aeroportal.portal.PortalRemovalService;
-import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
-import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.ItemInteractionResult;
 import net.minecraft.world.entity.player.Player;
@@ -24,68 +18,8 @@ import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3d;
 
 /**
- * 传送门门框方块。
- *
- * <p>职责：配合「传送门连接器」采集角点、校验它们能围出一个竖直矩形，
- * 再把两扇门框翻译成两侧 {@link PortalEndpoint} 交给 {@link PortalLinkManager} 建门。
- *
- * <p>本类只覆盖"按方块内腔开洞"这一条路径（几何对齐方块、必然是竖直平面）。
- * 任意平面、任意位置的门靠自由点路径（三个点 + 视线定平面），见
- * {@link com.aeroportal.portal.PortalPlaneMath}；那条路径不需要任何方块。
- *
- * <p>建门本身不在这里实现：{@code PortalLinkManager} 持有服务器实例和存档数据
- * （{@code PortalSavedData}），方块只负责把"玩家选中的几何"翻译成端点。
- *
- * <h2>为什么是"每个维度各一扇门框，再配对"，而不是"两个角点跨维度"</h2>
- *
- * <p>一个角点是<b>一个方块</b>，它单独无法定义矩形：宽、高、竖直平面的朝向都要靠第二个角点才确定。
- * 所以"主世界选 A、下界选 B"这种两角点跨维度的模型在几何上不成立——两点的差值在下界没有意义。
- * 能成立的模型只有一种：<b>每个维度各自选一对角点，得到一扇门框；再把两扇门框配对</b>。
- * 因此每把连接器最多持有一扇"已记录待配对"的门（{@link PortalDoorGeometry}）和一扇"刚完成、等确认"的门。
- *
- * <h2>状态机（门框路径；全部由「手持连接器 + 右键门框方块」驱动）</h2>
- *
- * <pre>
- * 每个维度内：右键 1 次 → 角点 A；右键对角位置 → 该维度的门框完成（几何在此刻算好并记住）
- * 第一扇完成 → awaiting（提示去另一个维度）
- * 第二扇完成（维度不同于 awaiting）→ fresh（提示潜行右键配对）
- * 同一维度重选 → 覆盖 awaiting 并作废 fresh（否则下次配对的会是新门 + 一张过期门）
- * 潜行右键（任意位置）→ awaiting + fresh 都在则建门；只有一半则提示缺什么（状态保留）
- * </pre>
- *
- * <p>已知取舍：同一维度里完成第二扇门会被当成"重选"覆盖掉前一扇，所以<b>两扇门必须分属两个不同维度</b>。
- * 同维度内无法用一个右键区分"重选"与"建第二扇门"，硬区分只会让误操作变得不可预测；
- * 将来若要支持同维度两地点相连，应当加显式的第三个槽位，而不是复用这两个槽位的语义。
- *
- * <p>潜行右键之所以承担"确认配对"而不是"取消选择"，是因为建门是一次不可撤销的副作用，
- * 值得多一次显式确认；取消的入口是左键（撤销一步）与潜行左键（清空）。
- *
- * <p><b>注意潜行右键不会进到本类</b>：原版在潜行时会跳过方块的 {@code useItemOn}
- * 直接调用物品的 {@code Item#useOn}（{@code doesSneakBypassUse} 对普通物品返回 false）。
- * 因此"确认配对"的实现不在这个方块里，而在 {@code PortalConnectorItem#useOn} →
- * {@link com.aeroportal.portal.PortalLinkBuilder#confirm}；本类只负责"非潜行点方块"这条路径。
- *
- * <h2>与自由点路径的关系</h2>
- *
- * <p>不依赖门框方块的三点路径在 {@link com.aeroportal.item.PortalPointSelection}（客户端发点、
- * 服务端推进状态），两条路径在"一扇门完成"之后完全合流：
- * 都写进同一份 {@link PortalConnectorState}，都用 {@link PortalLinkBuilder} 配对建门。
- * 因此门框方块<b>不再是唯一入口</b>，它只是"按方块内腔精确切矩形"的那条快捷路径。
- *
- * <p>失败一律保留已选状态：玩家重试的最小代价是"再点一次对角位置"或"再潜行一次"，
- * 而不是重选两个维度的四个角点。真正清空只发生在建门成功之后。
- *
- * <h2>状态存在哪里：物品自己的数据组件</h2>
- *
- * <p>选择状态<b>不在本类里</b>，也不在任何静态表里，而是写在玩家手里那一个
- * {@code ItemStack} 的数据组件上（{@link com.aeroportal.registry.ModDataComponents#CONNECTOR_STATE}）。
- * 旧实现按玩家 UUID 存一张静态 {@code Map}，于是同一个人的两把连接器共用一份选点；
- * 还必须在玩家登出时手工回收那条 UUID 记录，否则服务端内存随登出玩家数线性增长。
- * 现在这两个问题都不存在：状态的键是物品实例，物品的存活由物品栏/掉落物/存档负责。
- *
- * <p>本类因此每次右键只做三件事：从 {@code stack} 读状态、跑状态机、把新状态整份写回 {@code stack}。
- * 状态类型是不可变的 record，且每次整份覆盖，"改了内存却忘了落盘"这类漏写不会发生
- * （旧实现里状态是共享引用，反而不会有这种错；换存储方式才需要防的正是它）。
+ * 门框的方块行为和开口推导。V3 由 AnchorSteps 在预览与服务器确认时共用 geometryFor，
+ * 按两个外框对角点计算内孔。实际放置输入统一由 AnchorRequest 分派，避免方块和物品各推进一次。
  */
 public class PortalFrameBlock extends Block {
 
@@ -138,127 +72,11 @@ public class PortalFrameBlock extends Block {
             return ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
         }
         // 客户端只负责摆手反馈，全部判定留在服务端，否则两边各弹一条提示会重影
-        if (level.isClientSide) {
-            return ItemInteractionResult.SUCCESS;
-        }
-        if (!(player instanceof ServerPlayer serverPlayer)) {
-            return ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
-        }
-
-        // 状态从**这一只手**的 stack 读：useItemOn 收到的 stack 就是被点击的那只手的物品，
-        // 所以主手、副手、背包里另一把连接器各记各的。
-        // 不要改成 player.getMainHandItem() 再取一次：玩家用副手点方块时会读到主手那把，
-        // 表现为"副手选的点跑到主手去了"，而且两边状态会互相覆盖。
-        PortalConnectorState selection = PortalConnectorItem.stateOf(stack);
-
-        // 这里**没有**"潜行右键 = 确认配对"分支，不是因为不需要，而是因为它永远到不了这里：
-        // 原版 MultiPlayerGameMode#performUseItemOn / ServerPlayerGameMode#useItemOn 里，
-        // 潜行时会跳过方块的 useItemOn 直接调用物品的 Item#useOn
-        // （flag1 = isSecondaryUseActive() && flag，flag 来自 Item#doesSneakBypassUse，
-        // 而连接器是普通 Item，该方法的默认实现返回 false）。
-        // 旧代码把配对写在这个分支里，于是"潜行右键配对"这条路径一次都不会被执行。
-        // 现在潜行入口在 PortalConnectorItem#useOn（按潜行状态发 confirm 包）。
-        return selectCorner(serverPlayer, level.dimension(), pos, stack, selection);
-    }
-
-    /**
-     * 非潜行右键：登记角点 / 完成本维度的那扇门。
-     *
-     * <p>失败分支一律保留已登记的内容：角点不清、已完成的门框不动，
-     * 玩家换个对角点或换个维度就能继续，不用从零开始。
-     *
-     * <p>状态以参数传入、以整份写回结束（而不是就地修改），因为 {@code PortalConnectorState} 是不可变 record：
-     * 忘了写回就等价于"什么都没发生"，不会留下改了一半的中间态。
-     */
-    private static ItemInteractionResult selectCorner(ServerPlayer player, ResourceKey<Level> dimension,
-                                                      BlockPos pos, ItemStack stack,
-                                                      PortalConnectorState selection) {
-        // 换了维度：本维度的选点重新开始。已完成的门框故意保留——跨维度配对正是靠它。
-        // 只在"确实登记过角点"时才需要作废：没角点时换维度不会留下任何过期数据。
-        if (selection.cornerA() != null && !dimension.equals(selection.cornerDimension())) {
-            selection = selection.withoutCorner();
-        }
-
-        // 状态 1：当前维度还没有角点 → 这一下成为角点 A
-        if (selection.cornerA() == null) {
-            PortalConnectorItem.setState(stack, selection.withCorner(dimension, pos));
-            PortalLinkBuilder.tell(player, ChatFormatting.YELLOW,
-                    "message.aeroportal.frame.first_corner", pos.toShortString());
-            return ItemInteractionResult.SUCCESS;
-        }
-
-        // 同一个方块点两次：两个角点重合，宽高都会算成 0 或负数，永远围不出矩形。
-        // 单独给一条提示，比让它掉进"尺寸不合法"里更好懂（那里会打印 0 宽 0 高，玩家会以为是 bug）。
-        if (pos.equals(selection.cornerA())) {
-            PortalLinkBuilder.tell(player, ChatFormatting.RED, "message.aeroportal.frame.same_point");
-            return ItemInteractionResult.SUCCESS;
-        }
-
-        PortalDoorGeometry door = deriveDoor(player, dimension, selection.cornerA(), pos);
-        if (door == null) {
-            // 校验失败：角点保留、门框不登记，玩家换个对角点再点一次即可
-            return ItemInteractionResult.SUCCESS;
-        }
-
-        // 本维度选点完成：状态推进（把半成品交接给门）+ 两条提示都在 PortalLinkBuilder 里，
-        // 与自由点路径共用同一段逻辑。复制一份的话，第一次"只改了一边的提示文案"
-        // 就会让两条入口的行为悄悄分叉。
-        PortalLinkBuilder.recordDoor(player, stack, selection, door);
+        // The connector sends exactly one revisioned edit through AnchorRequest.
         return ItemInteractionResult.SUCCESS;
     }
 
-    /**
-     * 由同一维度内的两个对角角点推导一扇门框的几何；校验失败返回 {@code null}（并已向玩家发提示）。
-     *
-     * <p>几何在<b>这里</b>一次性算完并冻结：法向符号要用"建门那一刻玩家站哪一侧"，
-     * 而配对时玩家已经跑到另一个维度，那个信息就丢了。
-     */
-    private static PortalDoorGeometry deriveDoor(ServerPlayer player, ResourceKey<Level> dimension,
-                                                 BlockPos posA, BlockPos posB) {
-        int dx = Math.abs(posB.getX() - posA.getX());
-        int dy = Math.abs(posB.getY() - posA.getY());
-        int dz = Math.abs(posB.getZ() - posA.getZ());
-
-        // 门是竖直平面上的矩形：两个对角点若同时沿 X 和 Z 错开，矩形就没有唯一朝向，
-        // 后续 PortalEndpoint 的 axisW/axisH 无法确定，所以这里直接拒绝。
-        if (dx > 0 && dz > 0) {
-            PortalLinkBuilder.tell(player, ChatFormatting.RED, "message.aeroportal.frame.not_coplanar");
-            return null;
-        }
-
-        int outerWidth = Math.max(dx, dz) + 1; // 差值 +1 才是含两端的方块数
-        int outerHeight = dy + 1;
-
-        // 门面取门框的**内腔**，不是门框本身。
-        // 门框方块是实心的，如果门面矩形覆盖了门框，实体永远走不过那面墙，
-        // PortalCrossingDetector 一次都不会触发——门建出来是"看得见但进不去"。
-        int width = outerWidth - 2;
-        int height = outerHeight - 2;
-
-        if (outerWidth < MIN_WIDTH || outerWidth > MAX_WIDTH
-                || outerHeight < MIN_HEIGHT || outerHeight > MAX_HEIGHT
-                || width < 1 || height < 2) {
-            PortalLinkBuilder.tell(player, ChatFormatting.RED, "message.aeroportal.frame.size_out_of_range",
-                    outerWidth, MIN_WIDTH, MAX_WIDTH, outerHeight, MIN_HEIGHT, MAX_HEIGHT);
-            return null;
-        }
-
-        return geometryFor(dimension, posA, posB,
-                new Vector3d(player.getX(), player.getY(), player.getZ()), player.getLookAngle());
-    }
-
-    /**
-     * 由两个<b>已通过校验</b>的角点与建门时玩家所在位置推导门面几何（纯函数，供单测直接调用）。
-     *
-     * <p>从 {@link #deriveDoor} 里拆出来的唯一理由是<b>可测</b>：{@code deriveDoor} 需要
-     * {@code ServerPlayer}，纯 JUnit 里造不出来，而"门平面落在门框层哪一面"恰恰是本类最容易
-     * 悄悄写错、又最难靠肉眼发现的一处几何决策（见下面 {@code playerOnPositiveSide} 那段）。
-     *
-     * @param playerPos 建门那一刻玩家的位置；只用来定法向符号与门平面落面
-     * @param look      玩家视线，仅用于 {@code dx == dz == 0} 的退化分支（正常路径已被尺寸校验拦住）；
-     *                  可为 {@code null}
-     */
-    static PortalDoorGeometry geometryFor(ResourceKey<Level> dimension, BlockPos posA, BlockPos posB,
+    public static PortalDoorGeometry geometryFor(ResourceKey<Level> dimension, BlockPos posA, BlockPos posB,
                                           Vector3d playerPos, Vec3 look) {
         int dx = Math.abs(posB.getX() - posA.getX());
         int dy = Math.abs(posB.getY() - posA.getY());

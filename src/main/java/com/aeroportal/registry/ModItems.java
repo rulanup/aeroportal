@@ -27,10 +27,10 @@ public final class ModItems {
             "portal_frame", ModBlocks.PORTAL_FRAME, new Item.Properties());
 
     /**
-     * 传送门连接器：右键门框选角点、潜行右键配对建门、右键空气清除选点。
+     * 传送门连接器。默认三点定面，潜行右键切换模式，左键撤销，潜行左键调整吸附。
      *
      * <p>从 {@code registerSimpleItem} 换成 {@link PortalConnectorItem}：选点状态现在存在物品自己的
-     * 数据组件里（见 {@link ModDataComponents#CONNECTOR_STATE}），所以它必须是一个有行为的物品类。
+     * 数据组件里（见 {@link ModDataComponents#ANCHOR_PLAN}），所以它必须是一个有行为的物品类。
      * 堆叠上限、默认组件等约束都由物品类自己声明，注册这里只管注册。
      */
     public static final DeferredItem<PortalConnectorItem> PORTAL_CONNECTOR =

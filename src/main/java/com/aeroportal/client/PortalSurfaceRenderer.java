@@ -192,13 +192,15 @@ public final class PortalSurfaceRenderer {
             emitSolidQuad(corners, cameraPos, 255, 255, 255, 255);
             return;
         }
-        int width = (int) Math.round(geometry.width());
-        int height = (int) Math.round(geometry.height());
+        // Keep the fractional strip of a freely drawn portal. Do not expand it beyond
+        // the aperture the player confirmed or use the block outside the last strip.
+        int width = (int) Math.ceil(geometry.width() - 1.0e-9);
+        int height = (int) Math.ceil(geometry.height() - 1.0e-9);
         double offset = apertureCapOffset(geometry);
         BufferBuilder builder = null;
         for (int u = 0; u < width; u++) {
             for (int v = 0; v < height; v++) {
-                net.minecraft.core.BlockPos cell = PortalApertureCells.blockAt(geometry, u, v);
+                net.minecraft.core.BlockPos cell = sampleCell(geometry, u, v);
                 if (level.isLoaded(cell)
                         && level.getBlockState(cell).isSolidRender(level, cell)) {
                     continue;
@@ -217,16 +219,27 @@ public final class PortalSurfaceRenderer {
     }
 
     /** 单个内腔格子在门面上的四边形，绕序与 {@link #quadCorners} 一致。 */
-    private static Vector3d[] cellCorners(PortalGeometry geometry, int u, int v, double normalOffset) {
+    static net.minecraft.core.BlockPos sampleCell(PortalGeometry geometry, int u, int v) {
+        if (u + 1 <= geometry.width() && v + 1 <= geometry.height()) {
+            return PortalApertureCells.blockAt(geometry, u, v);
+        }
+        double depth = PortalApertureCells.isCenteredOnBlockLayer(geometry) ? 0 : -.5;
+        var p = geometry.fromLocal(new Vector3d((u + Math.min(u + 1, geometry.width())) / 2,
+                (v + Math.min(v + 1, geometry.height())) / 2, depth));
+        return net.minecraft.core.BlockPos.containing(p.x, p.y, p.z);
+    }
+
+    static Vector3d[] cellCorners(PortalGeometry geometry, int u, int v, double normalOffset) {
         Vector3d origin = geometry.origin();
         Vector3d w = geometry.axisW();
         Vector3d h = geometry.axisH();
         Vector3d lift = new Vector3d(geometry.normal()).mul(normalOffset);
         return new Vector3d[]{
                 new Vector3d(origin).fma(u, w).fma(v, h).add(lift),
-                new Vector3d(origin).fma(u + 1, w).fma(v, h).add(lift),
-                new Vector3d(origin).fma(u + 1, w).fma(v + 1, h).add(lift),
-                new Vector3d(origin).fma(u, w).fma(v + 1, h).add(lift)
+                new Vector3d(origin).fma(Math.min(u + 1, geometry.width()), w).fma(v, h).add(lift),
+                new Vector3d(origin).fma(Math.min(u + 1, geometry.width()), w)
+                        .fma(Math.min(v + 1, geometry.height()), h).add(lift),
+                new Vector3d(origin).fma(u, w).fma(Math.min(v + 1, geometry.height()), h).add(lift)
         };
     }
 

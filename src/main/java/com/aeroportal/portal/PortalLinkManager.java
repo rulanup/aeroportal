@@ -190,7 +190,34 @@ public final class PortalLinkManager {
     }
 
     /** 把即将消失的门两侧内腔清空（静默，不掉落）。 */
+    /** Move only the chosen entrance and the matching return, keeping IDs and ownership stable. */
+    public boolean moveEntrance(PortalLink expected, PortalEndpoint next) {
+        PortalSavedData store = data();
+        if (!expected.equals(store.links().get(expected.id())) || next.equals(expected.a())) return false;
+        store.put(new PortalLink(expected.id(), expected.pairId(), next, expected.b(), expected.dimA(), expected.dimB()));
+        for (PortalLink other : java.util.List.copyOf(store.links().values())) {
+            if (!other.id().equals(expected.id()) && other.pairId().equals(expected.pairId())
+                    && other.dimB().equals(expected.dimA()) && other.b().equals(expected.a())) {
+                store.put(new PortalLink(other.id(), other.pairId(), other.a(), next, other.dimA(), other.dimB()));
+            }
+        }
+        syncClients();
+        CreateCompat.onLinksChanged(server);
+        return true;
+    }
+
     private void clearCavities(Collection<PortalLink> doomed) {
+        if (doomed.isEmpty()) return;
+        // A one-way copy shares its exit. Never clear a different live pair's aperture.
+        record Location(ResourceKey<Level> dimension, PortalEndpoint endpoint) {}
+        var removing = new java.util.HashSet<UUID>();
+        for (PortalLink link : doomed) removing.add(link.pairId());
+        var shared = new java.util.HashSet<Location>();
+        for (PortalLink other : all()) {
+            if (removing.contains(other.pairId())) continue;
+            shared.add(new Location(other.dimA(), other.a()));
+            shared.add(new Location(other.dimB(), other.b()));
+        }
         for (PortalLink link : doomed) {
             if (!link.dimA().equals(link.dimB())
                     || !(link.a().space() instanceof FrameSpace.World)
@@ -201,8 +228,12 @@ public final class PortalLinkManager {
             if (level == null) {
                 continue;
             }
-            CavityMirror.clearCavity(level, link.a().resolve(frameProvider));
-            CavityMirror.clearCavity(level, link.b().resolve(frameProvider));
+            if (!shared.contains(new Location(link.dimA(), link.a()))) {
+                CavityMirror.clearCavity(level, link.a().resolve(frameProvider));
+            }
+            if (!shared.contains(new Location(link.dimB(), link.b()))) {
+                CavityMirror.clearCavity(level, link.b().resolve(frameProvider));
+            }
         }
     }
 

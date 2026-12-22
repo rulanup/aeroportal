@@ -5,9 +5,9 @@ import com.aeroportal.client.ClientPortalSubscription;
 import com.aeroportal.client.LoadingScreenSuppression;
 import com.aeroportal.client.RemoteDimensionState;
 import com.aeroportal.client.RemoteDimensionStateCache;
-import com.aeroportal.item.PortalConnectorItem;
-import com.aeroportal.item.PortalConnectorState;
-import com.aeroportal.item.PortalPointSelection;
+import com.aeroportal.anchor.AnchorServer;
+import com.aeroportal.net.AnchorRequest;
+import com.aeroportal.net.AnchorPulsePayload;
 import com.aeroportal.net.CrossPortalDigPayload;
 import com.aeroportal.net.CrossPortalInteractPayload;
 import com.aeroportal.net.CrossPortalSoundPayload;
@@ -18,8 +18,6 @@ import com.aeroportal.net.RemoteEntityUpdatePayload;
 import com.aeroportal.client.RemoteEntityStore;
 import com.aeroportal.net.PortalChunkPayload;
 import com.aeroportal.net.PortalChunkUnloadPayload;
-import com.aeroportal.net.PortalConnectorActionPayload;
-import com.aeroportal.net.PortalSelectPointPayload;
 import com.aeroportal.net.PortalSuppressLoadingPayload;
 import com.aeroportal.net.PortalDimensionStatePayload;
 import com.aeroportal.net.PortalTerrainPayload;
@@ -27,7 +25,6 @@ import com.aeroportal.client.RemoteTerrainCache;
 import com.aeroportal.net.PortalLinkSyncPayload;
 import com.aeroportal.net.PortalRemovalPayload;
 import com.aeroportal.client.PortalRemovalCleanup;
-import com.aeroportal.portal.PortalRemovalService;
 import com.aeroportal.net.PortalPredictTeleportPayload;
 import com.aeroportal.net.PortalPredictSweepPayload;
 import com.aeroportal.net.PortalPredictPreflightAbortPayload;
@@ -36,17 +33,11 @@ import com.aeroportal.teleport.PortalTeleportService;
 import java.util.UUID;
 import com.aeroportal.net.PortalViewSubscribePayload;
 import com.aeroportal.client.RemoteChunkStorage;
-import com.aeroportal.portal.ObsidianFrameScanner;
-import com.aeroportal.portal.PortalLinkBuilder;
-import net.minecraft.ChatFormatting;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.InteractionHand;
-import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.item.ItemStack;
 import org.joml.Vector3d;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
@@ -55,7 +46,6 @@ import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.chunk.storage.ChunkSerializer;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
-import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.network.PacketDistributor;
@@ -126,6 +116,9 @@ public final class AeroPortalsNetwork {
         com.aeroportal.compat.create.CreateCompat.registerLiftPackets(registrar);
         registrar.playToClient(com.aeroportal.net.FramePulse.TYPE, com.aeroportal.net.FramePulse.CODEC,
                 (payload, context) -> context.enqueueWork(() -> com.aeroportal.client.FrameLight.flash(payload.pair())));
+        registrar.playToClient(AnchorPulsePayload.TYPE, AnchorPulsePayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(
+                        () -> com.aeroportal.client.anchor.AnchorAnimations.accept(payload)));
         registrar.playToClient(PortalLinkSyncPayload.TYPE, PortalLinkSyncPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(
                         () -> ClientPortalCache.setSynced(payload.links())));
@@ -259,16 +252,13 @@ public final class AeroPortalsNetwork {
                     }
                 }));
 
-        // 自由点建门的唯一服务端入口：选点与"确认配对"都走这一个包。
-        // 为什么不像方块那样分成 useOn/use 两条路：右键空气时服务端拿不到命中点，
-        // 而两条路各自判断潜行/维度会让"一次点击走了两步"或"什么都没发生"这类分歧
-        // 出现在两端的条件判断里，很难在代码里看出全貌。收成一个入口之后，
-        // 服务端只有 PortalPointSelection（选点）与 PortalLinkBuilder（配对）两件事。
-        registrar.playToServer(PortalSelectPointPayload.TYPE, PortalSelectPointPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> handleSelectPoint(payload, context.player())));
-
-        registrar.playToServer(PortalConnectorActionPayload.TYPE, PortalConnectorActionPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> handleConnectorAction(payload, context.player())));
+        // Slot + revision checked by the server. Do not also accept legacy coordinate-only writes.
+        registrar.playToServer(AnchorRequest.TYPE, AnchorRequest.CODEC, (request, context) ->
+                context.enqueueWork(() -> {
+                    if (context.player() instanceof ServerPlayer player) AnchorServer.handle(player, request);
+                }));
+        registrar.playToClient(AnchorRequest.Reply.TYPE, AnchorRequest.Reply.CODEC, (reply, context) ->
+                context.enqueueWork(() -> com.aeroportal.client.anchor.AnchorInput.reply(reply)));
 
         // Version 2 is isolated to prediction: older peers do not negotiate this codec and retain
         // the server-authoritative crossing path. PayloadRegistrar defaults handlers to MAIN;
@@ -311,44 +301,6 @@ public final class AeroPortalsNetwork {
     }
 
     /**
-     * 客户端送达的一次选点/确认。
-     *
-     * <p>这里做三道校验，全部是"信任但有边界"，不是安全边界（坐标本来就由客户端算）：
-     * 手里那只手必须真的是连接器（防止别的物品被误发状态）、
-     * 连接器必须还在（包在按键与到达之间可能已经被丢弃/切换）、
-     * 以及选点距离由 {@link PortalPointSelection} 再把一次关。
-     */
-    private static void handleSelectPoint(PortalSelectPointPayload payload, Player player) {
-        if (!(player instanceof ServerPlayer serverPlayer)) {
-            return;
-        }
-        InteractionHand hand = payload.offhand() ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
-        ItemStack stack = serverPlayer.getItemInHand(hand);
-        if (!(stack.getItem() instanceof PortalConnectorItem)) {
-            return;
-        }
-        if (payload.confirm()) {
-            PortalLinkBuilder.confirm(serverPlayer.server, serverPlayer, stack,
-                    PortalConnectorItem.stateOf(stack));
-        } else {
-            PortalPointSelection.selectPoint(serverPlayer, stack,
-                    new Vector3d(payload.x(), payload.y(), payload.z()));
-        }
-    }
-
-    /**
-     * 把准星算出来的世界点发给服务端。**只允许在客户端调用**。
-     *
-     * <p>放在这里而不是 {@code PortalConnectorItem} 里：物品是两端共用的类，
-     * 而"发包"只在客户端发生；集中到网络类，物品那边只需要一行
-     * {@code if (level.isClientSide) send...}，不必引入 {@code PacketDistributor}。
-     */
-    public static void sendSelection(Player player, InteractionHand hand, Vector3d point, boolean confirm) {
-        PacketDistributor.sendToServer(new PortalSelectPointPayload(confirm,
-                hand == InteractionHand.OFF_HAND, point.x, point.y, point.z));
-    }
-
-    /**
      * 把一次本地预测穿门上报给服务端（仅客户端调用）。
      *
      * @param feetBefore 穿门<b>之前</b>的脚位。必须是脚位而不是眼位：
@@ -371,82 +323,6 @@ public final class AeroPortalsNetwork {
     /** Tell the server that local V3 exit preflight refused this verified source crossing. */
     public static void sendPreflightAbort(PortalPredictPreflightAbortPayload payload) {
         PacketDistributor.sendToServer(payload);
-    }
-
-    /** 发送连接器双模式建门与空中撤销包（仅客户端调用）。 */
-    public static void sendConnectorAction(PortalConnectorActionPayload payload) {
-        PacketDistributor.sendToServer(payload);
-    }
-
-    private static void handleConnectorAction(PortalConnectorActionPayload payload, Player player) {
-        if (!(player instanceof ServerPlayer serverPlayer)) {
-            return;
-        }
-        InteractionHand hand = payload.offhand() ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
-        ItemStack stack = serverPlayer.getItemInHand(hand);
-        if (!(stack.getItem() instanceof PortalConnectorItem)) {
-            return;
-        }
-        switch (payload.action()) {
-            case START_DRAG -> PortalPointSelection.startDrag(serverPlayer, stack,
-                    new Vector3d(payload.x(), payload.y(), payload.z()),
-                    new Vector3d(payload.nx(), payload.ny(), payload.nz()));
-            case COMMIT_DRAG -> PortalPointSelection.commitDrag(serverPlayer, stack,
-                    new Vector3d(payload.x(), payload.y(), payload.z()));
-            case ACTIVATE_OBSIDIAN -> {
-                ServerLevel level = serverPlayer.serverLevel();
-                if (!level.isLoaded(payload.blockPos())) {
-                    return;
-                }
-                net.minecraft.world.phys.Vec3 eye = serverPlayer.getEyePosition();
-                net.minecraft.world.phys.Vec3 look = serverPlayer.getLookAngle();
-                var match = ObsidianFrameScanner.scan(
-                        level, level.dimension(), payload.blockPos(), payload.face(),
-                        new Vector3d(eye.x, eye.y, eye.z), new Vector3d(look.x, look.y, look.z));
-                if (match.isPresent()) {
-                    PortalLinkBuilder.activateObsidianFrame(
-                            serverPlayer.server, serverPlayer, stack, match.get().door());
-                } else {
-                    PortalLinkBuilder.tellActionBar(serverPlayer, ChatFormatting.RED,
-                            "message.aeroportal.obsidian.not_closed");
-                }
-            }
-            case UNDO -> {
-                PortalConnectorState state = PortalConnectorItem.stateOf(stack);
-                if (!state.isEmpty()) {
-                    PortalConnectorItem.setState(stack, state.undo());
-                    PortalLinkBuilder.tellActionBar(serverPlayer, ChatFormatting.GRAY,
-                            "message.aeroportal.connector.undo");
-                }
-            }
-            case CLEAR -> {
-                PortalConnectorState state = PortalConnectorItem.stateOf(stack);
-                if (!state.isEmpty()) {
-                    PortalConnectorItem.setState(stack, PortalConnectorState.EMPTY);
-                    PortalLinkBuilder.tellActionBar(serverPlayer, ChatFormatting.GREEN,
-                            "message.aeroportal.connector.cleared");
-                }
-            }
-            case REMOVE_TARGET -> {
-                // 有选点时这个手势仍然是"确认配对"：客户端只在状态为空时才发 REMOVE_TARGET，
-                // 这里再判一次是为了防旧客户端/手改包把一次确认变成一次删门。
-                if (!PortalConnectorItem.stateOf(stack).isEmpty()) {
-                    return;
-                }
-                PortalRemovalService.removeTargeted(serverPlayer, false).ifPresentOrElse(
-                        outcome -> {
-                            if (outcome.unboundCounterpart()) {
-                                PortalLinkBuilder.tellActionBar(serverPlayer, ChatFormatting.YELLOW,
-                                        "message.aeroportal.remove.unbound");
-                            } else {
-                                PortalLinkBuilder.tellActionBar(serverPlayer, ChatFormatting.GREEN,
-                                        "message.aeroportal.remove.removed", outcome.removedCount());
-                            }
-                        },
-                        () -> PortalLinkBuilder.tellActionBar(serverPlayer, ChatFormatting.GRAY,
-                                "message.aeroportal.remove.none"));
-            }
-        }
     }
 
     /**
@@ -595,9 +471,15 @@ public final class AeroPortalsNetwork {
     }
 
     /** 把当前所有门同步给一名玩家。 */
+    private static boolean accepts(ServerPlayer player,
+            net.minecraft.network.protocol.common.custom.CustomPacketPayload.Type<?> type) {
+        return player.connection != null && player.connection.getConnection().isConnected()
+                && player.connection.hasChannel(type);
+    }
+
     public static void syncTo(ServerPlayer player) {
         var links = AeroPortals.links();
-        if (links == null) {
+        if (links == null || !accepts(player, PortalLinkSyncPayload.TYPE)) {
             return;
         }
         PacketDistributor.sendToPlayer(player, new PortalLinkSyncPayload(java.util.List.copyOf(links.all())));
@@ -616,7 +498,7 @@ public final class AeroPortalsNetwork {
         }
         PortalRemovalPayload payload = new PortalRemovalPayload(java.util.List.copyOf(linkIds));
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            PacketDistributor.sendToPlayer(player, payload);
+            if (accepts(player, payload.type())) PacketDistributor.sendToPlayer(player, payload);
         }
     }
 
@@ -628,14 +510,14 @@ public final class AeroPortalsNetwork {
         }
         PortalLinkSyncPayload payload = new PortalLinkSyncPayload(java.util.List.copyOf(links.all()));
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            PacketDistributor.sendToPlayer(player, payload);
+            if (accepts(player, payload.type())) PacketDistributor.sendToPlayer(player, payload);
         }
     }
 
     /**
      * 把一次跨门右键交互发给服务端（**只允许在客户端调用**）。
      *
-     * <p>与 {@link #sendConnectorAction} 同一套做法：客户端那边只依赖本类，
+     * <p>客户端的跨门操作只依赖本类，
      * 不必自己引入 {@code PacketDistributor}，也就不会在专用服务端上误加载客户端代码。
      */
     public static void sendCrossPortalInteract(CrossPortalInteractPayload payload) {

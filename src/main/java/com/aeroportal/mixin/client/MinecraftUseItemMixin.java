@@ -1,6 +1,7 @@
 package com.aeroportal.mixin.client;
 
 import com.aeroportal.client.CrossPortalInteraction;
+import com.aeroportal.client.anchor.AnchorInput;
 import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -81,11 +82,23 @@ public abstract class MinecraftUseItemMixin {
      */
     @Inject(method = "startUseItem()V", at = @At("HEAD"), cancellable = true)
     private void aeroportal$crossPortalUseItem(CallbackInfo ci) {
+        if (AnchorInput.active()) {
+            this.rightClickDelay = 4;
+            ci.cancel();
+            return;
+        }
         if (CrossPortalInteraction.onUseItem((Minecraft) (Object) this)) {
             // 补回被取消的方法体第一行：不补则 rightClickDelay 恒为 0，
             // 按住右键每 tick 都进本方法（20 次/秒），按下那一 tick 还会被两条路径各调一次。
             this.rightClickDelay = 4;
             ci.cancel();
         }
+    }
+
+    // Only the consumeClick loop, not vanilla's held-key repeat call.
+    @Inject(method = "handleKeybinds", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/Minecraft;startUseItem()V", ordinal = 0))
+    private void aeroportal$anchorPress(CallbackInfo ci) {
+        AnchorInput.use();
     }
 }

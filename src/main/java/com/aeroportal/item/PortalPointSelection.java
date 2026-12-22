@@ -1,5 +1,6 @@
 package com.aeroportal.item;
 
+import com.aeroportal.net.AnchorPulsePayload;
 import com.aeroportal.portal.DoorPlane;
 import com.aeroportal.portal.PortalDoorGeometry;
 import com.aeroportal.portal.PortalLinkBuilder;
@@ -55,6 +56,7 @@ public final class PortalPointSelection {
         Vec3 eye = player.getEyePosition();
         double distanceSq = new Vector3d(eye.x, eye.y, eye.z).distanceSquared(point);
         if (!(distanceSq <= MAX_CLICK_DISTANCE * MAX_CLICK_DISTANCE)) {
+            AnchorPulsePayload.reject(player, stack);
             // 静默丢弃：这不是玩家能理解的操作错误，提示只会让人困惑；
             // 但也不能当它没发生——日志里留一条，排查"点了没反应"时有据可查
             com.aeroportal.AeroPortals.LOGGER.warn(
@@ -93,6 +95,7 @@ public final class PortalPointSelection {
                 return;
             }
             if (first.distance(point) < SAME_POINT) {
+                AnchorPulsePayload.reject(player, stack);
                 // 同一个点被点了两次（手抖、或者 startPrediction 重放了一次包）：
                 // 不推进状态，只提醒。直接报"宽度不合法"会让玩家以为是自己尺寸算错了。
                 PortalLinkBuilder.tell(player, ChatFormatting.RED, "message.aeroportal.point.same");
@@ -110,7 +113,7 @@ public final class PortalPointSelection {
                     first, point, adjustedLook);
             if (!attempt.ok()) {
                 // 失败保留第 1 点：玩家换个位置/角度再点第二下即可，不需要从头来
-                tellReject(player, attempt.reason());
+                tellReject(player, stack, attempt.reason());
                 return;
             }
             DoorPlane plane = attempt.plane();
@@ -122,7 +125,7 @@ public final class PortalPointSelection {
 
         PortalPlaneMath.Attempt attempt = PortalPlaneMath.withTopPointDetailed(pending.plane(), point);
         if (!attempt.ok()) {
-            tellReject(player, attempt.reason());
+            tellReject(player, stack, attempt.reason());
             return;
         }
         DoorPlane plane = attempt.plane();
@@ -135,9 +138,11 @@ public final class PortalPointSelection {
     public static void startDrag(ServerPlayer player, ItemStack stack, Vector3d firstPoint, Vector3d lockedNormal) {
         Vec3 eye = player.getEyePosition();
         if (!(new Vector3d(eye.x, eye.y, eye.z).distanceSquared(firstPoint) <= MAX_CLICK_DISTANCE * MAX_CLICK_DISTANCE)) {
+            AnchorPulsePayload.reject(player, stack);
             return;
         }
         if (lockedNormal == null || lockedNormal.lengthSquared() < 1.0e-6) {
+            AnchorPulsePayload.reject(player, stack);
             return;
         }
         Vector3d unitNormal = new Vector3d(lockedNormal).normalize();
@@ -153,6 +158,7 @@ public final class PortalPointSelection {
     public static void commitDrag(ServerPlayer player, ItemStack stack, Vector3d secondPoint) {
         Vec3 eye = player.getEyePosition();
         if (!(new Vector3d(eye.x, eye.y, eye.z).distanceSquared(secondPoint) <= 64.0 * 64.0)) {
+            AnchorPulsePayload.reject(player, stack);
             return;
         }
         PortalConnectorState state = PortalConnectorItem.stateOf(stack);
@@ -164,13 +170,14 @@ public final class PortalPointSelection {
             return;
         }
         if (pending.firstPoint().distance(secondPoint) < SAME_POINT) {
+            AnchorPulsePayload.reject(player, stack);
             PortalLinkBuilder.tellActionBar(player, ChatFormatting.RED, "message.aeroportal.point.same");
             return;
         }
         PortalPlaneMath.Attempt attempt = PortalPlaneMath.fromDiagonalOnPlane(
                 pending.firstPoint(), secondPoint, pending.normal());
         if (!attempt.ok()) {
-            tellReject(player, attempt.reason());
+            tellReject(player, stack, attempt.reason());
             return;
         }
         DoorPlane plane = attempt.plane();
@@ -179,7 +186,8 @@ public final class PortalPointSelection {
     }
 
     /** 把失败原因翻译成玩家的操作提示。 */
-    private static void tellReject(ServerPlayer player, PortalPlaneMath.Reason reason) {
+    private static void tellReject(ServerPlayer player, ItemStack stack, PortalPlaneMath.Reason reason) {
+        AnchorPulsePayload.reject(player, stack);
         // 失败时 Attempt 里没有门面（plane == null），所以这里不敢打印"你算出来的尺寸是 X"，
         // 只报允许范围——那才是玩家接下来真正需要的信息。
         switch (reason) {

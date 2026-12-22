@@ -41,6 +41,11 @@ public final class ModDataComponents {
     private ModDataComponents() {
     }
 
+    public static final DeferredHolder<DataComponentType<?>, DataComponentType<com.aeroportal.anchor.AnchorPlan>>
+            ANCHOR_PLAN = DATA_COMPONENTS.registerComponentType("anchor_plan",
+                    builder -> builder.persistent(com.aeroportal.anchor.AnchorPlan.CODEC)
+                            .networkSynchronized(com.aeroportal.anchor.AnchorPlan.STREAM_CODEC));
+
     /** 同 {@link ModItems#onConstructMod}：必须早于 RegisterEvent 把 DeferredRegister 挂到 mod 总线。 */
     @SubscribeEvent
     public static void onConstructMod(FMLConstructModEvent event) {

@@ -31,6 +31,7 @@ public class AeroPortals {
 
     public AeroPortals(IEventBus modEventBus, ModContainer modContainer) {
         modContainer.registerConfig(ModConfig.Type.COMMON, AeroPortalsConfig.SPEC);
+        modContainer.registerConfig(ModConfig.Type.CLIENT, com.aeroportal.anchor.AnchorOptions.SPEC);
         NeoForge.EVENT_BUS.register(this);
     }
 

@@ -1,0 +1,422 @@
+{
+  "seams": [
+    {
+      "id": "01 / Yoke • Carbon0",
+      "a": "b73a5066-3601-46a9-92dc-61c69c8e4ad5",
+      "b": "e0702132-7c16-4f03-9931-0466edf106f5",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "01 / Yoke • Carbon1",
+      "a": "b85d93cb-f13f-4e87-b624-44d2aee15374",
+      "b": "75dc15c9-a75b-47a5-8c40-3b14512769f4",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "01 / Yoke • Carbon2",
+      "a": "f9909458-6254-4d49-9f56-02be405bd475",
+      "b": "6e87a07e-0f17-452e-abc6-5ee161908d18",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "01 / Yoke • Carbon3",
+      "a": "25cfb71a-ab71-421c-8437-883d44041952",
+      "b": "e7c9b559-9531-4efa-869f-cafd42397756",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "01 / Yoke • Carbon4",
+      "a": "34d57d37-eb2c-490f-aa9f-4af573107e79",
+      "b": "b05bd5aa-8827-423e-9d79-ba0af86b20d9",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "01 / Yoke • Carbon5",
+      "a": "7505111b-bb99-4947-a79a-c926ce275dd9",
+      "b": "ffe6ad91-c740-4761-9113-e60d631c8bd0",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "01 / Yoke • Carbon6",
+      "a": "819f3e5b-c017-4936-9497-b2825ab4ab6c",
+      "b": "37cfb754-d746-4f81-ae60-89d397d0908e",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "01 / Yoke • Carbon7",
+      "a": "193d9a9f-9a7c-4dbf-af3c-89b7c1756280",
+      "b": "0ff39db6-e9b3-4983-8a19-d1c896343e75",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "02 / Brass bezel0",
+      "a": "c3b520e7-75d5-4765-bf1e-6f197b7adee1",
+      "b": "858ee1db-e10f-435e-9bd5-e2df3e7ea644",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "02 / Brass bezel1",
+      "a": "81c4e3fa-bb21-46be-a16d-bdb68b04d510",
+      "b": "44aad661-36e5-4e8f-b109-f2dae3c025ed",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "02 / Brass bezel2",
+      "a": "a81c2615-cace-46a3-af21-a4d21ec7d4f7",
+      "b": "5a2a1f70-546b-4904-b872-7f5e2b9bc82f",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "02 / Brass bezel3",
+      "a": "0efa995a-b849-401e-9830-8c3bedd16552",
+      "b": "9ea15f8c-460c-499c-8267-65b1b8a0a1df",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "02 / Brass bezel4",
+      "a": "2f95a760-4840-4c49-9f4f-2cee72cf672c",
+      "b": "567a6f9f-76a8-4dcf-82af-4653e92823fc",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "02 / Brass bezel5",
+      "a": "f3f0fbf3-ff91-4680-8ea4-4d80d4cc9e4b",
+      "b": "9cfc75c7-e99f-4cab-897c-69fc92505ba1",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "02 / Brass bezel6",
+      "a": "6c040e8f-023d-47a9-8a91-7dba421cd579",
+      "b": "66790aaa-743a-4d12-996d-b2e88488fd7e",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "02 / Brass bezel7",
+      "a": "caa604fd-a677-4914-abd3-0c80513c50df",
+      "b": "e1386bf5-78df-4187-8444-2876b77f5308",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "03 / Resonator0",
+      "a": "de83e716-aea7-4b9f-b8bd-5c255b8eb44b",
+      "b": "42571545-b33e-493a-b604-db174d4d5b91",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "03 / Resonator1",
+      "a": "2af628bf-f94c-4115-81eb-28c6e3c85d21",
+      "b": "170ffac6-6c0d-48ac-a0f8-f68c1aafd1cf",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "03 / Resonator2",
+      "a": "a19cf221-6d64-4f49-b5e3-f05809a0045d",
+      "b": "87184c4e-f16c-4ccc-8af7-3a847356b00e",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "03 / Resonator3",
+      "a": "7356bdbd-951e-4ee5-9343-59073aa4ce92",
+      "b": "e600be69-1ba5-4de4-9911-f971d0e753ea",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "03 / Resonator4",
+      "a": "d635c7d3-a848-43d8-8031-07a98b0ae3be",
+      "b": "f357d3a5-6525-4ca0-a8e6-f009fa33b437",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "03 / Resonator5",
+      "a": "036dfa34-5b1c-44f4-9285-830f64a5cd06",
+      "b": "aedcb7c4-cfe8-479d-a8fa-fbddbc20132e",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "03 / Resonator6",
+      "a": "84a99576-8a9d-41ef-b03e-ca9f41b19043",
+      "b": "76f99504-a5c9-4603-bdd2-ecf0cf18cd7c",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "03 / Resonator7",
+      "a": "1960ff17-41f5-4f63-8786-7981a9012099",
+      "b": "a8583cf1-f3fd-478e-b157-e503a556349d",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "04 / Flux channel0",
+      "a": "59aa4198-3571-4e2f-aa7c-3474a174da66",
+      "b": "0035834f-2318-4ec2-a8e5-053e1d66f8c7",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "04 / Flux channel1",
+      "a": "ed346c6a-e325-4b2f-9e03-15be393eff50",
+      "b": "cd981466-0b09-4533-a0f7-a10a05b9e509",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "04 / Flux channel2",
+      "a": "6b4c0af6-9e72-48eb-806e-e0e9b9f1b984",
+      "b": "efbe6956-344e-487c-91b1-9d2b9be98190",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "04 / Flux channel3",
+      "a": "34fdd2aa-d754-4e6f-8e70-0d886b976e77",
+      "b": "a907740a-3899-40af-a508-3cf867ee268d",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "04 / Flux channel4",
+      "a": "eee96ea8-19a6-46c4-9f88-1c1974123b01",
+      "b": "23075aac-3929-43e6-bc9a-7c24cfe973ac",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "04 / Flux channel5",
+      "a": "007edd03-ab64-4a4c-9757-d3e0fb68d09c",
+      "b": "62605577-50fd-46eb-985c-c2c7346addfb",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "04 / Flux channel6",
+      "a": "50953f13-34b6-4eba-9820-327abdb0cd77",
+      "b": "790471dc-043d-4f0c-ab5b-8813df4ab5de",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "04 / Flux channel7",
+      "a": "ef061c85-aeac-41e3-91f3-ffc6070faf6b",
+      "b": "05229671-38cd-4dd8-8219-b9eab8f38923",
+      "edge_a": [
+        4,
+        5
+      ],
+      "edge_b": [
+        0,
+        1
+      ]
+    }
+  ],
+  "tolerance": 1e-05,
+  "rotation_order": "ZYX"
+}

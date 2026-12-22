@@ -343,14 +343,9 @@ public final class SableTraversalFixture implements AutoCloseable {
     }
 
     private static String loadedSableVersion() {
-        Object optional = callStatic("net.neoforged.fml.ModList", "getModContainerById",
-                new Class<?>[]{String.class}, "sable");
-        if (!(optional instanceof Optional<?> modContainer) || modContainer.isEmpty()) {
-            throw new IllegalStateException("ModList reports sable loaded but exposes no mod container");
-        }
-        Object info = call(modContainer.get(), "getModInfo", new Class<?>[0]);
-        Object version = call(info, "getVersion", new Class<?>[0]);
-        return String.valueOf(version);
+        return net.neoforged.fml.ModList.get().getModContainerById("sable")
+                .orElseThrow(() -> new IllegalStateException("ModList reports sable loaded but exposes no mod container"))
+                .getModInfo().getVersion().toString();
     }
 
     private static Class<?> loadClass(String className) {

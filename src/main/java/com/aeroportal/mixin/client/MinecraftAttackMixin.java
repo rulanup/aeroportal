@@ -1,6 +1,7 @@
 package com.aeroportal.mixin.client;
 
 import com.aeroportal.client.CrossPortalDigging;
+import com.aeroportal.client.anchor.AnchorInput;
 import com.aeroportal.client.CrossPortalPick;
 import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Mixin;
@@ -88,7 +89,7 @@ public abstract class MinecraftAttackMixin {
      */
     @Inject(method = "startAttack()Z", at = @At("HEAD"), cancellable = true)
     private void aeroportal$crossPortalStartAttack(CallbackInfoReturnable<Boolean> cir) {
-        if (CrossPortalDigging.onStartAttack((Minecraft) (Object) this)) {
+        if (AnchorInput.attack() || CrossPortalDigging.onStartAttack((Minecraft) (Object) this)) {
             this.missTime = 0;
             cir.setReturnValue(true);
         }
@@ -107,7 +108,7 @@ public abstract class MinecraftAttackMixin {
     @Inject(method = "continueAttack(Z)V", at = @At("HEAD"), cancellable = true)
     private void aeroportal$crossPortalContinueAttack(boolean leftClick, CallbackInfo ci) {
         Minecraft mc = (Minecraft) (Object) this;
-        if (CrossPortalDigging.onContinueAttack(mc)) {
+        if (AnchorInput.active() || CrossPortalDigging.onContinueAttack(mc)) {
             if (mc.gameMode != null && mc.gameMode.isDestroying()) {
                 // 归零原版状态机，不是"停挖"：我们的会话由 CrossPortalDigging 管。
                 mc.gameMode.stopDestroyBlock();

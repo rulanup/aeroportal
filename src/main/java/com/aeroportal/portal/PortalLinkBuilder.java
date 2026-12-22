@@ -4,6 +4,8 @@ import com.aeroportal.AeroPortals;
 import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.item.PortalConnectorItem;
 import com.aeroportal.item.PortalConnectorState;
+import com.aeroportal.net.AnchorPulsePayload;
+import com.aeroportal.net.AnchorPulsePayload.Pulse;
 import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
@@ -60,7 +62,7 @@ public final class PortalLinkBuilder {
      */
     public static void activateObsidianFrame(MinecraftServer server, ServerPlayer player,
                                              ItemStack stack, PortalDoorGeometry door) {
-        recordOrPairDoor(server, player, stack, PortalConnectorItem.stateOf(stack), door,
+        recordOrPairDoor(server, player, stack, PortalConnectorItem.stateOf(stack), door, false,
                 "message.aeroportal.obsidian.first_locked",
                 "message.aeroportal.obsidian.actionbar_first",
                 "message.aeroportal.obsidian.same_frame");
@@ -79,7 +81,8 @@ public final class PortalLinkBuilder {
                     : selection.withToggledSameDimension();
             return recordDoor(player, stack, enabled, door);
         }
-        recordOrPairDoor(server, player, stack, selection, door,
+        boolean thirdPoint = selection.pending() != null && selection.pending().plane() != null;
+        recordOrPairDoor(server, player, stack, selection, door, thirdPoint,
                 "message.aeroportal.frameless.first_locked",
                 "message.aeroportal.frameless.actionbar_first",
                 "message.aeroportal.obsidian.same_frame");
@@ -106,11 +109,12 @@ public final class PortalLinkBuilder {
     }
 
     private static void recordOrPairDoor(MinecraftServer server, ServerPlayer player, ItemStack stack,
-                                         PortalConnectorState state, PortalDoorGeometry door,
+                                         PortalConnectorState state, PortalDoorGeometry door, boolean thirdPoint,
                                          String firstLockedKey, String actionBarKey, String sameDoorKey) {
         AutoPairDecision decision = evaluateAutoPair(state, door);
         if (decision.lockFirst()) {
             PortalConnectorItem.setState(stack, decision.nextState());
+            if (thirdPoint) AnchorPulsePayload.send(player, stack, Pulse.THIRD);
             tell(player, ChatFormatting.YELLOW, firstLockedKey,
                     dimensionName(door.dimension()), (int) door.width(), (int) door.height());
             tellActionBar(player, ChatFormatting.AQUA, actionBarKey,
@@ -118,10 +122,11 @@ public final class PortalLinkBuilder {
             return;
         }
         if (decision.sameDoor()) {
+            AnchorPulsePayload.reject(player, stack);
             tellActionBar(player, ChatFormatting.RED, sameDoorKey);
             return;
         }
-        build(server, player, stack, door, state.awaiting());
+        build(server, player, stack, door, state.awaiting(), thirdPoint);
     }
 
     private static boolean isSameDoorCenter(PortalDoorGeometry a, PortalDoorGeometry b) {
@@ -151,6 +156,7 @@ public final class PortalLinkBuilder {
         // 托管期间不创建任何 aeroportal 门记录——门实体、朝向、跨门交互与破坏自毁全交给 IP，
         // 我们连几何都不翻译（2026-12-07 之前的中心/轴向换算桥已整体删除）。
         if (com.aeroportal.compat.IpCompat.pipelineDelegated()) {
+            AnchorPulsePayload.reject(player, stack);
             tell(player, ChatFormatting.YELLOW, "message.aeroportal.delegated_to_ip");
             return;
         }
@@ -159,7 +165,7 @@ public final class PortalLinkBuilder {
 
         if (first != null && second != null) {
             // 传参顺序 = A/B 顺序：刚完成的那扇（second）做 A 侧，理由见 build 的注释（渲染只认 dimA）
-            build(server, player, stack, second, first);
+            build(server, player, stack, second, first, false);
             return;
         }
         if (first != null) {
@@ -197,12 +203,13 @@ public final class PortalLinkBuilder {
      * 玩家会以为"点了没反应"。传送本身是双向的（{@code PortalTeleportService} 两侧互为目的地），所以这只影响可见性。
      */
     private static void build(MinecraftServer server, ServerPlayer player, ItemStack stack,
-                              PortalDoorGeometry nearSide, PortalDoorGeometry farSide) {
+                              PortalDoorGeometry nearSide, PortalDoorGeometry farSide, boolean thirdPoint) {
         // 建门要服务器实例：PortalLinkManager 自己持有 server，但它的来源 AeroPortals.links()
         // 要等 ServerStartedEvent 之后才非空；这里两个都判空，缺任何一个都当作"暂时不能建门"，
         // 而不是抛 NPE 把整个交互打挂（交互也可能在测试/数据生成环境里被非 ServerLevel 的 Level 调到）。
         PortalLinkManager manager = AeroPortals.links();
         if (manager == null || server == null) {
+            AnchorPulsePayload.reject(player, stack);
             AeroPortals.LOGGER.warn("{} cannot create portal link: links={} server={}",
                     AeroPortals.MODID, manager, server);
             tell(player, ChatFormatting.RED, "message.aeroportal.frame.link_failed", "no server");
@@ -212,11 +219,13 @@ public final class PortalLinkBuilder {
         // 两侧维度都必须真的存在。PortalLink 只存 ResourceKey，维度缺失时这门永远进不去，
         // 与其建一扇"看得见但用不了"的门，不如当场拒绝并保留两扇门，换掉数据包/维度后还能重试。
         if (server.getLevel(nearSide.dimension()) == null) {
+            AnchorPulsePayload.reject(player, stack);
             tell(player, ChatFormatting.RED, "message.aeroportal.frame.dimension_missing",
                     dimensionName(nearSide.dimension()));
             return;
         }
         if (server.getLevel(farSide.dimension()) == null) {
+            AnchorPulsePayload.reject(player, stack);
             tell(player, ChatFormatting.RED, "message.aeroportal.frame.dimension_missing",
                     dimensionName(farSide.dimension()));
             return;
@@ -228,6 +237,7 @@ public final class PortalLinkBuilder {
                     farSide.endpoint(server.getLevel(farSide.dimension())),
                     nearSide.dimension(), farSide.dimension());
         } catch (RuntimeException failure) {
+            AnchorPulsePayload.reject(player, stack);
             // 只 catch RuntimeException：Error（OOM 等）不该被吞掉，让它照常冒到崩溃报告里。
             AeroPortals.LOGGER.error("{} failed to create portal link {}:{} -> {}:{} ({}x{} / {}x{})",
                     AeroPortals.MODID,
@@ -242,6 +252,7 @@ public final class PortalLinkBuilder {
 
         // createPair 的契约是"返回刚建好的正反向门对"，返回 null 或缺少任一侧都按失败处理。
         if (pair == null || pair.forward() == null || pair.reverse() == null) {
+            AnchorPulsePayload.reject(player, stack);
             AeroPortals.LOGGER.error("{} PortalLinkManager#createPair returned null ({}x{} / {}x{})",
                     AeroPortals.MODID,
                     (int) nearSide.width(), (int) nearSide.height(),
@@ -253,9 +264,12 @@ public final class PortalLinkBuilder {
         // 成功才清空手里这把连接器的全部状态：否则下一次点击会接在这一对上，
         // 玩家会以为"新门没生效"，其实是旧的一对还在等他确认。
         PortalConnectorItem.setState(stack, PortalConnectorState.EMPTY);
+        manager.data().setOwner(pair.forward().id(), player.getUUID());
+        manager.data().setOwner(pair.reverse().id(), player.getUUID());
 
         // createPair 内部已向在线玩家广播，这里兜底再同步一次，确保当前玩家立刻拿到正反向两条记录。
         AeroPortalsNetwork.syncTo(player);
+        AnchorPulsePayload.send(player, stack, thirdPoint ? Pulse.THIRD_LINK : Pulse.LINK);
 
         String shortId = pair.pairId().toString().substring(0, 8);
         AeroPortals.LOGGER.info(
