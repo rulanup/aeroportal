@@ -38,7 +38,7 @@ pwsh scripts/sync-remote.ps1
 ./gradlew build
 ```
 
-产物 `build/libs/aeroportal-0.1.0.jar`。要验真机，把它拖进客户端 `mods/`；
+产物 `build/libs/aeroportal-0.1.2.jar`。要验真机，把它拖进客户端 `mods/`；
 用 `runClient` 的话见下面的开关。
 
 ### 世界的干净程度

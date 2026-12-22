@@ -123,6 +123,9 @@ public final class AeroPortalsNetwork {
     @SubscribeEvent
     public static void register(RegisterPayloadHandlersEvent event) {
         PayloadRegistrar registrar = event.registrar("1").optional();
+        com.aeroportal.compat.create.CreateCompat.registerLiftPackets(registrar);
+        registrar.playToClient(com.aeroportal.net.FramePulse.TYPE, com.aeroportal.net.FramePulse.CODEC,
+                (payload, context) -> context.enqueueWork(() -> com.aeroportal.client.FrameLight.flash(payload.pair())));
         registrar.playToClient(PortalLinkSyncPayload.TYPE, PortalLinkSyncPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(
                         () -> ClientPortalCache.setSynced(payload.links())));

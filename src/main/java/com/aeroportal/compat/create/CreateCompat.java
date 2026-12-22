@@ -31,6 +31,11 @@ public final class CreateCompat {
 
     /** 由 bridge 包实现；参数与返回值刻意只用 MC/aeroportal 类型。 */
     public interface Bridge {
+        void registerLiftPackets(net.neoforged.neoforge.network.registration.PayloadRegistrar registrar);
+        void startLifts();
+        void stopLifts();
+        boolean handlesLift(net.minecraft.world.entity.Entity entity);
+
 
         /** 该格子的跨门对端；没有配对或对端未加载时返回 {@code null}。 */
         @Nullable
@@ -50,6 +55,23 @@ public final class CreateCompat {
     }
 
     private static volatile Bridge bridge;
+
+    public static void registerLiftPackets(net.neoforged.neoforge.network.registration.PayloadRegistrar registrar) {
+        if (bridge != null) bridge.registerLiftPackets(registrar);
+    }
+
+    public static void stopLifts() {
+        if (bridge != null) bridge.stopLifts();
+    }
+
+    public static boolean isLiftOrPassenger(net.minecraft.world.entity.Entity entity) {
+        Bridge current = bridge;
+        if (current == null) return false;
+        for (var rider = entity; rider != null; rider = rider.getVehicle()) {
+            if (current.handlesLift(rider)) return true;
+        }
+        return false;
+    }
 
     private CreateCompat() {
     }
@@ -115,6 +137,7 @@ public final class CreateCompat {
 
     /** 服务器启动时清一次缓存：上一个世界的 link 集合已经换掉了。 */
     public static void onServerStarted() {
+        if (bridge != null) bridge.startLifts();
         PortalKineticIndex.invalidate();
     }
 }

@@ -17,6 +17,7 @@ import com.aeroportal.portal.Pose;
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalLinkManager;
+import com.aeroportal.compat.create.CreateCompat;
 import com.aeroportal.portal.PortalTransform;
 import com.aeroportal.portal.PortalEndpointMapping;
 import com.aeroportal.portal.PortalExitPlacement;
@@ -339,6 +340,9 @@ public final class PortalTeleportService {
 
         long now = server.overworld().getGameTime();
         for (Entity entity : level.getEntitiesOfClass(Entity.class, search)) {
+            if (CreateCompat.isLiftOrPassenger(entity)) {
+                continue;
+            }
             // 乘客跟着载具走，不单独处理。
             //
             // 为什么：MC 的 Entity#changeDimension 已经处理了乘客——它先 unRide、对每个乘客递归
@@ -584,6 +588,7 @@ public final class PortalTeleportService {
                     candidate.destination(), candidate.destinationDim(), now, vector(entity.position()), false,
                     candidate.crossingPoint(), candidate.sourceVelocity());
             if (exit != null) {
+                com.aeroportal.net.FramePulse.send(server, candidate.link());
                 refreshSampleAfterTeleport(entity.getUUID(), candidate.link(), candidate.sideA(), exit, now);
                 // 单次穿越互斥锁：这条直通分支覆盖跨维度门，以及同维度但 AUTHORITATIVE_TELEPORT
                 // 的情形。玩家可能同时还挂着一个更早 tick 建立、尚未过期的 witness（比如客户端
@@ -618,6 +623,7 @@ public final class PortalTeleportService {
         ServerGamePacketListenerAccessor access=(ServerGamePacketListenerAccessor)player.connection;
         consumedWitnesses.put(id,new ConsumedWitness(player,witness.connection(),candidate.link().id(),candidate.sideA(),now,false));
         if(player.isRemoved() || player.isDeadOrDying() || player.isSleeping() || player.isPassenger()
+                || CreateCompat.isLiftOrPassenger(player)
                 || player.connection!=witness.connection() || player.isChangingDimension()
                 || player.level()!=candidate.level() || access.aeroportal$getAwaitingTeleport()!=witness.epoch()
                 || access.aeroportal$getAwaitingPositionFromClient()!=null
@@ -707,6 +713,7 @@ public final class PortalTeleportService {
         player.serverLevel().getChunkSource().move(player);
         refreshSampleAfterTeleport(id,candidate.link(),candidate.sideA(),target,now);
         recordCooldown(player,dst,sign,now);
+        com.aeroportal.net.FramePulse.send(server, candidate.link());
         playTeleportFeedback(player.serverLevel(),target);
         PortalTraversalDiagnostics.event("server.fallback",0L,id,candidate.link().id(),player.level().dimension().location(),
                 "source="+current,"exit="+target,"awaiting="+access.aeroportal$getAwaitingPositionFromClient(),
@@ -887,6 +894,7 @@ public final class PortalTeleportService {
         }
         traceSweep("server.received",player,payload,Reason.NONE,null);
         if(player.isRemoved() || player.isDeadOrDying() || player.isSleeping() || player.isPassenger()
+                || CreateCompat.isLiftOrPassenger(player)
                 || player.isChangingDimension() || !player.connection.hasChannel(PortalPredictSweepPayload.TYPE))
             return rejectSweep(player,payload,session,Reason.INVALID,now,false);
         if(payload.sequence()<=0 || !payload.dimension().equals(player.level().dimension().location())
@@ -991,6 +999,7 @@ public final class PortalTeleportService {
         com.aeroportal.compat.SableCompat.clearPlotPosition(player);
         refreshSampleAfterTeleport(player.getUUID(),link,payload.sideA(),exit,now);
         recordCooldown(player,dst,exitSign,now);
+        com.aeroportal.net.FramePulse.send(player.serverLevel().getServer(), link);
         playTeleportFeedback(player.serverLevel(),exit);
         PortalPredictionResultPayload accepted=sweepResult(player,payload,Status.ACCEPTED,Reason.NONE,
                 new Vector3d(exit).sub(payload.claimedExit()),-1);
@@ -1131,6 +1140,7 @@ public final class PortalTeleportService {
     public void handleClientPrediction(ServerPlayer player, long sequence, UUID linkId, boolean sideA,
                                        Vector3d feetBefore, Vector3d claimedExit) {
         if (player.isRemoved() || player.isDeadOrDying() || player.isSleeping() || player.isPassenger()
+                || CreateCompat.isLiftOrPassenger(player)
                 || !isPredictionEligible(player.connection != null
                         && player.connection.hasChannel(PortalPredictTeleportPayload.TYPE),
                         player.isPassenger(), player.isSleeping(), player.isDeadOrDying())
@@ -1210,6 +1220,7 @@ public final class PortalTeleportService {
             // 客户端已经先把自己挪到了门后；服务端这里必须立刻把采样对齐到出口落点，
             // 否则下一 tick 会拿"穿门前旧样本 -> 门后新位置"这段预测位移当成物理过面，
             // 再触发一次 B -> A 把玩家甩回入口门后方。
+            com.aeroportal.net.FramePulse.send(level.getServer(), link);
             refreshSampleAfterTeleport(player.getUUID(), link, sideA, exit, now);
         }
     }
@@ -1470,6 +1481,28 @@ public final class PortalTeleportService {
     private Vector3d teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
                               ResourceKey<Level> destinationDim, long gameTime, Vector3d sourcePos,
                               boolean clientPredicted, Vector3d crossingPoint, Vector3d incidentVelocity) {
+        return teleport(level, entity, src, dst, destinationDim, gameTime, sourcePos, clientPredicted,
+                crossingPoint, incidentVelocity, null);
+    }
+
+    /** A standing train rider crosses at Create's track pivot, with feet relative to the exit carriage. */
+    public boolean transferStandingRider(ServerPlayer player, PortalLink link, Vec3 deckPosition) {
+        ServerLevel level = player.serverLevel();
+        if (!level.dimension().equals(link.dimA()) || player.isPassenger()
+                || player.isChangingDimension() || player.isRemoved() || player.isDeadOrDying()) {
+            return false;
+        }
+        PortalGeometry src = link.a().resolve(links.frameProvider());
+        PortalGeometry dst = link.b().resolve(links.frameProvider());
+        long now = level.getServer().overworld().getGameTime();
+        return teleport(level, player, src, dst, link.dimB(), now, vector(player.position()), false,
+                null, new Vector3d(), vector(deckPosition)) != null;
+    }
+
+    private Vector3d teleport(ServerLevel level, Entity entity, PortalGeometry src, PortalGeometry dst,
+                              ResourceKey<Level> destinationDim, long gameTime, Vector3d sourcePos,
+                              boolean clientPredicted, Vector3d crossingPoint, Vector3d incidentVelocity,
+                              Vector3d deckPosition) {
         Vector3d pos = new Vector3d(sourcePos);
 
         // 速度用**相对语义**：getDeltaMovement() 在 Sable 载具上只含实体自身运动，
@@ -1494,7 +1527,13 @@ public final class PortalTeleportService {
             return null;
         }
         Vector3d newPos;
-        if (entity instanceof ServerPlayer player) {
+        if (deckPosition != null && entity instanceof ServerPlayer rider) {
+            if (!canPlacePlayer(target, rider, deckPosition)) {
+                return null;
+            }
+            newPos = deckPosition;
+            exitSign = Math.copySign(1.0, dst.signedDistance(deckPosition));
+        } else if (entity instanceof ServerPlayer player) {
             // 水平↔竖直门对的"眼位锚定"会把脚位压到门洞之外（竖直偏移≈2·eyeHeight）：
             // 先按原语义试一次，失败再退回脚位刚体映射。墙↔墙与地板↔地板永远走第一条分支，行为不变。
             // 两条吸附都在 {@link #snapCrossFeetToDestination}/{@link #snapMappedFeetToDestination}

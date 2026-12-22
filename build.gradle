@@ -188,6 +188,7 @@ sourceSets.main.resources { srcDir 'src/generated/resources' }
 // 注意：expand 底层是 Groovy 模板引擎，会把它看到的任何“美元号+花括号”片段
 // 当作表达式求值——资源文件里出现非占位符的该类写法会让构建以模板解析失败报错。
 processResources {
+    inputs.property('mod_version', project.mod_version)
     filesMatching('META-INF/neoforge.mods.toml') {
         expand project.properties
     }

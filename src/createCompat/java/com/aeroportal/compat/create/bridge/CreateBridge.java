@@ -28,6 +28,30 @@ import org.jetbrains.annotations.Nullable;
  * 本类只回答「这两格是不是一对门」。
  */
 final class CreateBridge implements CreateCompat.Bridge {
+    @Override
+    public void registerLiftPackets(net.neoforged.neoforge.network.registration.PayloadRegistrar registrar) {
+        LiftPose.register(registrar);
+        LiftArrival.register(registrar);
+    }
+
+    @Override
+    public void startLifts() {
+        LiftRiders.start();
+    }
+
+    @Override
+    public void stopLifts() {
+        LiftRiders.stop();
+        LiftFloors.clear();
+        LiftCalls.clear();
+        pendingCavityRefresh.clear();
+    }
+
+    @Override
+    public boolean handlesLift(net.minecraft.world.entity.Entity entity) {
+        return LiftRiders.handles(entity);
+    }
+
 
     private final Map<ResourceKey<Level>, Set<BlockPos>> pendingCavityRefresh = new HashMap<>();
 
@@ -76,6 +100,7 @@ final class CreateBridge implements CreateCompat.Bridge {
      */
     @Override
     public void onLinksChanged(MinecraftServer server, Map<ResourceKey<Level>, Set<BlockPos>> stale) {
+        LiftDrive.changed();
         Set<ResourceKey<Level>> dimensions = new HashSet<>(stale.keySet());
         dimensions.addAll(PortalKineticIndex.dimensionsInUse());
         for (ResourceKey<Level> dimension : dimensions) {
@@ -110,6 +135,11 @@ final class CreateBridge implements CreateCompat.Bridge {
     /** 两侧 BE 都已由方块放置流程创建后，再统一拆除并重建它们的 Create 网络关系。 */
     @Override
     public void tick(MinecraftServer server) {
+        if (server.getTickCount() % 20 == 0) {
+            LiftFloors.prune();
+            LiftCalls.tick(server);
+            LiftRiders.prune();
+        }
         if (pendingCavityRefresh.isEmpty()) {
             return;
         }

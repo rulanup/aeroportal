@@ -24,8 +24,8 @@ import org.joml.Vector3d;
  *
  * <p>所以这里把「出口方向」（{@link com.aeroportal.portal.CrossPortalRay.Hit#exitDirection()}，
  * 即视线经 {@code PortalTransform} 刚体旋转后的方向）作为唯一的朝向来源，
- * 并<b>照抄</b>原版 {@code Direction.orderedByNearest(Entity)} 的排序语义
- * （按点积降序 + 命中面优先），使结果与"玩家真的站在对侧看过来"完全一致。
+ * 依照原版分别计算单一视线方向和附着面的尝试顺序。Create 红石接触器读取前者，
+ * 若误用后者，点地板时会固定朝上，无法与井道的水平楼层接触器对齐。
  *
  * <h2>为什么不覆写 {@code getPlayer()}</h2>
  * <p>{@code canPlace()}、{@code Item#useOn}、权限与统计都依赖真实玩家对象；
@@ -93,10 +93,11 @@ public class CrossPortalPlaceContext extends BlockPlaceContext {
         return Direction.getNearest(look.x, 0.0, look.z);
     }
 
-    /** 最近朝向 = 排序后的第一个（与原版 {@code orderedByNearest(player)[0]} 同语义）。 */
+    /** 单一朝向只取出口视线。命中面优先只适用于下方的附着方向列表。 */
     @Override
     public Direction getNearestLookingDirection() {
-        return this.getNearestLookingDirections()[0];
+        Vector3d look = rotatedLook;
+        return look == null ? super.getNearestLookingDirection() : Direction.getNearest(look.x, look.y, look.z);
     }
 
     /**

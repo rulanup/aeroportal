@@ -22,7 +22,7 @@
 | Java | 21（Gradle toolchain） |
 | Gradle | 9.2.1（仓库自带 wrapper） |
 | 构建插件 | `net.neoforged.moddev` 2.0.144 |
-| mod id / 版本 | `aeroportal` / 0.1.0 |
+| mod id / 版本 | `aeroportal` / 0.1.2 |
 
 ## 当前状态
 
@@ -121,7 +121,7 @@ pwsh scripts/sync-remote.ps1
 ./gradlew build
 ```
 
-产物 `build/libs/aeroportal-0.1.0.jar`，拖进客户端 `mods/` 即可启动。
+产物 `build/libs/aeroportal-0.1.2.jar`，拖进客户端 `mods/` 即可启动。
 
 环境要求：
 

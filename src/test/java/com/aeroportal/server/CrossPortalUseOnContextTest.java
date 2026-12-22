@@ -388,6 +388,15 @@ class CrossPortalUseOnContextTest {
     // 6. 对照：同一个 hitResult，放置上下文会点到相邻格
     // ================================================================
 
+    @Test
+    void placingOnTheFloorUsesExitLookForContactFacingButKeepsAttachmentOrder() {
+        var placement = new CrossPortalPlaceContext(level(Blocks.STONE.defaultBlockState()),
+                null, HAND, stack(), HIT, new Vector3d(0, -.2, 1));
+        assertEquals(Direction.SOUTH, placement.getNearestLookingDirection());
+        assertEquals(Direction.DOWN, placement.getNearestLookingDirections()[0]);
+        assertEquals(HIT_POS.above(), placement.getClickedPos());
+    }
+
     /**
      * 同一个 hitResult、同一个 level，{@link CrossPortalPlaceContext} 的 {@code getClickedPos()}
      * 是<b>相邻格</b>——这就是"不能用放置上下文跑 useOn"的可执行证明。

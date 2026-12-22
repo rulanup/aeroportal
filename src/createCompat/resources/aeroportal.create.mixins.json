@@ -5,9 +5,23 @@
   "compatibilityLevel": "JAVA_21",
   "plugin": "com.aeroportal.compat.create.bridge.CreateMixinPlugin",
   "mixins": [
+    "PulleyPortalMixin",
+    "LiftActuatorMixin",
+    "LiftEntityMixin",
+    "ElevatorColumnPortalMixin",
+    "ElevatorCabPortalMixin",
+    "ElevatorContactPortalMixin",
+    "ElevatorSelectionPortalMixin",
+    "ElevatorPulleyPortalMixin",
     "RotationPropagatorMixin"
   ],
   "client": [
+    "LiftControlsRendererMixin",
+    "LiftControlsMovementMixin",
+    "LiftRopeOffsetMixin",
+    "LiftRopeRendererMixin",
+    "LiftRopeVisualMixin",
+    "LiftBeltVisualMixin",
     "KineticBlockEntityRendererMixin",
     "FlywheelVisualMixin",
     "SingleAxisRotatingVisualAccessor",

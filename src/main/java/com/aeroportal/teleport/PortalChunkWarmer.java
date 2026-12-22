@@ -36,7 +36,7 @@ import net.minecraft.world.phys.Vec3;
  * <p><b>为什么用自定义票据而不是 {@code setChunkForced}：</b>后者会把区块写进
  * {@code ForcedChunksSavedData} 并落盘，重启后仍然强制加载，属于"永久"语义；
  * 这里需要的是"玩家在门口时才保持加载"，因此用只在内存生效的 region ticket，
- * 且两参 {@code TicketType.create} 的 timeout 为 0（永不过期），所以必须由本类显式释放。
+ * 玩家离开后主动释放，停止续票时也会在 60 tick 后过期。
  *
  * <p><b>等级算术：</b>{@code addRegionTicket(type, pos, distance, key)} 的票据等级是
  * {@code byStatus(FULL) - distance = 33 - distance}；{@code distance=2} → 31 = entity-ticking，
@@ -104,8 +104,8 @@ public final class PortalChunkWarmer {
             release(server, held);
             HELD.remove(held);
         }
-        long now = server.overworld().getGameTime();
-        boolean refresh = now - lastRefreshTick >= REFRESH_INTERVAL_TICKS;
+        long now = server.getTickCount();
+        boolean refresh = shouldRefreshTickets(lastRefreshTick, now);
         if (refresh) {
             lastRefreshTick = now;
         }
@@ -114,16 +114,16 @@ public final class PortalChunkWarmer {
             if (level == null) {
                 continue;
             }
-            if (!HELD.contains(wanted)) {
-                level.getChunkSource().addRegionTicket(WARM, wanted.chunk(), TICKET_RADIUS, wanted.chunk());
-                HELD.add(wanted);
-            } else if (refresh) {
-                // 先移除再加回：addTicket 对同一 (类型, 等级, key) 不会刷新 createdTick，
-                // 只 add 的话票据会在 60 tick 后自己过期，玩家还站在门口区块却已卸载。
-                level.getChunkSource().removeRegionTicket(WARM, wanted.chunk(), TICKET_RADIUS, wanted.chunk());
+            if (HELD.add(wanted) || refresh) {
+                // 1.21.1 的 DistanceManager 会刷新同一个票据的创建时间。
                 level.getChunkSource().addRegionTicket(WARM, wanted.chunk(), TICKET_RADIUS, wanted.chunk());
             }
         }
+    }
+
+    // 首次续票不能直接减 Long.MIN_VALUE，否则会溢出，首批票据到期后井道可能卸载。
+    static boolean shouldRefreshTickets(long last, long now) {
+        return last == Long.MIN_VALUE || now < last || now - last >= REFRESH_INTERVAL_TICKS;
     }
 
     /** 站在 {@code sideA} 这扇门口时，把另一侧门所在区块加进期望集合。 */
@@ -175,6 +175,7 @@ public final class PortalChunkWarmer {
 
     /** 解链、门被移除、服务端停止时调用：立刻归还全部票据。 */
     public static void releaseAll(MinecraftServer server) {
+        lastRefreshTick = Long.MIN_VALUE;
         if (server == null) {
             HELD.clear();
             return;

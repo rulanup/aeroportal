@@ -1,0 +1,75 @@
+// .\gradlew.bat --offline --max-workers=3 -I scripts/verify-create-lift.gradle build runClient
+// Optional init script. All saves, screenshots and jars stay under build/xd-lift.
+import java.nio.file.Files
+
+allprojects { p ->
+    p.plugins.withId('net.neoforged.moddev') {
+        def create = p.file('libs/create-1.21.1-6.0.10.jar')
+        if (!create.isFile()) throw new GradleException("Missing ${create} and its compile-time libs/create-jij dependencies")
+        if (p.hasProperty('quickPlay') || p.hasProperty('sableMod')) {
+            throw new GradleException('This test selects its own disposable Quick Play save and mods directory')
+        }
+
+        def id = UUID.randomUUID().toString()
+        def server = p.file('build/xd-lift/game')
+        def client = p.file('build/xd-lift/client')
+        def seed = "server-${id}".toString()
+        def world = "ride-${id}".toString()
+        def prepare = { File dir ->
+            def jar = new File(dir, "mods/${create.name}")
+            Files.createDirectories(jar.parentFile.toPath())
+            if (!jar.exists()) Files.copy(create.toPath(), jar.toPath())
+            if (Files.mismatch(create.toPath(), jar.toPath()) != -1L) {
+                throw new GradleException("Different mod already in ${jar}, refusing to overwrite")
+            }
+        }
+
+        p.tasks.withType(org.gradle.api.tasks.bundling.Jar).configureEach {
+            destinationDirectory.set(p.file('build/xd-lift/libs'))
+        }
+        p.neoForge.runs.configureEach { run ->
+            if (run.name == 'gameTestServer') {
+                run.gameDirectory = server
+                run.systemProperty 'neoforge.enabledGameTestNamespaces', 'aeroportal'
+                run.jvmArguments.addAll('-Xms128m', '-Xmx2200m', '-XX:ActiveProcessorCount=4')
+                run.programArguments.addAll('--world', seed)
+            }
+            if (run.name == 'client') {
+                run.gameDirectory = client
+                run.jvmArguments.addAll('-Xms256m', '-Xmx2800m', '-XX:ActiveProcessorCount=4',
+                        "-Daeroportal.liftSmoke=${world}".toString(),
+                        "-Daeroportal.liftSmokeSame=${p.hasProperty('liftSameLevel')}".toString())
+                run.programArguments.addAll('--width', '854', '--height', '480', '--quickPlaySingleplayer', world.toString())
+            }
+        }
+        p.tasks.matching { it.name == 'runGameTestServer' }.configureEach {
+            doFirst { prepare(server) }
+        }
+        p.tasks.matching { it.name == 'runClient' }.configureEach {
+            dependsOn 'runGameTestServer'
+            doFirst {
+                prepare(client)
+                def save = new File(client, "saves/${world}").toPath()
+                Files.createDirectories(save.parent)
+                Files.createDirectory(save)
+                // Use only the flat generator settings, never a player's world or GameTest chunks.
+                Files.copy(new File(server, "${seed}/level.dat").toPath(), save.resolve('level.dat'))
+            }
+            doLast {
+                def proof = new File(client, "saves/${world}/lift-passed.txt")
+                if (!proof.isFile()) {
+                    throw new GradleException('No successful in-game ride. Inspect [lift-smoke] in build/xd-lift/client/logs/latest.log')
+                }
+                def prefix = proof.readLines('UTF-8').last()
+                for (def step in ['0', '1-before-save', '1', '2', '3', '4', '5']) {
+                    def capture = new File(client, "screenshots/${prefix}${step}.png")
+                    def frame = capture.isFile() ? javax.imageio.ImageIO.read(capture) : null
+                    if (frame == null || frame.width < 640 || frame.height < 360 || capture.length() < 1024) {
+                        throw new GradleException("Missing or invalid in-game capture ${capture}")
+                    }
+                }
+                println "Verified ${world}, seven in-game captures in ${client}/screenshots/${prefix}*.png"
+            }
+        }
+    }
+}

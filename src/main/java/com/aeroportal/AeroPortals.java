@@ -274,6 +274,7 @@ public class AeroPortals {
     /** 服务端停止：所有按玩家/按区块的静态表都要清空，否则集成服务器重开世界会带脏数据。 */
     @SubscribeEvent
     public void onServerStopping(net.neoforged.neoforge.event.server.ServerStoppingEvent event) {
+        CreateCompat.stopLifts();
         com.aeroportal.teleport.RemoteViewBlockWatcher.reset();
         // 重绑服务的轮转游标/上次 tick 是静态的，跨世界必须清掉（tick 计数会重置）
         com.aeroportal.portal.PortalRebindService.reset();
