@@ -1,17 +1,19 @@
 # Aero Portals
 
-最后更新：2026-12-01
+最后更新：2026-12-22（分支 `fix/prediction-crossing-20261203` @ `e88be35`）
 
 面向 **Create Aeronautics** 的船载跨维度透视传送门：门可以挂在 Sable 子层级（飞船）上，
 两侧分属不同维度，玩家过门时位置、速度与朝向连续，透过门能看到对侧世界。
 
-> 开发中，未发布。传送、同维度透视、门同步、区块订阅、跨维度地形都已在真实客户端/真实服务端
-> 里跑通；跨维度地形按门框矩形裁剪，上沿与门框上沿重合，画面上看得见。
+> 开发中，未发布。传送（含客户端预测与水平门）、同维度与跨维度透视、远端区块/实体同步、
+> 隔门操作、门同步都已在真实客户端/真实服务端里跑通；在此之上又接入了 Create 动能跨门传输、
+> Create 井道与跨门升降机、门框 V2 和空间锚定器 V3（含 YSM 握持适配）。
 >
 > **Sable 接入已经真实完成，不再有推测成分。** 依赖官方兼容库 `sable-companion`（jarJar 打包），
 > 直接对着真实签名编译，不再靠反射猜类名：真实姿态读取、船载建门入口、局部坐标穿越判定、
-> 参考系速度继承四条链都在代码里接好了。**但「真实装 Sable 的端到端」仍未验证** ——
-> 建船 → 船上建门 → 开船过门这三步只能在带 Sable 的整合包里手动做，见下面的状态表。
+> 参考系速度继承四条链都在代码里接好了，装有 Sable 1.2.2 的 GameTest 套件也已跑绿（见状态表）。
+> **但「真实装 Sable 的手动端到端」仍未验证** —— 建船 → 船上建门 → 开船过门这三步只能在带
+> Sable 的整合包里手动做，见下面的状态表与已知限制。
 
 ## 项目信息
 
@@ -27,70 +29,44 @@
 ## 当前状态
 
 只列**有证据**的项。没有跑过的能力（哪怕代码写完了）一律按未验证处理。
+证据口径：提交信息里声明的验证结果按其声明记录；2026-12-22 新增的代码（门框 V2、
+Create 升降机、锚定器 V3）提交信息未附验证声明的，标 ⚠️ 并注明以哪份文档/脚本为准。
 
 | 能力 | 状态 | 证据 |
 |---|---|---|
-| 传送核心 | ✅ | 移动参考系速度继承、双向一致性、冷却，含旋转/垂直门的刚性与边界用例 |
-| GameTest | ✅ 5 个全部生效 | `PortalTeleportGameTest` 里 5 个 `@GameTest`，没有 `@Disabled`：静态穿门、矩形外不传送、静止门速度模量守恒、冷却挡住立刻回穿，以及**跨维度 `changeDimension`**（timeoutTicks 分别为 200/200/200/200/300）。跨维度那条已用**内存 region ticket** 复活：`TicketType.create(name, ChunkPos::toLong)` 的两参重载 timeout 为 0（永不过期），`addRegionTicket(type, pos, distance=2, pos)` 得等级 `33 - 2 = 31`，正好等于 `ChunkLevel.isEntityTicking` 的阈值；再用一个探针实体把「该区块确实已经 entity-ticking」证明出来才继续，而不是靠多等几 tick 碰运气。**`setChunkForced` 已从测试里移除**：它会写 `ForcedChunksSavedData` 并落盘，让下一次运行变成热世界假绿（见 PITFALLS 第 17 条） |
-| 同维度透视 | ✅ | 真实客户端 xvfb 验证，像素断言 inside=577 / outside=0（判据塔 150 块由服务端摆放；像素数随场景变化，以工作流上传的标记文件为准） |
-| 门同步 | ✅ | 服务端创建 → `PortalLinkSyncPayload` → 客户端渲染（synced=3） |
-| 区块订阅 | ✅ | 同维度门 25/25 区块往返；跨维度门只发地形、不发区块 |
-| 跨维度映射几何 | ✅ | 往返可逆、门面中心互映、深度镜像、列几何的竖直延伸 |
-| 跨维度地形渲染 | ✅ | 高度场经 `RemoteTerrainMath` 逆变换后提交渲染，并由**独立 scissor 批次**裁到门框矩形内；`terrainBox` 为 y[-63.9,-56.9]，与门框 y[-59.9,-56.9] **上沿重合**，超出门口的部分被裁掉 |
-| 跨维度**画面对齐** | ✅ | 高度场改「中位数居中 + 门竖直中心偏移」，`baseY` 与 `heights` 同源，不再有两次采样错位 |
-| 门框方块建门 | ✅ | 门框方块 + 连接器采集两个对角角点 → 校验竖直矩形 → 建 `PortalLink`；两扇门各用**自己**的维度键与几何配对（不再有"同维度沿法向偏移 8 格"的临时目标端），`/aeroportal settarget <id> <dimension> [x y z]` 可以事后改 B 侧维度/坐标 |
-| 自由点建门（任意平面） | ✅ 代码 / ⚠️ 未进游戏验证 | 手持连接器对着**任意位置**右键三次（第 1-2 点定宽与朝向、第 3 点定高）即可建门，**不需要任何门框方块**。几何是纯函数 `PortalPlaneMath`：两轴正交归一、没有"上方向"硬约束，所以斜着放的门能直接建出来；命中点由客户端射线算出、经 `PortalSelectPointPayload` 发给服务端（`Item#use` 拿不到命中点）。左键撤销一步、潜行左键清空。**门框方块路径完整保留**（对着门框方块右键仍然走原来的内腔推导） |
-| **船载建门入口** | ✅（代码） | `PortalFrameBlock.Door#endpoint(ServerLevel)` 先问 Sable「这个位置属于哪个子层级」；属于就 `transformPositionInverse` 换算成**局部坐标**存 `PortalEndpoint.onSubLevel`，拿不到姿态才退回世界坐标。在船上建的门框因此会变成真正的子层级端点，而不是一扇记在 plot 极远坐标上的世界门 |
+| 传送核心 | ✅ | 移动参考系速度继承、双向一致性、冷却，含旋转/垂直门的刚性与边界用例；客户端扫掠预测 v3（有界恢复、异步确认、witness 超时恢复，2026-12-03）；水平（地板）门改为服务端权威直通，入射速度用采样位置差、保留动量，门下挖空 2 格的冷世界 GameTest 回退旧实现必红、新实现绿（`49e1043`）；混合朝向门对有相机横滚（0.4 秒指数回正，可配置关闭） |
+| GameTest | ✅ | 静态清点（2026-12-22）：`src/main` 147 个 `@GameTest` + `src/createCompat` 13 个。最近的整套绿灯声明：2026-12-06 冷世界 137/137 required、装 Sable 1.2.2 时 141/141 required（2 个既有 optional 物理用例失败、与本项目无关）；2026-12-07 `test` / `runGameTestServer` / `runGameTestServer -PsableMod` / `build` 全绿（`f485a5f`）。覆盖面已含真实 `ServerPlayer` 水平门穿越（坑底静置、抛物线、向上飞穿、门下挖空）、跨维度 `changeDimension`、隔门操作、远端实体同步、Create 动能与升降机。跨维度用例仍靠**内存 region ticket** + 探针实体先证明区块 entity-ticking，**不用 `setChunkForced`**（会落盘让下次运行变热世界假绿，见 PITFALLS 第 17 条） |
+| 同维度透视 | ✅ | 真实客户端 xvfb 验证，像素断言 inside/outside 以工作流上传的标记文件为准；门中门递归默认深度 4，低 FPS 时自适应降级（`adaptiveRecursionMinFps` 默认 8，最低降至 1 层） |
+| 跨维度远端渲染 | ✅ | 不再只是高度场地形：远端区块流式同步（含超出客户端视距的门对）、远端群系染色、目标维度光照贴图隔离、远端方块增量更新（2026-12-03~04）；跨维度加载屏有 40 tick 抑制窗口（纯状态机，JUnit 覆盖） |
+| 远端实体同步 | ✅ | 跨维/远距实体（含玩家）同步与门内渲染，含暂停与旋转状态同步、移除与心跳（2026-12-05，`RemoteEntityStreamGameTest`） |
+| 隔门操作 | ✅ | 隔门拾取/放置/挖掘、裂纹可见性、`Item#useOn` 与桶、工具、骨粉、副手回退、跨维度开箱，含幂等与中断清理的 GameTest（2026-12-04~05） |
+| 跨门碰撞 | ✅ | 目标侧碰撞盒投影回门内侧（`eb7a619`），碰撞热路径有零分配快速路径与重入守卫（`86efdcd`） |
+| 门同步 / 区块订阅 | ✅ | 服务端创建 → `PortalLinkSyncPayload` → 客户端渲染；远端订阅按玩家公平分配流式预算 |
+| 建门（空间锚定器 V3） | ✅ 代码 / ⚠️ 以操作指南为准 | 六种模式（三点建门、两点拉框、门框配对、移动入口、复制单向入口、拆除入口）、选点预览与吸附、撤销、服务端校验、门对编辑、动态模型与回归测试（2026-12-22，`e88be35`）；操作说明见 `art/spatial_anchor/v3/操作指南.md`。自由点任意平面建门已包含在内，不再是「未进游戏验证」状态 |
+| YSM 握持适配 | ✅ | 真实客户端对照 Yes Steve Model 2.6.5：四套模型分别实测第一/第三人称、左右手、双持换手、行走/奔跑/跳跃/潜行、使用物品及六步建门；自适应握持不链接混淆类、无硬依赖。记录与边界见 `art/spatial_anchor/v3/YSM.md` |
+| 门框 V2 | ✅ 代码 / ⚠️ 以美术工程为准 | 门框连接模型、晶体光效与穿越脉冲（2026-12-22，`e81eb0d`），可编辑美术工程与校验脚本在 `art/portal_frame/` |
+| Create 动能跨门 | ✅ | 同维度世界门两侧传动轴按刚性联轴器耦合（±1 倍率、同一 KineticNetwork，应力/过载走 Create 原生逻辑），2026-12-07 已实现，见 [docs/CREATE-KINETICS.md](docs/CREATE-KINETICS.md)；Create 为可选编译依赖，`libs/` 无 Create jar 时 bridge 包整体不参与编译、主 mod 照常构建 |
+| Create 井道 / 跨门升降机 | ✅ 代码 / ⚠️ 以验证脚本为准 | 井道传送门（居中孔径裁剪、Flywheel 模型迁移，2026-12-11）与跨维度/串联井道升降机（乘客交接、井道续票、多门楼层、跨维红石呼叫，2026-12-22）；搭建与复现测试见 [docs/CREATE-LIFT.md](docs/CREATE-LIFT.md)，`scripts/verify-create-lift.gradle` 先跑全部 GameTest 再跑隐藏窗口的客户端乘梯验证 |
+| Immersive Portals 委托 | ✅ | 装有 IP 时可把透视渲染、穿门预测、服务端传送与跨门碰撞委托给 IP 的传送门实体（`delegateToImmersivePortals` 默认开），本项目只保留建门/拆门规则与 Sable 钩子；关闭或未装 IP 时走原生管线 |
+| **船载建门入口** | ✅（代码） | 建门时先问 Sable「这个位置属于哪个子层级」；属于就换算成**局部坐标**存 `PortalEndpoint.onSubLevel`，拿不到姿态才退回世界坐标。在船上建的门因此会变成真正的子层级端点，而不是一扇记在 plot 极远坐标上的世界门（锚定器 V3 同样按子层级局部坐标保存） |
 | 创造栏与配方 | ✅ | `aeroportal:main` 创造页含门框与连接器；两者各有 shaped 配方 |
-| 传送反馈 | ✅ | 服务端下发 `SoundEvents.PORTAL_TRAVEL` 与 `ParticleTypes.PORTAL`，不新增客户端类、不新增 S2C 包 |
-| F3 调试叠加层 | ✅ | 5 行运行时计数：synced 门数、本帧门数、重入帧、scissor 矩形、跨维度帧与 `terrainBox` |
-| 船载绑定（Sable 子层级） | ✅ 代码 / ⚠️ 端到端未验证 | **真实姿态**：`SableCompat` 编译期依赖官方 `sable-companion`，`poseOfSubLevel` 走 `SubLevelAccess#logicalPose()` 并用 `Pose.fromRotatedAbout` 折掉 `rotationPoint`。**局部坐标穿越判定**：`PortalCrossingDetector` 把两个采样点各自投影回**它自己那一 tick** 的门参考系再求交。**参考系速度继承**：`PoseDiffVelocityTracker` 差分姿态得到 `FrameVelocity`，传送时两侧都算。渲染侧每帧取 `frameProvider()` 解析端点。缺的只有真实装 Sable 的端到端（建船 → 船上建门 → 开船过门） |
-| Sable 依赖 | ✅ | `jarJar(api('dev.ryanhcode.sable-companion:sable-companion-common-1.21.1:1.6.0'))`，maven `https://maven.ryanhcode.dev/releases`（用 `exclusiveContent` 只放行 `dev.ryanhcode.sable-companion` 这一个 group）。产物里的坐标是 `META-INF/jarjar/sable-companion-common-1.21.1-1.6.0.jar` |
-| 性能优化 | ⬜ 未做 | 透视是**逐扇重入** `renderLevel`（代价与门数成正比，上限 `maxVisiblePortals`）；`nestedRenderDepth` 已接进渲染路径。没有距离分级、没有可见性缓存、没有帧预算。另见「已知限制」里 Sable 每 tick 全枚举那条 |
+| 传送反馈 | ✅ | 过门粒子反馈默认开；原版传送音效与门面持续粒子默认关（`playTeleportSound` / `portalFaceParticles`），避免破坏沉浸感与遮挡透视 |
+| F3 调试叠加层 | ✅ | 运行时计数：synced 门数、本帧门数、重入帧、scissor 矩形、跨维度帧与 `terrainBox`；另有可选的渲染诊断日志（`debugRenderLog`，限频 1 次/秒）与遍历事件日志（逐 tick 采样相单独限流，不再饿死服务端阶段日志，`6f29500`） |
+| 船载绑定（Sable 子层级） | ✅ 代码 + GameTest / ⚠️ 手动端到端未验证 | **真实姿态**：`SableCompat` 编译期依赖官方 `sable-companion`，`poseOfSubLevel` 走 `SubLevelAccess#logicalPose()` 并用 `Pose.fromRotatedAbout` 折掉 `rotationPoint`。**局部坐标穿越判定**：两个采样点各自投影回它自己那一 tick 的门参考系再求交。装 Sable 1.2.2 的 GameTest 套件 141/141 required 已跑绿（2026-12-06）。缺的仍是真机手动验收：建船 → 船上建门 → 开船过门 |
+| Sable 依赖 | ✅ | `jarJar(api('dev.ryanhcode.sable-companion:sable-companion-common-1.21.1:1.6.0'))`，与 Sable 本体 1.2.2 成对维护（companion 降版会让 Sable 1.2.2 的 `[1.6.0,)` 约束不满足、船载门整体降级）；maven 用 `exclusiveContent` 只放行这一个 group。`-PsableMod` 把 Sable 本体装进 `run/mods` 供 GameTest/客户端验证 |
+| 性能 | ⚠️ 部分优化 / 无实测数字 | 已有：跨门碰撞零分配快速路径、递归深度自适应降级、远端流式预算公平分配、遍历日志限流。仍无：距离分级、可见性缓存、帧预算；透视仍是逐扇重入 `renderLevel`。所有性能数字仍是代价模型、没有实测，见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
 
-测试源集当前共 **34 个测试类 / 304 个 `@Test`**（`./gradlew test` 报告 304 tests / 3 skipped / 0 failed）。
-3 个 skipped 集中在 `RenderMathPropertyTest`，每条都注明了"实测不成立"的具体原因，不是漏跑。
+测试规模（静态清点，2026-12-22）：`src/test` 共 **132 个测试文件 / 1052 个 `@Test`**
+（另有 5 个 `@ParameterizedTest`，3 个 `@Disabled` 仍集中在 `RenderMathPropertyTest`，
+每条都注明了"实测不成立"的具体原因，不是漏跑）；`@GameTest` 共 **160 个**
+（`src/main` 147 + `src/createCompat` 13，后者需要 `libs/` 里有 Create jar 才参与编译）。
 
-逐类清点（`src/test` 静态扫描，2026-12-01）：
-
-| 测试类 | `@Test` | 覆盖 |
-|---|---|---|
-| `CommandParseExtendedTest` | 19 | 坐标/维度解析、短码与前缀歧义、参数拒绝 |
-| `RenderMathPropertyTest` | 15（含 3 个 `@Disabled`） | 渲染数学性质 |
-| `SetTargetParseTest` | 13 | "指定门 B 目标"的解析 |
-| `PortalSurfaceRendererTest` | 12 | 门面占位四边形 |
-| `PortalLinkEdgeCaseTest` | 12 | 门对持久化边界与损坏存档 |
-| `PayloadCodecTest` | 13 | 5 个 payload 的编解码 |
-| `PortalTransformRotationTest` | 11 | 非对角配对的基底映射（PITFALLS 第 11 条） |
-| `CrossingLocalFrameTest` | 11 | 局部坐标穿越判定与假阳性 |
-| `PortalCrossingEdgeCaseTest` | 10 | 跨越检测边界 |
-| `PortalGeometryEdgeCaseTest` | 10 | 门面几何边界 |
-| `PoseDiffVelocityTrackerTest` | 9 | 姿态差分测速（含 dt≤0、四元数最短弧、容量） |
-| `PortalPlaneMathTest` | 16 | 自由点门面推导：竖直/斜/地板平面、退化与越界拒绝、随机基底往返 |
-| `PortalConnectorStateTest` | 18 | 连接器状态机（角点/自由点/配对/撤销）与组件编解码 |
-| `PortalLinkPersistenceTest` | 8 | 门对持久化 |
-| `RemoteTerrainMathTest` | 7 | 跨维度地形映射 |
-| `ClientPortalSubscriptionTest` | 6 | 客户端订阅 |
-| `PortalTransformTest` | 6 | 刚体变换（含行列式断言） |
-| `SubLevelEndpointResolveTest` | 6 | 子层级端点 → 世界几何 |
-| `PortalCrossingDetectorTest` | 5 | 跨越检测 |
-| `PortalCameraMathTest` | 4 | 虚拟相机 |
-| `PortalScreenBoundsTest` | 4 | 屏幕包围盒 |
-| `PortalGeometryTest` | 4 | 门面几何 |
-| `SableCompatTest` | 4 | 无 Sable 时的降级路径 |
-| `PoseSableConversionTest` | 4 | Sable 姿态 → `Pose` 的换算（含非零 pivot） |
-| `CommandParseTest` | 4 | 命令解析 |
-| `CrossDimensionGateTest` | 4 | 跨维度门闸真值表 |
-| `ObliqueProjectionTest` | 3 | 斜裁剪面 |
-| `TeleportCooldownTest` | 3 | 过门冷却 |
-| `PortalLinkSerializationTest` | 2 | 端点序列化 |
-
-`@Disabled` 的具体分布：`RenderMathPropertyTest` 3 条（`PortalFrameSelectionTest` 与
-`PortalLinkEdgeCaseTest` 里出现的 `@Disabled` 字样全部在**注释里**，不是注解）。
-
-这些数字是对 `src/test` 源码的静态清点，清点时刻是 2026-12-01；同一分支上还有并行改动在新增
-测试类，所以它只是一个时刻快照，不是长期不变的指标。构建与 CI 结果以远程构建机为准，本机不跑
-Gradle 任务（并发构建会互相踩），所以本文档不声称「已编译 / 已全部通过」。
+最近的整套绿灯声明是 2026-12-06 的 973 个单测零失败（3 skipped）与
+2026-12-07 的 `test` / GameTest / Sable GameTest / `build` 全绿；此后新增的
+Create 井道、升降机、门框 V2、锚定器 V3 代码未在提交信息中附整套验证声明，
+本文档不替它们声称「已全部通过」——升降机以 `scripts/verify-create-lift.gradle`
+的复现流程为准。构建与 CI 结果以远程构建机为准，本机不跑 Gradle 任务
+（并发构建会互相踩）。
 
 ## 架构
 
@@ -144,7 +120,7 @@ pwsh scripts/sync-remote.ps1
 # 1. 纯数学 + 服务端逻辑，不需要显示环境
 ./gradlew test
 
-# 2. 服务端端到端（真实服务端 + 结构模板，5 个生效用例）
+# 2. 服务端端到端（真实服务端 + 结构模板；装 Sable 本体再加 -PsableMod）
 ./gradlew runGameTestServer
 
 # 3. 真实客户端渲染（需要 Xvfb + Mesa 软光栅）
@@ -253,11 +229,17 @@ harness（`ClientSmokeHarness`）在第 300 tick 做断言，把结果写进
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `enableCrossDimension` | `true` | 是否允许两侧不同维度的门 |
+| `enableCrossDimension` | `true` | 是否允许两侧不同维度的门（同维度传送不受影响） |
 | `viewRadiusChunks` | `8` | 透视订阅的区块半径（1–32） |
-| `maxVisiblePortals` | `4` | 每帧最多处理几扇门（上限 32；已接进渲染路径） |
-| `nestedRenderDepth` | `1` | 门中门递归层数（0–4；0 等于只画门框、不做透视） |
-| `teleportCooldownTicks` | `10` | 同一实体的过门冷却 |
+| `maxVisiblePortals` | `4` | 每帧最多处理几扇门（上限 32） |
+| `nestedRenderDepth` | `4` | 门中门递归层数（0–5；0 等于只画门框、不做透视） |
+| `adaptiveRecursionMinFps` | `8` | 低于该 FPS 时递归深度自适应降级（0–240；0 关闭降级） |
+| `teleportCooldownTicks` | `10` | 同一实体的过门冷却（1–200） |
+| `portalFaceParticles` | `false` | 门面持续粒子（会遮挡透视，默认关） |
+| `playTeleportSound` | `false` | 过门时播放原版传送音效（默认关） |
+| `enableCameraRoll` | `true` | 穿门相机横滚 |
+| `debugRenderLog` | `false` | 渲染诊断日志（限频 1 次/秒写盘） |
+| `delegateToImmersivePortals` | `true` | 装有 Immersive Portals 时把渲染/预测/传送/碰撞委托给 IP |
 
 F3 打开调试屏后左上角会多出 5 行绿色计数（`PortalDebugOverlay`），排查渲染问题时不用再翻日志
 猜帧数：`synced` / `portals this frame` / `reentrant frames` / `scissor` /
@@ -268,18 +250,14 @@ F3 打开调试屏后左上角会多出 5 行绿色计数（`PortalDebugOverlay`
 - **真实装 Sable 的端到端仍未验证。** 建船 → 在船上建门 → 开船过门这三步需要带 Sable 的整合包，
   本仓库与 CI 都跑不了。也就是说：`sable-companion` 的**签名**是编译期核对的（真实 API，不是反射猜的），
   但「在真机上姿态读数对不对、门是不是真的跟着船走、过门有没有把速度算对」全部属于**未验证**。
-  缺什么：一次手动验收，以及 `SableCompat` 每 tick 的世界包围盒枚举在真实载具数量下的开销实测。
-- **`SableCompat` 每 tick 枚举整个世界的子层级。** Sable 没有「按 UUID 查子层级」的入口，只有
+  缺什么：一次手动验收，以及 `SableCompat` 子层级枚举在真实载具数量下的开销实测。
+- **`SableCompat` 子层级枚举仍是已知性能风险。** Sable 没有「按 UUID 查子层级」的入口，只有
   `getContaining(位置)` 与 `getAllIntersecting(包围盒)`；而我们的模型以 UUID 为键（门对要跨维度、
-  跨会话持久化），所以只能拿一个覆盖整个世界的包围盒（±3e7 / ±1e5）整份枚举一遍建索引，
-  再按 `gameTime` 去重成每 tick 一次。子层级数量是个位数时成本可以忽略，但这是**已知的性能风险**：
-  载具数量上百或 `getAllIntersecting` 内部不是线性扫描时，这条路径会成为每 tick 的固定开销。
-  真要做对得让上游提供按 id 查询，或者我们改成按门所在区块查询 + 局部缓存。
-  代价模型、判据与优化方向见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) 第 1 节；**那里没有实测数字**。
-  工作树里另有一份**未提交**的改动，把它降到「每 10 tick 一次全量回扫、有声明时只查声明范围」
-  （未验证编译、未实测），见该文档 1.6 节。
-- **跨维度只发地形，不发区块。** 客户端拿不到对应维度的 `ClientLevel`，区块 NBT 收下来没有
-  消费者，而服务端同步生成区块很慢 —— 所以订阅处理按维度分叉，跨维度跳过区块。
+  跨会话持久化）。现在已改为「声明关注范围时只枚举这些范围、无人声明时每 10 tick 全量回扫」
+  并按扫描代次回收索引，但载具数量上百或 `getAllIntersecting` 内部不是线性扫描时，
+  回扫仍是固定开销。真要做对得让上游提供按 id 查询。
+  代价模型见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) 第 1 节（其 1.6 节描述的并行改动
+  现已落地，该节状态待同步）；**那里没有实测数字**。
 - **船载门的订阅坐标（已修，保留记录）。** `AeroPortalsNetwork#handleSubscribe` 曾经直接拿
   `link.b().localOrigin()` 当世界坐标算区块与高度场基准：对世界门恰好等价，对子层级端点却是
   **船体局部坐标**（而且是从 plot 坐标换算来的），结果是订阅去几百万格外同步生成区块、
@@ -290,20 +268,14 @@ F3 打开调试屏后左上角会多出 5 行绿色计数（`PortalDebugOverlay`
   `renderLevel`、跨维度订阅的高度场采样与区块生成、传送扫描的实体查询，都只有代价模型与测法，
   没有数据。`maxVisiblePortals = 4` 是**取舍**而不是测量结果。代价模型、判据、三组对照实验与
   「怎么在本地测 tick 耗时」见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)，其中第 7 节是未实测清单。
-- **地形高度被夹到 ±16 格。** 高度场是 `byte`，以中位数居中后再叠加门竖直中心偏移，
-  超过 ±16 的高差会被截断；地形上沿与门框上沿重合，超出门框范围的部分由 scissor 裁掉。
 - **透视是逐扇重入的，代价与门数成正比。** 每扇可见门各做一次完整的 `renderLevel` 重入，
   扇数上限由 `maxVisiblePortals`（默认 4）控制；`nestedRenderDepth` 控制「门里看门」能画几层，
-  默认 1。没有距离分级、没有可见性缓存。
+  默认 4，低 FPS 时自适应降级。没有距离分级、没有可见性缓存。
 - **无光影兼容保证。** Iris / Oculus 下斜裁剪面与二次渲染未验证，v1 不承诺。
-- **没有实体镜像。** 跨维度看不到对侧实体，只有地形。
-- **服务端端到端覆盖仍窄。** 5 个生效的 GameTest 全部用**物品实体**（`ItemEntity`）过门，
-  覆盖物品穿门、矩形边界、速度模量守恒、冷却拦截与跨维度 `changeDimension`；**玩家
-  （`LivingEntity`）**过门仍没有端到端覆盖，只有 JUnit 层的冷却与跨维度门闸用例。
-- **真实玩家视角未验证。** 透视画面的证据全部来自无头 harness：服务端把玩家摆到门的进入侧
-  固定位置、在背后 25 格摆一座洋红塔，断言只检查「门框矩形内有洋红像素、框外为 0」。真人操作
-  下的情形 —— 自己走位、转身、贴面、第三人称、同屏多门、门框被地形或实体遮挡 —— 都没有验证；
-  相机姿态是由 `AeroPortals#createSmokePortal` 决定的，不是玩家自己走到的位置。
+- **真实玩家视角只部分验证。** 锚定器 V3 与 YSM 握持已在真实客户端实测（六步建门、双持、
+  行走/奔跑/跳跃等，见 `art/spatial_anchor/v3/YSM.md`）；但透视画面的自动证据仍主要来自
+  无头 harness 的像素断言，真人走位、贴面、同屏多门、门框被地形或实体遮挡下的观感
+  没有系统验收。骑乘载具过门也没有端到端覆盖。
 - **跨维度 GameTest 依赖一条"先证明前提"的路径。** 它不再靠多等几 tick 碰运气，而是先在落点
   区块放一个探针实体，探针可见 ⇔ 该区块确实 entity-ticking，然后才建门并断言。前提不成立时它
   会**失败并打印 `ticketLevel` / `tickingChunk` / `entityTickingFutureDone`**，而不是挂死。
