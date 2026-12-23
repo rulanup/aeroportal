@@ -85,6 +85,37 @@ public final class PortalLinkManager {
         return new PortalPair(pairId, forward, reverse);
     }
 
+    /** Install all original IDs and owners before exposing the group to any bridge or client. */
+    public boolean restore(java.util.List<PortalSavedData.OwnedLink> batch) {
+        PortalSavedData store = data();
+        var ids = new java.util.HashSet<UUID>();
+        if (batch.isEmpty()) return false;
+        for (var entry : batch) {
+            UUID id = entry.link().id();
+            if (!ids.add(id) || store.links().containsKey(id)) return false;
+        }
+        try {
+            for (var entry : batch) {
+                store.put(entry.link());
+                store.setOwner(entry.link().id(), entry.owner());
+            }
+            CreateCompat.onLinksChanged(server);
+            syncClients();
+            return true;
+        } catch (RuntimeException failure) {
+            // Do not use removeLinks here: rollback must never clear real blocks.
+            ids.forEach(store::remove);
+            try {
+                CreateCompat.onLinksChanged(server);
+                syncClients();
+            } catch (RuntimeException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            com.aeroportal.AeroPortals.LOGGER.error("Failed to restore portal group", failure);
+            return false;
+        }
+    }
+
     /** 按 Link ID 或 {@code pairId} 成对移除整组双向门，并同步更新所有客户端缓存。 */
     public boolean remove(UUID id) {
         return removePair(id) > 0;
@@ -211,10 +242,10 @@ public final class PortalLinkManager {
         // A one-way copy shares its exit. Never clear a different live pair's aperture.
         record Location(ResourceKey<Level> dimension, PortalEndpoint endpoint) {}
         var removing = new java.util.HashSet<UUID>();
-        for (PortalLink link : doomed) removing.add(link.pairId());
+        for (PortalLink link : doomed) removing.add(link.id());
         var shared = new java.util.HashSet<Location>();
         for (PortalLink other : all()) {
-            if (removing.contains(other.pairId())) continue;
+            if (removing.contains(other.id())) continue;
             shared.add(new Location(other.dimA(), other.a()));
             shared.add(new Location(other.dimB(), other.b()));
         }

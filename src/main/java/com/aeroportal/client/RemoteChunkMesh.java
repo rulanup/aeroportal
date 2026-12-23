@@ -176,7 +176,6 @@ final class RemoteChunkMesh {
         Map<Batch, Capture> captures = new LinkedHashMap<>();
         PoseStack poseStack = new PoseStack();
         // 顶点存成「相对锚点」：renderBatched 走 poseStack.last().pose()，平移一次即可。
-        poseStack.translate(-anchorX, -anchorY, -anchorZ);
         RandomSource random = RandomSource.create();
         int baseX = chunkX << 4;
         int baseZ = chunkZ << 4;
@@ -208,7 +207,8 @@ final class RemoteChunkMesh {
                         // 之前这里漏了逐方块的 pushPose/translate/popPose，导致整区块方块全部
                         // 叠在同一个锚点附近的同一个点上。
                         poseStack.pushPose();
-                        poseStack.translate(pos.getX(), pos.getY(), pos.getZ());
+                        // Subtract before conversion to float. Sable plots lie beyond exact float integers.
+                        poseStack.translate(pos.getX() - anchorX, pos.getY() - anchorY, pos.getZ() - anchorZ);
                         // Use the model's own side-occlusion rules. In particular, a surface block in
                         // a solid wall needs no internal faces. Unknown neighbours read as air.
                         dispatcher.renderBatched(state, pos, view, poseStack, capture, true, random);

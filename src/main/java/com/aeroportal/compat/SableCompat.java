@@ -112,7 +112,7 @@ public final class SableCompat {
      * 保留 ±3e7 是为了不改变语义：这条路径必须能找到"这个世界里的任何子层级"，
      * 否则会出现"某扇门只在特定位置才跟得上船"这种极难排查的问题。
      */
-    private static final BoundingBox3d FULL_SCAN_BOX =
+    static final BoundingBox3d FULL_SCAN_BOX =
             new BoundingBox3d(-3.0e7, -1.0e5, -3.0e7, 3.0e7, 1.0e5, 3.0e7);
 
     /**
@@ -171,7 +171,7 @@ public final class SableCompat {
      * 一旦回收，{@code poseOfSubLevel} 返回 empty，{@code resolve()} 退回恒等姿态——
      * 门会从旧世界坐标<b>瞬移到 plot 网格的局部坐标</b>（几百万格之外），比不重绑还糟。
      *
-     * <p>所以重绑用到的 access 在这里额外记一份，并由 {@link #refreshPinned()} 每次刷新时
+     * <p>所以重绑用到的 access 在这里额外记一份，并由 {@link #refreshPinned(Side)} 每次刷新时
      * 重新盖一个当前代次（不递增 {@link #GENERATION}，避免加速其他条目的淘汰）。
      * 子层级真的被销毁时 {@code logicalPose()} 会抛异常，那时才移除——不会永久泄漏。
      */
@@ -323,7 +323,7 @@ public final class SableCompat {
      * @return 是否被接受
      */
     public static boolean declareInterest(Level level, InterestRanges.Box box) {
-        if (level == null || box == null) {
+        if (level == null || box == null || retiredClient.get() == level) {
             return false;
         }
         if (!isAvailable()) {
@@ -394,7 +394,7 @@ public final class SableCompat {
      * <p>调用点不需要改：仍然放在已经拿得到 {@link Level} 的地方（客户端渲染帧、服务端 tick）。
      */
     public static void refresh(Level level, long gameTime) {
-        if (level == null) {
+        if (level == null || retiredClient.get() == level) {
             return;
         }
         Side side = sideOf(level);
@@ -442,7 +442,7 @@ public final class SableCompat {
             // 保持旧索引 + 下一 tick 重试，是更安全的降级。
             warnCompanionOnce(t);
         }
-        refreshPinned();
+        refreshPinned(side);
         evictStale();
     }
 
@@ -452,7 +452,7 @@ public final class SableCompat {
      * <p>用当前代次覆盖，不递增 {@link #GENERATION}：否则每多一条 pinned 条目，
      * 其他条目的"400 代 TTL"在墙钟时间上就被缩短一次。
      */
-    private static void refreshPinned() {
+    private static void refreshPinned(Side side) {
         if (PINNED.isEmpty()) {
             return;
         }
@@ -478,7 +478,8 @@ public final class SableCompat {
                 PINNED.remove(entry.getKey(), pinned);
                 continue;
             }
-            CACHE.put(entry.getKey(), new Indexed(pinned.access(), generation, sideOf(level)));
+            if (sideOf(level) != side || retiredClient.get() == level) continue;
+            CACHE.put(entry.getKey(), new Indexed(pinned.access(), generation, side));
             if (!level.isClientSide()) {
                 SERVER_ACCESS.put(entry.getKey(), new ServerAccess(pinned.access(), pinned.level()));
             }
@@ -861,6 +862,7 @@ public final class SableCompat {
      * <p>只写成员关系、不采样速度：这条路径跑在服务端 tick 里，速度由常规刷新负责。
      */
     private static void remember(Level level, SubLevelAccess access) {
+        if (level != null && retiredClient.get() == level) return;
         UUID id = access == null ? null : access.getUniqueId();
         if (id == null) {
             return;
@@ -1116,6 +1118,15 @@ public final class SableCompat {
     }
 
     /** The integrated server and client share this class, but release their indexes independently. */
+    // Minecraft.disconnect can still pump rendering/prediction while waiting for the
+    // integrated server to finish saving. Do not let those frames resurrect a retired level.
+    private static volatile WeakReference<Level> retiredClient = new WeakReference<>(null);
+
+    public static void retireClient(Level level) {
+        if (level != null && level.isClientSide()) retiredClient = new WeakReference<>(level);
+        releaseWorlds(true);
+    }
+
     public static void releaseWorlds(boolean clientSide) {
         Side side = clientSide ? CLIENT : SERVER;
         CACHE.values().removeIf(index -> index.owner() == side);

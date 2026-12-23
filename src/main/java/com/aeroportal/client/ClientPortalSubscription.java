@@ -179,6 +179,8 @@ public final class ClientPortalSubscription {
     @SubscribeEvent
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
         ClientPortalCache.disconnect();
+        var client = Minecraft.getInstance();
+        com.aeroportal.compat.SableCompat.retireClient(client == null ? null : client.level);
         clearWorldState();
     }
 
@@ -190,6 +192,10 @@ public final class ClientPortalSubscription {
     public static void onLevelUnload(LevelEvent.Unload event) {
         // Dist.CLIENT 只限制物理端；单人游戏的服务端世界也会在同一事件总线上卸载。
         if (event.getLevel().isClientSide()) {
+            com.aeroportal.compat.SableCompat.retireClient(
+                    event.getLevel() instanceof net.minecraft.world.level.Level level ? level : null);
+            // A dimension change can replace the level without a LoggingOut event.
+            CrossPortalClientLifecycle.resetAll();
             clearWorldState();
         }
     }
@@ -197,7 +203,7 @@ public final class ClientPortalSubscription {
     private static void clearWorldState() {
         reset();
         FrameLight.clearWorld();
-        com.aeroportal.compat.SableCompat.releaseWorlds(true);
+        PlotRenderer.clear();
         RemoteLevelCache.clear();
         RemoteTerrainCache.clear();
         RemoteChunkStorage.clear();

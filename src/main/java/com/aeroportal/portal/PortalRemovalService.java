@@ -76,22 +76,8 @@ public final class PortalRemovalService {
         if (cascade) {
             return samePair(target, all);
         }
-        // 只删源端点是这一扇门的那条记录：目标记录自己必然在内（a 恒等于 target.a()）
-        List<UUID> ids = new ArrayList<>();
-        ids.add(target.id());
-        if (all == null) {
-            return ids;
-        }
-        for (PortalLink link : all) {
-            if (link == null || link.id() == null || link.id().equals(target.id())) {
-                continue;
-            }
-            if (link.a() != null && link.a().equals(target.a()) && link.dimA().equals(target.dimA())) {
-                // 同一扇门被重复登记（旧存档/重复建门）时一并清掉，否则删完还剩一条同位置的幽灵门
-                ids.add(link.id());
-            }
-        }
-        return ids;
+        // A one-way copy or an independent link can share coordinates. Only the selected ID belongs here.
+        return List.of(target.id());
     }
 
     /** 非级联删除后，对侧那条记录是否还留着（= 留下了一条单向通道）。 */
@@ -246,6 +232,46 @@ public final class PortalRemovalService {
         List<UUID> ids = expandToPairs(linkIds, links.all());
         apply(serverLevel.getServer(), links, ids, false, true);
         return linkIds.size();
+    }
+
+    /** Handle replacement/explosions and ship-local breaks. Compare in storage coordinates,
+     * never against a moving ship's world AABB. Assembly may move the frame into a Sable plot. */
+    public static void frameRemoved(ServerLevel level, BlockPos pos) {
+        var manager = AeroPortals.links();
+        if (manager == null) return;
+        var ids = new ArrayList<UUID>();
+        for (var link : manager.all()) {
+            if ((link.dimA().equals(level.dimension()) && onRim(link.a(), pos))
+                    || (link.dimB().equals(level.dimension()) && onRim(link.b(), pos))) ids.add(link.id());
+        }
+        if (ids.isEmpty()) return;
+        var server = level.getServer();
+        if (!com.aeroportal.compat.SableCompat.isAvailable()) {
+            apply(server, manager, expandToPairs(ids, manager.all()), false, true);
+            return;
+        }
+        var block = pos.immutable();
+        server.tell(new net.minecraft.server.TickTask(server.getTickCount() + 1, () -> {
+            if (manager != AeroPortals.links() || (level.isLoaded(block)
+                    && level.getBlockState(block).getBlock() instanceof com.aeroportal.block.PortalFrameBlock)) return;
+            for (UUID id : ids) {
+                var link = manager.get(id).orElse(null);
+                if (link == null) continue;
+                var end = link.dimA().equals(level.dimension()) && onRim(link.a(), block) ? link.a()
+                        : link.dimB().equals(level.dimension()) && onRim(link.b(), block) ? link.b() : null;
+                if (end == null) continue;
+                if (com.aeroportal.compat.SableCompat.rebindToSubLevel(level, end).isPresent()) continue;
+                remove(server, manager, id, true);
+            }
+        }));
+    }
+
+    private static boolean onRim(PortalEndpoint e, BlockPos pos) {
+        Vector3d delta = new Vector3d(pos.getX()+.5, pos.getY()+.5, pos.getZ()+.5).sub(e.localOrigin());
+        if (Math.abs(delta.dot(e.axisW().cross(e.axisH(), new Vector3d())) + .5) > 1e-5) return false;
+        double x = delta.dot(e.axisW()) + .5, y = delta.dot(e.axisH()) + .5;
+        if (x < -1e-5 || y < -1e-5 || x > e.width()+1.00001 || y > e.height()+1.00001) return false;
+        return x < 1e-5 || y < 1e-5 || x > e.width()+.99999 || y > e.height()+.99999;
     }
 
     /** 删记录 + 释放预热票据 + 停视区推送 + 广播移除包。 */

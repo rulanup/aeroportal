@@ -18,7 +18,9 @@ import net.minecraft.world.phys.Vec3;
 /** A single edit, not a client-supplied portal. Revision and slot bind the action to the observed stack. */
 public record AnchorRequest(int sequence, int slot, UUID revision, ResourceKey<Level> dimension,
                             Action action, Aim aim) implements CustomPacketPayload {
-    public enum Action { CONFIRM, UNDO, CYCLE, CLEAR }
+    public enum Action { CONFIRM, UNDO, CYCLE, CLEAR, REMOVE_ONE, RESTORE;
+        public boolean aimed() { return this == CONFIRM || this == REMOVE_ONE; }
+    }
 
     public record Aim(Vec3 point, Vec3 normal, UUID frame, BlockPos block, Direction face, UUID target) {
         public static final Aim EMPTY = new Aim(Vec3.ZERO, Vec3.ZERO, null, null, Direction.UP, null);
@@ -34,7 +36,7 @@ public record AnchorRequest(int sequence, int slot, UUID revision, ResourceKey<L
                 buf.writeUUID(req.revision);
                 buf.writeResourceKey(req.dimension);
                 buf.writeEnum(req.action);
-                if (req.action == Action.CONFIRM) {
+                if (req.action.aimed()) {
                     var a = req.aim;
                     buf.writeVec3(a.point);
                     buf.writeVec3(a.normal);
@@ -53,7 +55,7 @@ public record AnchorRequest(int sequence, int slot, UUID revision, ResourceKey<L
                 var dim = buf.readResourceKey(Registries.DIMENSION);
                 Action op = buf.readEnum(Action.class);
                 Aim aim = Aim.EMPTY;
-                if (op == Action.CONFIRM) {
+                if (op.aimed()) {
                     Vec3 p = buf.readVec3(), normal = buf.readVec3();
                     int flags = buf.readUnsignedByte();
                     if (flags > 7) throw new DecoderException("Invalid anchor flags");

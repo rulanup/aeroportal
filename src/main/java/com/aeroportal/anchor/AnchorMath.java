@@ -22,7 +22,7 @@ public final class AnchorMath {
 
     public enum Issue {
         OK, REPEAT, WIDTH, HEIGHT, PARALLEL, SIZE, OVERLAP, DIMENSION, FRAME, UNAVAILABLE,
-        RANGE, INVALID, DENIED, STALE, TARGET, OCCUPIED, SUSPENDED, NO_FRAME, EMPTY, BUSY, UNSUPPORTED;
+        RANGE, INVALID, DENIED, STALE, TARGET, OCCUPIED, SUSPENDED, NO_FRAME, EMPTY, BUSY, UNSUPPORTED, NO_DELETION, MISSING_SUPPORT;
         public String key() { return "anchor.aeroportal.error." + name().toLowerCase(java.util.Locale.ROOT); }
     }
 

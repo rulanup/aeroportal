@@ -5,6 +5,9 @@
   "compatibilityLevel": "JAVA_21",
   "plugin": "com.aeroportal.compat.create.bridge.CreateMixinPlugin",
   "mixins": [
+    "PlotKineticMixin",
+    "PlotArmMixin",
+    "PlotAnglesAccessor",
     "RotationPropagatorMixin",
     "PipeConnectionPortalMixin",
     "PumpPortalMixin",
@@ -49,6 +52,7 @@
     "LiftBeltVisualMixin",
     "TrainControlsPortalMixin",
     "CarriageCouplingPortalMixin",
+    "PlotRendererMixin",
     "KineticBlockEntityRendererMixin",
     "FlywheelVisualMixin",
     "SingleAxisRotatingVisualAccessor",

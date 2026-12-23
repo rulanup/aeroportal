@@ -244,6 +244,8 @@ jar {
     // dev 的 runGameTestServer 走 classes 目录，不受影响。
     exclude('com/aeroportal/compat/create/gametest/**')
     exclude('com/aeroportal/compat/pipe/gametest/**')
+    exclude('com/aeroportal/anchor/IgnitionGameTest.class')
+    exclude('com/aeroportal/anchor/DeletionGameTest.class')
     manifest {
         attributes([
                 "Specification-Title"     : mod_id,

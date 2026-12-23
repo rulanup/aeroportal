@@ -291,9 +291,18 @@ public final class PortalRenderHook {
             // 全部只在 renderDepth > 0 时才动作，而 renderDepth 只由本方法递增。
             return;
         }
+        var level = Minecraft.getInstance().level;
+        if (level != null) renderViews(event, level.dimension());
+    }
+
+    private static void renderViews(RenderLevelStageEvent event,
+                                    net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> sourceDimension) {
         List<PortalLink> links = ClientPortalCache.links();
         lastLinkCount = links.size();
-        if (renderDepth == 0) RemoteMeshCache.beginFrame();
+        if (renderDepth == 0) {
+            RemoteMeshCache.beginFrame();
+            PlotRenderer.beginFrame();
+        }
         if (links.isEmpty()) {
             return;
         }
@@ -331,7 +340,7 @@ public final class PortalRenderHook {
             com.aeroportal.compat.SableCompat.refresh(minecraft.level, minecraft.level.getGameTime());
         }
         record PortalCandidate(PortalLink link, PortalGeometry geometry, PortalGeometry mirror,
-                               boolean sameDim, boolean useFbPortal, double distSq) {}
+                               boolean useFbPortal, double distSq) {}
         // Keep the source-side orientation with each render candidate so Create visuals do not need
         // to infer it from the winding-flipped destination plane or virtual camera position.
         List<PortalCandidate> viewPortals = new java.util.ArrayList<>();
@@ -354,7 +363,7 @@ public final class PortalRenderHook {
                 : null;
         List<PortalCandidate> candidates = new java.util.ArrayList<>();
         for (PortalLink link : links) {
-            if (!link.dimA().equals(minecraft.level.dimension())) {
+            if (!link.dimA().equals(sourceDimension)) {
                 continue;
             }
             // SubLevel 姿态缺失时不要退回恒等姿态：那会把 plot 局部坐标当世界坐标，
@@ -371,6 +380,8 @@ public final class PortalRenderHook {
                 }
                 continue;
             }
+            double opening = FrameLight.opening(link.id(), event.getPartialTick().getGameTimeDeltaPartialTick(false));
+            rawGeometry = FrameLight.crop(rawGeometry, opening);
             double signedDistance = rawGeometry.signedDistance(camVec);
             // 双面自适应。只在齐次除法退化时跳过，贴近门面时仍需用深度钳制绘制。
             if (Math.abs(signedDistance) < MIN_RENDER_DISTANCE) {
@@ -393,7 +404,7 @@ public final class PortalRenderHook {
             }
             boolean backSide = signedDistance < 0.0;
             PortalGeometry geometry = backSide ? rawGeometry.flipped() : rawGeometry;
-            boolean sameDim = link.dimB().equals(minecraft.level.dimension());
+            boolean sameDim = link.dimB().equals(sourceDimension);
             boolean useFbPortal = fbPipelineReady && canRecurse;
             // 主画面通道用主相机视锥；离屏递归通道（renderDepth >= 1）严禁使用主相机视锥，
             // 必须改用当前层虚拟相机的 standardFrustum，否则偏转/位移双门的第二层子门会被主视锥全数剔除！
@@ -408,6 +419,7 @@ public final class PortalRenderHook {
             if (rawMirror == null) {
                 continue;
             }
+            rawMirror = FrameLight.crop(rawMirror, opening);
             PortalGeometry mirror = backSide ? rawMirror.flipped() : rawMirror;
             // Lift shafts always preserve vertical direction, even for clicks on matching faces.
             boolean throughLift = follow != null && follow.looksThrough(link);
@@ -417,7 +429,7 @@ public final class PortalRenderHook {
             // The opening between the follow camera and its rider must fit in the same
             // per-view budget even if another portal's centre happens to be closer.
             double priority = throughLift ? -1.0 : distSq;
-            candidates.add(new PortalCandidate(link, geometry, mirror, sameDim, useFbPortal, priority));
+            candidates.add(new PortalCandidate(link, geometry, mirror, useFbPortal, priority));
         }
         if (candidates.size() > 1) {
             candidates.sort(java.util.Comparator.comparingDouble(PortalCandidate::distSq));
@@ -425,14 +437,11 @@ public final class PortalRenderHook {
         List<PortalGeometry> voidFallbackPortals = new java.util.ArrayList<>();
         int drawn = 0;
         for (PortalCandidate candidate : candidates) {
-            PortalLink link = candidate.link();
             PortalGeometry geometry = candidate.geometry();
-            PortalGeometry mirror = candidate.mirror();
-            boolean sameDim = candidate.sameDim();
             boolean useFbPortal = candidate.useFbPortal();
 
             if (drawn >= maxPortals) {
-                if (renderDepth >= 1 && sameDim) {
+                if (renderDepth >= 1) {
                     probeSkipMaxPortals++;
                     voidFallbackPortals.add(geometry);
                 }
@@ -441,9 +450,8 @@ public final class PortalRenderHook {
 
             if (useFbPortal) {
                 viewPortals.add(candidate);
-            } else if (!sameDim) {
-                // FBO 不可用时只显示原有门面提示层，不能将源维度地形伪装成目标维度。
             } else if (renderDepth >= 1) {
+                // A depth-limited opening must also mask the parent sky for cross-dimension links.
                 if (!canRecurse) {
                     probeSkipDepthLimit++;
                 }
@@ -470,8 +478,6 @@ public final class PortalRenderHook {
         try (var parentState = new PortalDrawState()) {
             if (drawNestedVoid) {
                 // 仅嵌套子门（targetDepth >= 2）超过允许深度时停止重入并绘制纯黑（#000000）不透明虚空遮罩
-                probeSkipDepthLimit += viewPortals.size();
-                viewPortals.forEach(candidate -> voidFallbackPortals.add(candidate.geometry()));
                 if (!voidFallbackPortals.isEmpty()) {
                     probeNestedSkipped += voidFallbackPortals.size();
                     probeNestedFallback = "void";
@@ -859,7 +865,7 @@ public final class PortalRenderHook {
 
     /** Match Sable's interpolated mesh. Keep simulation, selection and prediction on logical poses. */
     static PortalGeometry renderGeometry(com.aeroportal.portal.PortalEndpoint endpoint, PortalFrameProvider frames) {
-        if (SodiumCompat.supported() && endpoint.space() instanceof com.aeroportal.portal.FrameSpace.SubLevel ship
+        if (endpoint.space() instanceof com.aeroportal.portal.FrameSpace.SubLevel ship
                 && com.aeroportal.compat.SableCompat.isAvailable()) {
             var origin = endpoint.localOrigin();
             var client = dev.ryanhcode.sable.companion.SableCompanion.INSTANCE.getContainingClient(origin.x, origin.z);
@@ -870,6 +876,10 @@ public final class PortalRenderHook {
                 return new PortalGeometry(pose.transform(origin), pose.rotate(endpoint.axisW()),
                         pose.rotate(endpoint.axisH()), endpoint.width(), endpoint.height());
             }
+        }
+        if (endpoint.space() instanceof com.aeroportal.portal.FrameSpace.SubLevel ship) {
+            var pose = PlotRenderer.pose(ship.id());
+            if (pose != null) return endpoint.resolve(space -> java.util.Optional.of(pose));
         }
         return endpoint.resolveOrEmpty(frames).orElse(null);
     }
@@ -931,8 +941,10 @@ public final class PortalRenderHook {
 
     static void releaseRenderResources() {
         PORTAL_FRAME_BUFFER.destroy();
+        ADAPTIVE_RECURSION.reset();
         PortalVisibilityGrace.GLOBAL.reset();
         SodiumView.release();
+        PlotRenderer.reload();
         RemoteTerrainRenderer.reset();
         PortalRenderContext.clear();
         resetFrameProbes();
@@ -985,7 +997,8 @@ public final class PortalRenderHook {
     private static boolean renderPortalView(Minecraft minecraft, RenderLevelStageEvent event,
                                              PortalGeometry portal, PortalGeometry mirrorTarget,
                                              PortalLink link, ShaderInstance fbShader, PortalDrawState parentState) {
-        boolean crossDimension = !link.dimA().equals(link.dimB());
+        // A recursive view can return from a remote dimension to the resident ClientLevel.
+        boolean crossDimension = !minecraft.level.dimension().equals(link.dimB());
         net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> targetDimension = link.dimB();
         RemoteDimensionState targetState = crossDimension
                 ? RemoteDimensionStateCache.get(targetDimension) : null;
@@ -1257,6 +1270,8 @@ public final class PortalRenderHook {
                                                  viewDistance)) {
                                 RemoteTerrainRenderer.render(minecraft, targetDimension, targetState,
                                         mirrorTarget, renderEye, view, projection, baseProjection);
+                                PlotRenderer.draw(minecraft, targetDimension, targetState, renderEye, view, projection,
+                                        standardFrustum, partialTick, false);
                             }
                             // **远端实体的唯一补画点（跨维度）。**
                             //
@@ -1273,6 +1288,14 @@ public final class PortalRenderHook {
                                     standardFrustum);
                             crossDimensionFrames++;
                             crossDimensionDrawnChunks = RemoteTerrainRenderer.lastDrawnChunks();
+                            // Snapshot terrain never fires LevelRenderer stages. Reuse the same depth,
+                            // scissor and framebuffer stack, without posting a synthetic event to other mods.
+                            // At the depth limit renderViews still draws the child aperture mask.
+                            // Only renderPortalView enters another world pass.
+                            var child = new RenderLevelStageEvent(event.getStage(), minecraft.levelRenderer,
+                                    new PoseStack(), view, projection, event.getRenderTick(),
+                                    event.getPartialTick(), camera, standardFrustum);
+                            renderViews(child, targetDimension);
                             reentrantRenders++;
                             cameraMovedRenders++;
                             viewRendered = true;
@@ -1299,6 +1322,8 @@ public final class PortalRenderHook {
                             // 出口超出原版追踪距离时那些实体根本不在 `ClientLevel` 里，同样看不到。
                             // 去重由 `RemoteEntityPolicy.shouldDrawMirror` 负责——本地已有的同 UUID 实体
                             // 已经被上面那次 renderLevel 画过，这里必须跳过，否则就是像素级完全重合的重影。
+                            PlotRenderer.draw(minecraft, targetDimension, null, renderEye, view, projection,
+                                    standardFrustum, partialTick, !SodiumCompat.installed() || sodium != null);
                             RemoteEntityRenderer.renderIntoOffscreen(minecraft,
                                     minecraft.level.dimension().location().toString(), camera, view, projection,
                                     minecraft.renderBuffers().bufferSource(),

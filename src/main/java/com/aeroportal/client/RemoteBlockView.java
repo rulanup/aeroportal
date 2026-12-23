@@ -28,7 +28,7 @@ import net.minecraft.world.level.material.FluidState;
  * <p>光照取服务端下发的 SkyLight/BlockLight；缺数据时按天空 15 处理，宁可偏亮也不要整片全黑。
  * 生物群系染色取目标位置已加载的群系或远端 NBT 群系；缺数据时使用平原，不能让草木保留灰度贴图。
  */
-final class RemoteBlockView implements BlockAndTintGetter {
+class RemoteBlockView implements BlockAndTintGetter {
 
     private final Map<Long, RemoteChunkData> chunks;
     private final net.minecraft.world.level.Level local;

@@ -65,6 +65,13 @@ public final class PortalSavedData extends SavedData {
         return Collections.unmodifiableMap(links);
     }
 
+    /** A null owner denotes an operator-only legacy link. */
+    public record OwnedLink(PortalLink link, UUID owner) {}
+
+    public OwnedLink snapshot(PortalLink link) {
+        return new OwnedLink(link, owners.get(link.id()));
+    }
+
     public void put(PortalLink link) {
         links.put(link.id(), link);
         setDirty();

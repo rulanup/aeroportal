@@ -697,6 +697,10 @@ public final class RemoteEntityStreamer {
     }
 
     /** 服务端停止/测试复位时清空追踪表（与 {@link PortalViewStreamer#reset()} 一起调用）。 */
+    static void forget(ServerPlayer player) {
+        TRACKED.entrySet().removeIf(entry -> entry.getValue().player() == player);
+    }
+
     public static void reset() {
         TRACKED.clear();
     }

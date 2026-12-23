@@ -65,7 +65,7 @@ public final class ClientPortalCreationPreview {
         var plan = c.plan();
         var pose = event.getPoseStack().last().pose();
         Vec3 camera = event.getCamera().getPosition();
-        if (c.frame().id() == null && (plan.first() == null || plan.first().frame() == null)
+        if (plan.mode() != Mode.REMOVE && c.frame().id() == null && (plan.first() == null || plan.first().frame() == null)
                 && c.equals(lastCursor) && GUIDES.rest == resting(c)) {
             GUIDES.draw(pose, camera);
             return;
@@ -88,7 +88,15 @@ public final class ClientPortalCreationPreview {
             if (proposed != null && proposed.complete()) g.fill(proposed, colour, 54);
         }
         if (first != null) g.rectangle(first, CYAN, true);
-        if (selection != null) g.rectangle(selection, GOLD, true);
+        if (selection != null && plan.mode() == Mode.REMOVE) {
+            g.rectangle(selection, RED, false);
+            if (!AnchorInput.single()) {
+                var id = plan.pick() != null ? plan.pick().link() : c.aim().target();
+                var other = AnchorInput.partner(id);
+                Side peer = other == null ? null : resolve(Side.of(other.dimA(), other.a()));
+                if (peer != null) g.rectangle(peer, RED, false);
+            }
+        } else if (selection != null) g.rectangle(selection, GOLD, true);
         if (proposed != null && proposed.complete()) g.rectangle(proposed, colour, true);
         if (work != null && !work.complete() && !plan.suspended()) {
             Vec3 o = work.origin();
@@ -263,7 +271,7 @@ public final class ClientPortalCreationPreview {
         GuiGraphics g = event.getGuiGraphics();
         int center = g.guiWidth()/2;
         Issue problem = AnchorInput.warning();
-        if (problem == Issue.OK && !resting(c)) problem = c.trial().issue();
+        if (problem == Issue.OK && !resting(c) && p.mode() != Mode.REMOVE) problem = c.trial().issue();
         String notice = AnchorInput.notice();
         int color = notice != null ? CYAN : problem == Issue.OK ? VIOLET : RED;
         int progress = p.stage();
@@ -294,7 +302,7 @@ public final class ClientPortalCreationPreview {
             g.fill(start,y+30,start+segment-3,y+32,i<done ? CYAN : i==done ? color : 0xFF49516A);
         }
         if (g.guiWidth() >= 340) {
-            String hint = Component.translatable("anchor.aeroportal.keys",
+            String hint = Component.translatable(p.mode() == Mode.REMOVE ? "anchor.aeroportal.delete.keys" : "anchor.aeroportal.keys",
                     mc.options.keyAttack.getTranslatedKeyMessage(), mc.options.keyUse.getTranslatedKeyMessage()).getString();
             int half = Math.min(g.guiWidth()/2 - 3, mc.font.width(hint)/2 + 6);
             g.fill(center-half,y+37,center+half,y+51,0xAA101422);
@@ -319,6 +327,8 @@ public final class ClientPortalCreationPreview {
             String number = p.mode() == Mode.CREATE && p.stage() < 6 ? (p.stage() % 3 + 1) + "/3  " : "";
             return (p.first()==null?"A  ":"B  ") + number + Component.translatable("anchor.aeroportal.step."+key).getString();
         }
+        if (p.mode() == Mode.REMOVE && AnchorInput.cursor().aim() == null)
+            return Component.translatable("anchor.aeroportal.delete.air").getString();
         key = p.pick()==null?"select":switch(p.mode()){
             case MOVE -> "move";
             case REMOVE -> "remove";

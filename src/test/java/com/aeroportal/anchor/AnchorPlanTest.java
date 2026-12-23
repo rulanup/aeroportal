@@ -187,6 +187,11 @@ class AnchorPlanTest {
             var request=new AnchorRequest(78,40,UUID.randomUUID(),Level.NETHER,AnchorRequest.Action.CONFIRM,aim);
             AnchorRequest.CODEC.encode(buf,request);
             assertEquals(request, AnchorRequest.CODEC.decode(buf));
+            for (var action : java.util.List.of(AnchorRequest.Action.REMOVE_ONE,AnchorRequest.Action.RESTORE)) {
+                var edit=new AnchorRequest(79,40,UUID.randomUUID(),Level.NETHER,action,action.aimed()?aim:AnchorRequest.Aim.EMPTY);
+                AnchorRequest.CODEC.encode(buf,edit);
+                assertEquals(edit,AnchorRequest.CODEC.decode(buf));
+            }
             var plan=click(AnchorPlan.EMPTY,X).committed();
             AnchorPlan.STREAM_CODEC.encode(buf,plan);
             assertEquals(plan,AnchorPlan.STREAM_CODEC.decode(buf));

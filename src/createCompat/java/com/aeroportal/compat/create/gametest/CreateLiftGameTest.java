@@ -66,6 +66,7 @@ public final class CreateLiftGameTest {
         var pair = manager.createPair(LiftTestRig.opening(motor.below(6), false), LiftTestRig.opening(out, true),
                 level.dimension(), level.dimension());
         try {
+            com.aeroportal.anchor.DeletionGameTest.disconnect(helper, pair.pairId()).run();
             level.setBlockAndUpdate(motor, AllBlocks.ROPE_PULLEY.getDefaultState());
             level.setBlockAndUpdate(motor.below(), Blocks.OAK_PLANKS.defaultBlockState());
             var pulley = (PulleyBlockEntity) level.getBlockEntity(motor);

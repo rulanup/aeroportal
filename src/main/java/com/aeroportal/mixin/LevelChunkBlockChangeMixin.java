@@ -30,7 +30,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * 方块更新就会在本地再触发一次广播，纯属空转。
  */
 @Mixin(LevelChunk.class)
-public abstract class LevelChunkBlockChangeMixin {
+public abstract class LevelChunkBlockChangeMixin implements com.aeroportal.compat.SablePlots.Revision {
+    @org.spongepowered.asm.mixin.Unique private long aeroportal$revision;
+    @Override public long aeroportal$plotRevision() { return aeroportal$revision; }
 
     /**
      * 描述符必须写全：{@code setBlockState} 在 {@code LevelChunk} 与 {@code ChunkAccess}
@@ -43,6 +45,7 @@ public abstract class LevelChunkBlockChangeMixin {
     private void aeroportal$onBlockChanged(BlockPos pos, BlockState state, boolean isMoving,
                                            CallbackInfoReturnable<BlockState> cir) {
         LevelChunk chunk = (LevelChunk) (Object) this;
+        if (cir.getReturnValue() != null && cir.getReturnValue() != state) aeroportal$revision++;
         Level level = chunk.getLevel();
         if (!(level instanceof ServerLevel)) {
             return;

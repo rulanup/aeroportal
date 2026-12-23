@@ -72,7 +72,7 @@ public record PortalLinkSyncPayload(List<PortalLink> links) implements CustomPac
         return new PortalLink(id, pairId, a, b, dimA, dimB);
     }
 
-    private static void writeEndpoint(ByteBuf buf, PortalEndpoint endpoint) {
+    static void writeEndpoint(ByteBuf buf, PortalEndpoint endpoint) {
         if (endpoint.space() instanceof FrameSpace.SubLevel subLevel) {
             buf.writeBoolean(true);
             buf.writeLong(subLevel.id().getMostSignificantBits());
@@ -93,7 +93,7 @@ public record PortalLinkSyncPayload(List<PortalLink> links) implements CustomPac
         buf.writeDouble(endpoint.height());
     }
 
-    private static PortalEndpoint readEndpoint(ByteBuf buf) {
+    static PortalEndpoint readEndpoint(ByteBuf buf) {
         FrameSpace space;
         if (buf.readBoolean()) {
             space = new FrameSpace.SubLevel(new UUID(buf.readLong(), buf.readLong()));

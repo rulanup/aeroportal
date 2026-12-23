@@ -1330,6 +1330,31 @@ public class CreateTrainPortalGameTest {
         assertTravels(helper, restoredHop(helper, loaded, reverse.portal()));
     }
 
+    @GameTest(template = "portal_platform", batch = "anchor_rail_undo", timeoutTicks = 180)
+    public static void undoRestoresBothRailEdges(GameTestHelper h) {
+        ServerLevel a = h.getLevel(), b = a.getServer().getLevel(Level.NETHER);
+        BlockPos from = h.absolutePos(new BlockPos(2, 2, 2)), to = new BlockPos(312, 140, 112);
+        placeApproach(a, from, ENTRY_OUT);
+        placeApproach(b, to, Direction.SOUTH);
+        var manager = AeroPortals.links();
+        var pair = manager.createPair(door(from,ENTRY_OUT), door(to,Direction.SOUTH), a.dimension(), b.dimension());
+        h.runAfterDelay(15, () -> {
+            requirePortalEdge(h,a,from,b,to);
+            var undo = com.aeroportal.anchor.DeletionGameTest.disconnect(h,pair.pairId());
+            h.assertTrue(portalEdge(a,from,b,to) == null && portalEdge(b,to,a,from) == null,"rail edge still active");
+            undo.run();
+            h.runAfterDelay(15, () -> {
+                try {
+                    assertBound(h,a,from,b,to);
+                    assertBound(h,b,to,a,from);
+                    assertTravels(h,requirePortalEdge(h,a,from,b,to));
+                    assertTravels(h,requirePortalEdge(h,b,to,a,from));
+                    h.succeed();
+                } finally { manager.removePair(pair.pairId()); }
+            });
+        });
+    }
+
     @GameTest(template = "portal_platform", batch = "create_train_portal_retarget", timeoutTicks = 180)
     public static void retargetsTheEntranceWithoutLeavingTheOldEdge(GameTestHelper helper) {
         ServerLevel source = helper.getLevel();

@@ -115,11 +115,17 @@ public final class AeroPortalsNetwork {
     public static void register(RegisterPayloadHandlersEvent event) {
         PayloadRegistrar registrar = event.registrar("1").optional();
         com.aeroportal.compat.create.CreateCompat.registerTrainPackets(registrar);
+        registrar.playToClient(com.aeroportal.net.FrameGlow.TYPE, com.aeroportal.net.FrameGlow.CODEC,
+                (payload, context) -> context.enqueueWork(() -> com.aeroportal.client.FrameLight.glow(payload)));
         registrar.playToClient(com.aeroportal.net.FramePulse.TYPE, com.aeroportal.net.FramePulse.CODEC,
                 (payload, context) -> context.enqueueWork(() -> com.aeroportal.client.FrameLight.flash(payload.pair())));
         registrar.playToClient(AnchorPulsePayload.TYPE, AnchorPulsePayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(
                         () -> com.aeroportal.client.anchor.AnchorAnimations.accept(payload)));
+        registrar.playToClient(com.aeroportal.net.PlotDrive.TYPE, com.aeroportal.net.PlotDrive.CODEC,
+                (payload, context) -> context.enqueueWork(() -> com.aeroportal.client.PlotRenderer.drive(payload)));
+        registrar.playToClient(com.aeroportal.net.PlotPayload.TYPE, com.aeroportal.net.PlotPayload.CODEC,
+                (payload, context) -> context.enqueueWork(() -> com.aeroportal.client.PlotRenderer.accept(payload)));
         registrar.playToClient(PortalPosePayload.TYPE, PortalPosePayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(
                         () -> com.aeroportal.client.ClientPortalTeleportPrediction.onPortalPoses(payload)));

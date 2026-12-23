@@ -260,6 +260,7 @@ public class AeroPortals {
     @SubscribeEvent
     public void onPlayerLoggedOut(net.neoforged.neoforge.event.entity.player.PlayerEvent.PlayerLoggedOutEvent event) {
         if (event.getEntity() instanceof net.minecraft.server.level.ServerPlayer player) {
+            com.aeroportal.teleport.PortalViewStreamer.forget(player);
             com.aeroportal.server.CrossPortalDiggingService.onPlayerRemoved(player);
             com.aeroportal.server.CrossPortalContainerSession.forget(player);
         }
@@ -269,6 +270,11 @@ public class AeroPortals {
     @SubscribeEvent
     public void onPlayerChangedDimension(net.neoforged.neoforge.event.entity.player.PlayerEvent.PlayerChangedDimensionEvent event) {
         if (event.getEntity() instanceof net.minecraft.server.level.ServerPlayer player) {
+            var previous = player.serverLevel().getServer().getLevel(event.getFrom());
+            if (previous != player.serverLevel()) {
+                com.aeroportal.compat.SablePlots.leaveDimension(previous, player.getUUID());
+            }
+            com.aeroportal.teleport.PortalViewStreamer.forget(player);
             com.aeroportal.server.CrossPortalDiggingService.onPlayerRemoved(player);
             com.aeroportal.server.CrossPortalContainerSession.forget(player);
         }

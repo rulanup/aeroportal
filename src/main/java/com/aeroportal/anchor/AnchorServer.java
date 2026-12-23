@@ -13,7 +13,7 @@ import com.aeroportal.net.AnchorRequest;
 import com.aeroportal.net.AnchorRequest.Aim;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalLinkManager;
-import com.aeroportal.portal.PortalRemovalService;
+import com.aeroportal.portal.PortalTargeting;
 import com.aeroportal.registry.ModDataComponents;
 import java.util.Map;
 import java.util.Objects;
@@ -63,7 +63,10 @@ public final class AnchorServer {
             case CLEAR -> Result.next(plan.clear());
             case CYCLE -> Result.next(plan.cycle());
             case UNDO -> plan.undo().equals(plan) ? Result.error(Issue.EMPTY) : Result.next(plan.undo());
-            case CONFIRM -> confirm(player, plan, request.aim());
+            case CONFIRM -> confirm(player, plan, request.aim(), plan.mode() == Mode.REMOVE && player.isShiftKeyDown());
+            case REMOVE_ONE -> plan.mode() == Mode.REMOVE && player.isShiftKeyDown()
+                    ? confirm(player, plan, request.aim(), true) : Result.error(Issue.INVALID);
+            case RESTORE -> restore(player, plan);
         };
         if (result.problem() == Issue.OK) {
             plan = result.plan().committed();
@@ -71,6 +74,8 @@ public final class AnchorServer {
             stack.remove(ModDataComponents.CONNECTOR_STATE.get());
             if (result.pulse() != null) AnchorPulsePayload.send(player, stack, result.pulse());
         } else {
+            if (plan.mode() == Mode.REMOVE && player.connection != null)
+                player.displayClientMessage(net.minecraft.network.chat.Component.translatable(result.problem().key()), true);
             AnchorPulsePayload.reject(player, stack);
         }
         return new AnchorRequest.Reply(request.sequence(), plan.revision(), result.problem());
@@ -82,7 +87,20 @@ public final class AnchorServer {
         static Result success(AnchorPlan plan, Pulse pulse) { return new Result(plan, pulse, Issue.OK); }
     }
 
-    private static Result confirm(ServerPlayer player, AnchorPlan plan, Aim aim) {
+    private static Result restore(ServerPlayer player, AnchorPlan plan) {
+        if (plan.mode() != Mode.REMOVE || !player.isShiftKeyDown()
+                || player.pick(player.blockInteractionRange(), 1, false).getType()
+                != net.minecraft.world.phys.HitResult.Type.MISS) return Result.error(Issue.INVALID);
+        var links = AeroPortals.links();
+        if (links == null || IpCompat.pipelineDelegated()) return Result.error(Issue.UNAVAILABLE);
+        if (PortalTargeting.raycast(PortalTargeting.gates(links.all(), links.frameProvider()),
+                player.level().dimension(), AnchorPlan.vector(player.getEyePosition()),
+                AnchorPlan.vector(player.getLookAngle()), AnchorMath.REACH).isPresent()) return Result.error(Issue.TARGET);
+        Issue issue = DeletionHistory.restore(player, links);
+        return issue == Issue.OK ? Result.success(plan.select(null), Pulse.LINK) : Result.error(issue);
+    }
+
+    private static Result confirm(ServerPlayer player, AnchorPlan plan, Aim aim, boolean single) {
         PortalLinkManager links = AeroPortals.links();
         if (links == null || IpCompat.pipelineDelegated()) return Result.error(Issue.UNAVAILABLE);
         if (!AnchorMath.finite(aim.point()) || !AnchorMath.finite(aim.normal())) return Result.error(Issue.INVALID);
@@ -97,7 +115,7 @@ public final class AnchorServer {
         Vec3 eye = player.getEyePosition();
         Vec3 world = frame.world(aim.point());
         if (!reachable(level, eye, world)) return Result.error(Issue.RANGE);
-        if (!plan.mode().constructs()) return edit(player, links, plan, aim);
+        if (!plan.mode().constructs()) return edit(player, links, plan, aim, single);
         if (plan.mode() == Mode.FRAME && aim.block() != null &&
                 !reachable(level, eye, frame.world(Vec3.atCenterOf(aim.block())))) return Result.error(Issue.RANGE);
         var trial = AnchorSteps.evaluate(level, plan, aim, frame.local(eye),
@@ -123,14 +141,18 @@ public final class AnchorServer {
         if (!legal(source, currentA)) return Result.error(Issue.RANGE);
         if (AnchorMath.overlaps(currentA, currentB)) return Result.error(Issue.OVERLAP);
         try {
-            var pair = links.createPair(a.endpoint(), side.endpoint(), a.dimension(), side.dimension());
-            links.data().setOwner(pair.forward().id(), player.getUUID());
-            links.data().setOwner(pair.reverse().id(), player.getUUID());
+            createOwnedPair(links, player.getUUID(), a, side);
             return Result.success(plan.clear(), triple ? Pulse.THIRD_LINK : Pulse.LINK);
         } catch (RuntimeException failure) {
             AeroPortals.LOGGER.error("Anchor pair creation failed", failure);
             return Result.error(Issue.UNAVAILABLE);
         }
+    }
+
+    static void createOwnedPair(PortalLinkManager links, UUID owner, Side a, Side b) {
+        var pair = links.createPair(a.endpoint(), b.endpoint(), a.dimension(), b.dimension());
+        links.data().setOwner(pair.forward().id(), owner);
+        links.data().setOwner(pair.reverse().id(), owner);
     }
 
     public static boolean inReach(Vec3 eye, Vec3 p) {
@@ -146,12 +168,12 @@ public final class AnchorServer {
                 && level.getWorldBorder().isWithinBounds(BlockPos.containing(p));
     }
 
-    private static boolean legal(ServerLevel level, Side s) {
+    static boolean legal(ServerLevel level, Side s) {
         return AnchorMath.valid(s) && inside(level, s.origin()) && inside(level, s.origin().add(s.width()))
                 && inside(level, s.origin().add(s.height())) && inside(level, s.origin().add(s.width()).add(s.height()));
     }
 
-    private static Result edit(ServerPlayer player, PortalLinkManager links, AnchorPlan plan, Aim aim) {
+    private static Result edit(ServerPlayer player, PortalLinkManager links, AnchorPlan plan, Aim aim, boolean single) {
         ServerLevel level = player.serverLevel();
         UUID id = plan.pick() == null ? aim.target() : plan.pick().link();
         if (id == null) return Result.error(Issue.TARGET);
@@ -173,12 +195,8 @@ public final class AnchorServer {
         if (plan.mode() == Mode.REMOVE) {
             if (!id.equals(aim.target()) || !link.dimA().equals(level.dimension())
                     || !Objects.equals(aim.frame(), old.frame()) || !onFace(old, aim.point())) return Result.error(Issue.TARGET);
-            for (UUID affected : PortalRemovalService.recordsToRemove(link, links.all(), false)) {
-                if (!links.data().editable(affected, player.getUUID(), op)) return Result.error(Issue.DENIED);
-            }
-            var removed = PortalRemovalService.remove(player.server, links, id, false);
-            return removed.removedCount() == 0 ? Result.error(Issue.STALE) :
-                    Result.success(plan.select(null), Pulse.RELEASE);
+            Issue issue = DeletionHistory.remove(player, links, link, single);
+            return issue == Issue.OK ? Result.success(plan.select(null), Pulse.RELEASE) : Result.error(issue);
         }
         if (aim.frame() != null) return Result.error(Issue.UNSUPPORTED);
         var trial = AnchorSteps.evaluate(level, plan, aim, player.getEyePosition(), player.getLookAngle());

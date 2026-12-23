@@ -38,6 +38,32 @@ public final class AnchorInput {
     private static int noticeUntil;
     private static boolean wantDrag, dragging;
     private static int dragStart;
+    private static String lastHint;
+
+    public static com.aeroportal.portal.PortalLink partner(UUID selected) {
+        var links = com.aeroportal.client.ClientPortalCache.links();
+        for (var link : links) {
+            if (!link.id().equals(selected)) continue;
+            for (var other : links)
+                if (!other.id().equals(selected) && link.pairId().equals(other.pairId())) return other;
+            break;
+        }
+        return null;
+    }
+
+    private static void deletionHint(Minecraft mc, AnchorPlan plan) {
+        if (plan.mode() != Mode.REMOVE) { lastHint = null; return; }
+        if (waiting() || notice() != null || warning() != Issue.OK) return;
+        String key = "air";
+        if (cursor.aim() != null) {
+            boolean paired = partner(cursor.aim().target()) != null;
+            key = (plan.pick() == null ? "select_" : "confirm_") + (!paired ? "last" : single() ? "one" : "both");
+        }
+        if (!key.equals(lastHint)) {
+            mc.player.displayClientMessage(net.minecraft.network.chat.Component.translatable("anchor.aeroportal.delete." + key), true);
+            lastHint = key;
+        }
+    }
 
     private AnchorInput() {}
 
@@ -64,7 +90,7 @@ public final class AnchorInput {
         notice = switch (pulse) {
             case RELEASE -> "removed";
             case THIRD -> "locked";
-            default -> mode == Mode.COPY ? "copied" : mode == Mode.MOVE ? "moved" : "linked";
+            default -> mode == Mode.REMOVE ? "restored" : mode == Mode.COPY ? "copied" : mode == Mode.MOVE ? "moved" : "linked";
         };
         noticeUntil = tick + (pulse == Pulse.THIRD ? 13 : 28);
     }
@@ -86,7 +112,25 @@ public final class AnchorInput {
     public static void use() {
         if (!active()) return;
         Minecraft mc = Minecraft.getInstance();
-        submit(mc.options.keyShift.isDown() || mc.player.isShiftKeyDown() ? Action.CYCLE : Action.CONFIRM);
+        boolean shift = single();
+        var plan = AnchorPlan.of(mc.player.getItemInHand(hand()));
+        if (plan.mode() == Mode.REMOVE) {
+            refresh(mc, 1, true);
+            if (shift && plan.pick() != null && cursor.aim() == null &&
+                    AnchorCursor.sample(mc.player, plan.select(null), 1, null).aim() != null) {
+                warn(Issue.TARGET);
+                return;
+            }
+            if (shift && cursor.aim() != null) submit(Action.REMOVE_ONE);
+            else if (shift && mc.hitResult != null && mc.hitResult.getType() == net.minecraft.world.phys.HitResult.Type.MISS)
+                submit(Action.RESTORE);
+            else submit(shift ? Action.CYCLE : Action.CONFIRM);
+        } else submit(shift ? Action.CYCLE : Action.CONFIRM);
+    }
+
+    public static boolean single() {
+        var mc = Minecraft.getInstance();
+        return mc.options.keyShift.isDown() || mc.player.isShiftKeyDown();
     }
 
     public static void submit(Action action) {
@@ -101,13 +145,13 @@ public final class AnchorInput {
         if (waiting()) {
             // A queued confirm would be interpreted against a different constraint. Never
             // replay it with the current pointer. Undo and mode changes are safe to queue.
-            if (action != Action.CONFIRM && deferred.size() < 12) deferred.addLast(action);
+            if (!action.aimed() && action != Action.RESTORE && deferred.size() < 12) deferred.addLast(action);
             else warn(Issue.BUSY);
             return;
         }
         var plan = AnchorPlan.of(mc.player.getItemInHand(hand()));
         Aim aim = Aim.EMPTY;
-        if (action == Action.CONFIRM) {
+        if (action.aimed()) {
             if (cursor == null || !cursor.plan().revision().equals(plan.revision())) refresh(mc, 1, true);
             if (cursor == null || cursor.aim() == null) {
                 warn(cursor == null ? Issue.UNAVAILABLE : cursor.trial().issue());
@@ -147,6 +191,7 @@ public final class AnchorInput {
     }
 
     private static void reset() {
+        lastHint = null;
         level = null;
         slot = -1;
         cursor = null;
@@ -207,6 +252,7 @@ public final class AnchorInput {
             }
         }
         refresh(mc, 1, true);
+        deletionHint(mc, plan);
     }
 
     @SubscribeEvent

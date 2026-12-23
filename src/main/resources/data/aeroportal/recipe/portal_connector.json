@@ -2,19 +2,25 @@
   "type": "minecraft:crafting_shaped",
   "category": "misc",
   "pattern": [
-    "I",
-    "E",
-    "B"
+    "AEA",
+    "NSN",
+    "ARA"
   ],
   "key": {
-    "I": {
-      "item": "minecraft:iron_ingot"
+    "A": {
+      "item": "minecraft:amethyst_shard"
     },
     "E": {
       "item": "minecraft:ender_eye"
     },
-    "B": {
-      "item": "minecraft:blaze_powder"
+    "N": {
+      "item": "minecraft:netherite_ingot"
+    },
+    "S": {
+      "item": "minecraft:nether_star"
+    },
+    "R": {
+      "item": "minecraft:echo_shard"
     }
   },
   "result": {

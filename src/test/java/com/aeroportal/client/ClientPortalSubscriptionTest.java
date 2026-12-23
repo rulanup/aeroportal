@@ -51,11 +51,38 @@ class ClientPortalSubscriptionTest {
     @AfterEach
     void clearLifecycleState() throws ReflectiveOperationException {
         RemoteChunkStorage.clear();
+        RemoteBlockUpdates.reset();
         RemoteTerrainCache.clear();
         RemoteDimensionStateCache.clear();
         RemoteTerrainRenderer.reset();
         subscriptionField("previousIds").set(null, Set.of());
         subscribedIds().clear();
+    }
+
+    @Test
+    void replacingClientWorldDoesNotCarryOverLowFpsFromPreviousWorld() throws ReflectiveOperationException {
+        Field field = PortalRenderHook.class.getDeclaredField("ADAPTIVE_RECURSION");
+        field.setAccessible(true);
+        var controller = (AdaptiveRecursionController) field.get(null);
+        try {
+            for (int i = 0; i < 30; i++) controller.sample(4, 3, 8);
+            assertEquals(1, controller.currentDepth());
+            events.post(new LevelEvent.Unload(level(false)));
+            assertEquals(1, controller.sample(4, 30, 8), "Server level unload cannot change the client view");
+            events.post(new LevelEvent.Unload(level(true)));
+            assertEquals(4, controller.sample(4, 30, 8), "The new level must start with its configured depth");
+        } finally {
+            controller.reset();
+        }
+    }
+
+    @Test
+    void clientLevelChangeDiscardsBlockDeltasWaitingForThePreviousSnapshot() {
+        RemoteBlockUpdates.apply(Level.NETHER, 2, 70, 2, 1);
+        events.post(new LevelEvent.Unload(level(false)));
+        assertEquals(1, RemoteBlockUpdates.pendingCount());
+        events.post(new LevelEvent.Unload(level(true)));
+        assertEquals(0, RemoteBlockUpdates.pendingCount());
     }
 
     @Test

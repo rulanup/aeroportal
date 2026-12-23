@@ -196,6 +196,30 @@ public final class PipeGameTest {
         }.tick();
     }
 
+    @GameTest(template = "portal_platform", batch = "pipe_undo", timeoutTicks = 300)
+    public static void anchorUndoReconnectsCable(GameTestHelper helper) {
+        new Rig(helper, false, false) {
+            Runnable undo;
+            void build() { line(0, MekanismBlocks.BASIC_UNIVERSAL_CABLE.defaultState()); }
+            boolean check(int t) {
+                if (t == 20) cable(a,in(0)).insert(1200, Action.EXECUTE, AutomationType.INTERNAL);
+                if (t == 40) {
+                    helper.assertTrue(!cable(b,out(0)).isEmpty(), "initial cable edge");
+                    undo = com.aeroportal.anchor.DeletionGameTest.disconnect(helper,pair);
+                    cable(b,out(0)).setEmpty();
+                }
+                if (t == 62) {
+                    helper.assertTrue(cable(b,out(0)).isEmpty() && tx(a,in(0)).getConnectionType(Direction.NORTH)
+                            == ConnectionType.NONE, "removed cable edge remained active");
+                    undo.run();
+                }
+                if (t < 86) return false;
+                helper.assertTrue(!cable(b,out(0)).isEmpty(), "restored cable edge not conducting");
+                return true;
+            }
+        }.tick();
+    }
+
     @GameTest(template = "portal_platform", batch = "pipe_cut", timeoutTicks = 600)
     public static void modeBreakAndRelink(GameTestHelper helper) {
         new Rig(helper, false, false) {

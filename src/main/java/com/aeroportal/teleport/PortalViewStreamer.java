@@ -143,6 +143,15 @@ public final class PortalViewStreamer {
         }
         // 玩家走远、换侧、出口移动或门被解链：释放旧区域，再为新的目标重新排队。
         // Key 只含玩家与门 ID：穿门后它不变，但此时所需的对侧区块已经换了，不能只 containsKey。
+        PlotStreamer.tick(server, links, frames, (player, link, target, center) -> {
+            Key key = new Key(player.getUUID(), link.id());
+            if (desired.containsKey(key)) return;
+            int cx = Mth.floor(center.x) >> 4, cz = Mth.floor(center.z) >> 4;
+            boolean cross = target != player.serverLevel();
+            if (!needsRemoteStreaming(player.getX(), player.getZ(), player.requestedViewDistance(), cx, cz, cross)) return;
+            if (cross) sendDimensionStateIfDue(server, player, link, target);
+            desired.put(key, new Target(player, target.dimension(), cx, cz, true, cross));
+        });
         for (Map.Entry<Key, Target> entry : new ArrayList<>(SENT.entrySet())) {
             Key key = entry.getKey();
             Target target = entry.getValue();
@@ -458,7 +467,17 @@ public final class PortalViewStreamer {
     }
 
     /** 服务端停止时清空排队与记录（票据由 {@link PortalChunkWarmer} 负责释放）。 */
+    /** The client discarded its entire view when leaving a level. Even identical exits need fresh snapshots. */
+    public static void forget(ServerPlayer player) {
+        SENT.keySet().removeIf(key -> player.getUUID().equals(key.player()));
+        QUEUE.removeIf(pending -> pending.player() == player);
+        LAST_STATE_SENT.keySet().removeIf(key -> player.getUUID().equals(key.player()));
+        PlotStreamer.forget(player);
+        RemoteEntityStreamer.forget(player);
+    }
+
     public static void reset() {
+        PlotStreamer.reset();
         SENT.clear();
         QUEUE.clear();
         LAST_STATE_SENT.clear();
