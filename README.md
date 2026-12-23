@@ -4,9 +4,13 @@
 
 AeroPortal 为 Minecraft 1.21.1 提供双向传送门、跨维度透视和 Sable 移动结构绑定。项目处于开发阶段，尚未发布。
 
+## 0.1.3 完整发行
+
+合并同维和跨维列车、曲线与虚拟轨道边、乘客与控制器交接、[管道与机械泵](docs/PORTAL-PIPES.md)、升降机、门框 V2、空间锚 V3、Sodium 兼容及幽灵骑乘保护。构建和验证步骤见 [0.1.3 集成说明](docs/RELEASE-0.1.3.md)。
+
 ## Sodium 客户端
 
-本地交付版已修复首次网格提交后丢失门框更新、移动船门出门首帧被覆盖和同维 Create 升降机相机提前过门的问题。已完成 216 轮常规性能采样。0.6.13 仍可能出现远景边缘短暂窄缝，Sodium 长测提前终止，完整范围见 [兼容文档](docs/SODIUM.md)。
+本地交付版已修复首次网格提交后丢失门框更新、移动船门出门首帧被覆盖和同维 Create 升降机相机提前过门的问题。历史 Sodium V1 已完成 216 轮常规性能采样。0.6.13 仍可能出现远景边缘短暂窄缝，Sodium 长测提前终止，完整范围见 [兼容文档](docs/SODIUM.md)。
 
 客户端可以不装 Sodium。需要时请选择 **NeoForge 1.21.1 版 Sodium 0.6.13 或 0.8.12**，并先核对 Sable 和 Veil 的版本。服务端只需要 AeroPortal 和玩法所需的模组。请勿同时安装 Embeddium。
 
@@ -27,7 +31,7 @@ AeroPortal 为 Minecraft 1.21.1 提供双向传送门、跨维度透视和 Sable
 | Java | 21（Gradle toolchain） |
 | Gradle | 9.2.1（仓库自带 wrapper） |
 | 构建插件 | `net.neoforged.moddev` 2.0.144 |
-| mod id / 版本 | `aeroportal` / 0.1.2 |
+| mod id / 版本 | `aeroportal` / 0.1.3 |
 
 ## 当前状态
 
@@ -52,7 +56,7 @@ AeroPortal 为 Minecraft 1.21.1 提供双向传送门、跨维度透视和 Sable
 | Sable 依赖 | ✅ | `jarJar(api('dev.ryanhcode.sable-companion:sable-companion-common-1.21.1:1.6.0'))`，maven `https://maven.ryanhcode.dev/releases`（用 `exclusiveContent` 只放行 `dev.ryanhcode.sable-companion` 这一个 group）。产物里的坐标是 `META-INF/jarjar/sable-companion-common-1.21.1-1.6.0.jar` |
 | 性能优化 | 部分已测 | 按深度复用 FBO、共享烘焙预算，Sodium 复用原生区段并缓存远端静态顶点。每个可见同维门仍要额外绘制一次世界 |
 
-本轮构建的 JUnit 共 1,108 项，1,105 项通过，`RenderMathPropertyTest` 保留原有 3 项跳过。AeroPortal 的 160 项 GameTest 在随机位置和指定的区块边界全部通过。包含其他模组的 228 项全量测试仍有 4 项失败。Create 两项压路机必测和 Sable 两项物理可选测试在施工前后同种子下的断言、坐标和数值完全相同。具体记录见本机交付目录中的 `reports/TESTS.md`。
+历史 Sodium V1 构建的 JUnit 共 1,108 项，1,105 项通过，`RenderMathPropertyTest` 保留原有 3 项跳过。AeroPortal 的 160 项 GameTest 在随机位置和指定的区块边界全部通过。包含其他模组的 228 项全量测试仍有 4 项失败。Create 两项压路机必测和 Sable 两项物理可选测试在施工前后同种子下的断言、坐标和数值完全相同。具体记录见本机交付目录中的 `reports/TESTS.md`。
 
 早期测试逐类清点（`src/test` 静态扫描，2026-12-01）：
 
@@ -112,15 +116,15 @@ AeroPortal 为 Minecraft 1.21.1 提供双向传送门、跨维度透视和 Sable
 
 ## 如何构建
 
-本机使用 Java 21 和仓库自带的 Gradle Wrapper。
+本机使用 Java 21 和仓库自带的 Gradle Wrapper。完整发行需要 libs 中的 Create 6.0.10、配套 create-jij 和 Mekanism 10.7.19.85 编译依赖。完整清单和开发构建方式见 [构建说明](docs/RELEASE-0.1.3.md)。
 
 ```sh
-./gradlew --max-workers=1 build
+./gradlew --max-workers=1 build fullRelease
 ```
 
-Windows PowerShell 中可运行 `.\gradlew.bat --max-workers=1 build`。原有构建机流程仍可按需使用 `pwsh scripts/sync-remote.ps1`，在目标机项目目录运行 Wrapper。此次所有构建和实测均在本机完成。
+Windows PowerShell 中可运行 `.\gradlew.bat --max-workers=1 build fullRelease`。原有构建机流程仍可按需使用 `pwsh scripts/sync-remote.ps1`，在目标机项目目录运行 Wrapper。此次所有构建和实测均在本机完成。
 
-产物为 `build/libs/aeroportal-0.1.2.jar`。在客户端和服务端的 `mods` 目录各放一份，避免同一模组的多个旧版本共存。Gradle 只在编译期解析指定的 Sodium 接口，离线参数和 Create 可选编译说明见 [Sodium 文档](docs/SODIUM.md)。
+产物为 `build/libs/aeroportal-0.1.3.jar`。在客户端和服务端的 `mods` 目录各放一份，避免同一模组的多个旧版本共存。Gradle 只在编译期解析指定的 Sodium 接口，离线参数及渲染版本说明见 [Sodium 文档](docs/SODIUM.md)。
 
 环境要求：
 
@@ -175,7 +179,7 @@ harness（`ClientSmokeHarness`）在第 300 tick 做断言，把结果写进
 - **门框矩形内洋红像素 ≥ 20，且框外为 0** —— 洋红塔摆在玩家背后 25 格，主相机看不到、
   镜像相机看得到，所以「框内有、框外无」才说明透视真的在画对侧。
 
-推 `main` 时 `build.yml` 跑 `./gradlew build` + `runGameTestServer`；两条工作流都上传
+推 `main` 时 `build.yml` 跑显式开发构建 `./gradlew build -PdevelopmentJar=true` + `runGameTestServer`；两条工作流都上传
 `build/test-results`、`run/logs`、`run/screenshots` 供事后核对。
 
 单变量排查开关（都只关一件事，便于定位）：

@@ -35,7 +35,7 @@
 
 ## 复现测试
 
-在项目根目录使用 Java 21，准备好项目所需的 Gradle 缓存、`libs/create-1.21.1-6.0.10.jar` 和 `libs/create-jij`。Windows PowerShell 中运行
+在项目根目录使用 Java 21，准备好项目所需的 Gradle 缓存、`libs/create-1.21.1-6.0.10.jar` 、`libs/create-jij` 和 `libs/Mekanism-1.21.1-10.7.19.85.jar`。Windows PowerShell 中运行
 
 ```powershell
 .\gradlew.bat --offline --max-workers=3 -I scripts/verify-create-lift.gradle build runClient

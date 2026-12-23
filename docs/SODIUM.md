@@ -28,7 +28,7 @@
 
 - 使用项目 Wrapper。Gradle 的 `sodiumApi` 配置只解析 Modrinth 版本 ID `Pb3OXVqC`，不传递它的依赖。编译前在构建目录读取该 NeoForge 包内附的 Renderer API 接口。两个 JAR 都仅用于 `compileOnly`。
 - 离线开发可用 `-PsodiumCompileJar=<本机 0.6.13 NeoForge JAR>` 指定同一文件。该包 SHA-256 为 `7acd7af2ef75ec883a6872c17494ead65e38025151eb08a1d60e36d34377f403`。0.8.12 的类位于内嵌 mod JAR，不能把外层文件直接替换为编译接口。
-- 保留仓库已有的 Create 可选编译方式。要包含升降机功能，构建时须有 `libs/create-1.21.1-6.0.10.jar` 与 `libs/create-jij/` 中的配套依赖。继续使用项目原有的 Sable Companion 1.6.0 库。
+- 0.1.3 完整发行构建同时要求本地 Mekanism 10.7.19.85，以及 `libs/create-1.21.1-6.0.10.jar` 与 `libs/create-jij/` 中的配套依赖。继续使用项目原有的 Sable Companion 1.6.0 库。
 - `aeroportal.sodium.mixins.json` 只列 client 目标。插件先检查物理端，再从 NeoForge 加载清单读取版本。版本判断不引用渲染类。只有核对过的版本进入原生实现。正式 JAR 内不包含 Sodium、Fabric Renderer API、Create、Sable 本体、Veil、YSM 或实机采样程序。
 
 ## 调用链与冲突

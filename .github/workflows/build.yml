@@ -17,10 +17,10 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Build and unit tests
+      - name: Development build and unit tests (no local mod jars)
         run: |
           chmod +x gradlew
-          ./gradlew build --console=plain
+          ./gradlew build -PdevelopmentJar=true --console=plain
       - name: Game tests
         run: |
           ./gradlew runGameTestServer --console=plain
