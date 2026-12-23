@@ -436,7 +436,7 @@ public final class AeroPortalsCommand {
             return 0;
         }
         for (PortalLink link : all) {
-            String line = formatListLine(link);
+            String line = formatListLine(link) + " [" + link.id() + "]";
             ctx.getSource().sendSuccess(() -> Component.literal(line), false);
         }
         return all.size();

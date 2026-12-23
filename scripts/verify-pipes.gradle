@@ -9,6 +9,9 @@ allprojects { p ->
         def server = new File(base, 'server')
         p.afterEvaluate {
             p.sourceSets.main.java.srcDir 'src/pipeTest/java'
+            if (p.hasProperty('integrationOnly')) {
+                p.sourceSets.main.java.exclude('com/aeroportal/gametest/*GameTest.java')
+            }
             if (p.hasProperty('pipesOnly')) {
                 p.sourceSets.main.java.exclude('com/aeroportal/gametest/*GameTest.java',
                         'com/aeroportal/compat/create/gametest/*GameTest.java')

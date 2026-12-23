@@ -1,0 +1,98 @@
+// The default JAR is always complete. Explicit development builds use a distinct filename.
+import groovy.json.JsonSlurper
+import java.util.zip.ZipFile
+
+def devOnly = providers.gradleProperty('developmentJar').map { it.toBoolean() }.orElse(false).get()
+def requiredMods = ['create-1.21.1-6.0.10.jar', 'Mekanism-1.21.1-10.7.19.85.jar']
+def guard = tasks.register('checkReleaseInputs') {
+    doLast {
+        def missing = requiredMods.findAll { !file("libs/$it").isFile() }
+        if (missing) throw new GradleException("Full release needs local compile dependencies in libs/: $missing")
+        if (devOnly) throw new GradleException('A development JAR cannot be released')
+        if (project.hasProperty('integrationOnly') || project.hasProperty('pipesOnly'))
+            throw new GradleException('Use a normal build without GameTest source filters for releases')
+    }
+}
+def artifact = tasks.named('jar', Jar) {
+    if (devOnly) archiveClassifier.set('dev')
+    else dependsOn guard
+}
+if (!devOnly) tasks.named('compileJava') { mustRunAfter guard }
+
+def verify = tasks.register('verifyReleaseJar') {
+    group = 'verification'
+    dependsOn guard, artifact
+    inputs.file(artifact.flatMap { it.archiveFile })
+    doLast {
+        def input = artifact.get().archiveFile.get().asFile
+        new ZipFile(input).withCloseable { zip ->
+            def requireEntry = { String path ->
+                def e = zip.getEntry(path)
+                if (!e || e.size <= 0) throw new GradleException("Missing release entry: $path")
+                e
+            }
+            def read = { String path -> zip.getInputStream(requireEntry(path)).withCloseable { it.getText('UTF-8') } }
+            def check = { boolean ok, String msg -> if (!ok) throw new GradleException(msg) }
+            def toml = read('META-INF/neoforge.mods.toml')
+            check(toml.contains('version="' + project.mod_version + '"'), 'Mod version does not match')
+            def configs = ['aeroportal.mixins.json','aeroportal.create.mixins.json','aeroportal.mek.mixins.json','aeroportal.sodium.mixins.json']
+            def expected = [
+                ['EntityCollisionMixin','LevelChunkBlockChangeMixin','client.MinecraftUseItemMixin','client.LevelRendererMixin'],
+                ['DimensionalCarriageMixin','CarriagePassengersAccessor','TrackBlockPortalMixin','TrackBlockEntityPortalMixin',
+                 'TrackPropagatorPortalMixin','TrainPortalChunkMixin','CarriageSeatPortalMixin','CarriageSlotsMixin',
+                 'CarriageEntitySlotMixin','CarriageSyncSlotMixin','CarriageBogeyPortalMixin','TrainCouplingPortalMixin',
+                 'CarriageCouplingPortalMixin','CarriagePivotPortalMixin','TrainControlsPortalMixin','TrainControlsContextAccessor',
+                 'CurveRuntimeMixin','CurveCodecMixin','CurveNodeCodecMixin','CurveTrackWalkMixin','CurveTrackEntityMixin',
+                 'TrackEdgePortalMixin','TrackGraphPacketPortalMixin','TrackGraphSyncPortalMixin','RotationPropagatorMixin',
+                 'PulleyPortalMixin','LiftActuatorMixin','LiftCameraMixin','LiftProjectionMixin','LiftBeltVisualMixin',
+                 'PipeConnectionPortalMixin','FluidPipePortalMixin','PumpPortalMixin'],
+                ['TransmitterPipeMixin','HeatPipeMixin','TransporterPipeMixin'],
+                ['SodiumWorldRendererMixin','ModernRegionMixin','SectionJobsMixin','EntityCullingViewMixin']
+            ]
+            configs.eachWithIndex { config, i ->
+                check(toml.contains('[[mixins]]\nconfig="' + config + '"') || toml.contains('[[mixins]]\r\nconfig="' + config + '"'),"Unregistered $config")
+                def obj = new JsonSlurper().parseText(read(config))
+                def entries = (obj.mixins ?: []) + (obj.client ?: []) + (obj.server ?: [])
+                check(entries.containsAll(expected[i]) && entries.unique(false).size() == entries.size(),"Missing/duplicate mixin in $config")
+                if (i in [1,3]) check(obj.plugin != null,"Missing optional gate for $config")
+                if (obj.plugin) requireEntry(obj.plugin.replace('.','/')+'.class')
+                entries.each { requireEntry((obj.package+'.'+it).replace('.','/')+'.class') }
+            }
+            def root = 'com/aeroportal/'
+            def bridge = 'compat/create/bridge/'
+            ['PortalDrawState','RemoteGpuMesh','PortalPredictionClock','compat/YsmGrip','anchor/AnchorInput'].each { requireEntry(root+'client/'+it+'.class') }
+            ['CreateRailPortals','CarriageSlots','TrainHandoff','TrainSeatTransfers','StandingTrainRiders','TrainRiders',
+             'RailPortalSavedData','TrainPortalChunks','CurvePortals','LiftCameraView','LiftDrive','LiftArrival','CreatePipes',
+             'PortalFluidHandler'].each { requireEntry(root+bridge+it+'.class') }
+            ['anchor/AnchorServer','compat/mek/MekPipes','compat/mek/PortalInventory','compat/pipe/PipeLinks',
+             'compat/sodium/SodiumPortalPass','teleport/PortalPosePublisher','compat/SableCompat'].each { requireEntry(root+it+'.class') }
+            ['META-INF/accesstransformer.cfg','assets/aeroportal/models/item/portal_connector.json',
+             'assets/aeroportal/blockstates/portal_frame.json','assets/aeroportal/shaders/core/portal_draw_fb_in_area.fsh',
+             'assets/aeroportal/textures/block/portal_frame.png','assets/aeroportal/lang/zh_cn.json',
+             'data/aeroportal/recipe/portal_connector.json','data/aeroportal/recipe/portal_frame.json'].each { requireEntry(it) }
+            // Also check bytecode references in the wiring classes, not just top-level filenames.
+            def wiring = ['AeroPortalsNetwork':['registerTrainPackets','AnchorRequest','PortalPosePayload'],
+                'AeroPortals':['onServerStarted','onServerStopping','CreateCompat'],
+                'compat/create/CreateCompat':['PipeLinks','invalidate','handlesTrainTeleport'],
+                'compat/pipe/PipeLinks':['EventBusSubscriber','SubscribeEvent','CreatePipes','MekPipes'],
+                'mixin/LevelChunkBlockChangeMixin':['PipeLinks','changed'],
+                'teleport/PortalTeleportService':['isTrainOrPassenger','PortalPosePublisher'],
+                (bridge+'CreateBridge'):['TrainRiders','TrainHandoff','LiftPose','LiftArrival','CreateRailPortals']]
+            wiring.each { path, names ->
+                def bytes = zip.getInputStream(requireEntry(root+path+'.class')).withCloseable { it.getText('ISO-8859-1') }
+                names.each { check(bytes.contains(it),"Missing reference from $path to $it") }
+            }
+            def files = zip.entries().toList()*.name
+            check(!files.any { it.endsWith('.class') && !it.startsWith(root) },'Unexpected third-party class in mod')
+            def jars = files.findAll { it.endsWith('.jar') }
+            check(jars == ['META-INF/jarjar/sable-companion-common-1.21.1-1.6.0.jar'],"Unexpected embedded dependencies: $jars")
+            check(!files.any { it.contains('/compat/pipe/gametest/') || it.contains('/compat/create/gametest/') },'Optional test code leaked')
+            logger.lifecycle("Verified release ${input.name}: all four mixin configs, optional bridges, wiring, assets and dependency boundary")
+        }
+    }
+}
+tasks.register('fullRelease') {
+    group = 'build'
+    dependsOn verify, tasks.named('test')
+}
+if (!devOnly) tasks.named('check') { dependsOn verify }

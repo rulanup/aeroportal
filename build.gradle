@@ -271,3 +271,5 @@ if (project.hasProperty('sableMod')) {
     tasks.matching { it.name == 'runTraversalClient' }.configureEach { dependsOn 'installTraversalClientSable' }
     tasks.matching { it.name == 'runTraversalServer' }.configureEach { dependsOn 'installTraversalServerSable' }
 }
+
+apply from: 'gradle/full-release.gradle'
