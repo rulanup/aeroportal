@@ -26,10 +26,24 @@ import net.minecraft.world.level.block.state.BlockState;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import net.minecraft.util.RandomSource;
 
 @Pseudo
 @Mixin(targets = "com.simibubi.create.content.trains.track.TrackBlock")
 abstract class TrackBlockPortalMixin {
+    // A curve can be placed before the door and still be waiting for a ticking chunk
+    // when the link index scans Create's graph. Observe the completed native graph too.
+    @Inject(method = "tick", at = @At("RETURN"), remap = false)
+    private void aeroportal$afterTrackPropagation(BlockState state, ServerLevel level, BlockPos pos,
+                                                 RandomSource random, CallbackInfo ci) {
+        if (state.getValue(TrackBlock.HAS_BE) && level.getBlockEntity(pos) instanceof TrackBlockEntity track
+                && !track.getConnections().isEmpty()) {
+            CurvePortals.INSTANCE.observe(track);
+        }
+    }
+
     @WrapMethod(method = "getConnected", remap = false)
     private Collection<DiscoveredLocation> aeroportal$isolateInteriorRail(BlockGetter level, BlockPos pos,
             BlockState state, boolean linear, TrackNodeLocation connectedTo,

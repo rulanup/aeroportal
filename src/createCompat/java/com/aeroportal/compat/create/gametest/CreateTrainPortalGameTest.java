@@ -1046,7 +1046,10 @@ public class CreateTrainPortalGameTest {
                     TrackEdge left = graph.getConnectionsFrom(from).values().stream()
                             .filter(TrackEdge::isTurn).findFirst().orElse(null);
                     helper.assertTrue(left != null && Math.abs(left.getPosition(graph, 1).z - plane) < 1e-6,
-                            "curve must end exactly on the portal plane");
+                            "curve must end exactly on the portal plane, expected z=" + plane
+                                    + ", actual=" + (left == null ? "missing" : left.getPosition(graph, 1))
+                                    + ", registered=" + com.aeroportal.compat.create.bridge.CurvePortals.INSTANCE.owns(level, start)
+                                    + ", host=" + target.getBlockState(mapped));
                     var jump = graph.getConnectionsFrom(left.node2).values().stream()
                             .filter(TrackEdge::isInterDimensional).findFirst().orElse(null);
                     helper.assertTrue(jump != null && jump.getLength() == 0
