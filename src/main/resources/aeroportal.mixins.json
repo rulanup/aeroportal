@@ -12,10 +12,12 @@
   ],
   "client": [
     "client.CameraMixin",
+    "client.ClientLevelTimeMixin",
     "client.ClientPacketListenerMixin",
     "client.EntityRenderDispatcherMixin",
     "client.FrustumMixin",
     "client.LevelRendererMixin",
+    "client.ViewAreaAccess",
     "client.MinecraftAttackMixin",
     "client.MinecraftMixin",
     "client.MinecraftUseItemMixin",

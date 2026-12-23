@@ -41,6 +41,8 @@ final class CreateBridge implements CreateCompat.Bridge {
 
     @Override
     public void stopLifts() {
+        CreateRailPortals.INSTANCE.stop();
+        TrainRiders.clear();
         LiftRiders.stop();
         LiftFloors.clear();
         LiftCalls.clear();
@@ -50,6 +52,11 @@ final class CreateBridge implements CreateCompat.Bridge {
     @Override
     public boolean handlesLift(net.minecraft.world.entity.Entity entity) {
         return LiftRiders.handles(entity);
+    }
+
+    @Override
+    public boolean isTrainCarriage(net.minecraft.world.entity.Entity entity) {
+        return entity instanceof com.simibubi.create.content.trains.entity.CarriageContraptionEntity;
     }
 
 
@@ -100,6 +107,7 @@ final class CreateBridge implements CreateCompat.Bridge {
      */
     @Override
     public void onLinksChanged(MinecraftServer server, Map<ResourceKey<Level>, Set<BlockPos>> stale) {
+        CreateRailPortals.INSTANCE.linksChanged(server);
         LiftDrive.changed();
         Set<ResourceKey<Level>> dimensions = new HashSet<>(stale.keySet());
         dimensions.addAll(PortalKineticIndex.dimensionsInUse());
@@ -135,6 +143,8 @@ final class CreateBridge implements CreateCompat.Bridge {
     /** 两侧 BE 都已由方块放置流程创建后，再统一拆除并重建它们的 Create 网络关系。 */
     @Override
     public void tick(MinecraftServer server) {
+        CreateRailPortals.INSTANCE.tick(server);
+        if (server.getTickCount() % 5 == 0) TrainRiders.check(server);
         if (server.getTickCount() % 20 == 0) {
             LiftFloors.prune();
             LiftCalls.tick(server);

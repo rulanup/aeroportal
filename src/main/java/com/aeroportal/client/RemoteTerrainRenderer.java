@@ -1,13 +1,13 @@
 package com.aeroportal.client;
 
+import com.aeroportal.compat.sodium.SodiumView;
+import com.aeroportal.compat.sodium.SodiumCompat;
 import com.aeroportal.portal.PortalGeometry;
 import com.mojang.blaze3d.systems.RenderSystem;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.block.BlockRenderDispatcher;
 import net.minecraft.client.renderer.culling.Frustum;
@@ -50,6 +50,22 @@ final class RemoteTerrainRenderer {
     /** 以出口门所在区块为中心处理的半径（区块），与服务端 {@code STREAM_RADIUS_CHUNKS} 对齐。 */
     static final int RADIUS_CHUNKS = 4;
 
+    private record Offset(int x, int z) {
+        int distanceSquared() { return x * x + z * z; }
+    }
+
+    private static final List<Offset> REGION = offsets();
+
+    private static List<Offset> offsets() {
+        List<Offset> positions = new ArrayList<>();
+        for (int x = -RADIUS_CHUNKS; x <= RADIUS_CHUNKS; x++) {
+            for (int z = -RADIUS_CHUNKS; z <= RADIUS_CHUNKS; z++) positions.add(new Offset(x, z));
+        }
+        positions.sort(Comparator.comparingInt(Offset::distanceSquared));
+        return List.copyOf(positions);
+    }
+
+    private static final boolean DIAGNOSTICS = Boolean.getBoolean("aeroportal.renderDiagnostics");
     private static boolean disabled;
     private static int lastDrawnChunks;
     private static int lastDrawnQuads;
@@ -66,7 +82,22 @@ final class RemoteTerrainRenderer {
     private static volatile String lastClipSample = "none";
     /** 诊断用：第一个真正提交绘制的区块烘焙出的真实顶点原始数值。 */
     private static volatile String lastVertexSample = "none";
-    private static volatile String lastCandidateSample = "unsampled";
+    private static volatile String lastSkip = "unsampled";
+    private static volatile Selection lastSelection;
+
+    // Save only primitive counters here. Formatting a full selection trace used to allocate
+    // on every portal pass, even with logging and overlays turned off.
+    private record Selection(int frustum, int projection, int missing, int deferred, int empty,
+                             int streamed, int local, int snapshots, int baked, int cx, int cz,
+                             double eyeX, double eyeY, double eyeZ) {
+        String describe() {
+            return String.format(java.util.Locale.ROOT,
+                    "candidates=%d rejectedFrustum=%d rejectedPortalProjection=%d missingData=%d bakeDeferred=%d emptyMesh=%d"
+                            + " streamed=%d local=%d snapshotChunks=%d baked=%d exit=(%d,%d) virtualEye=(%.3f,%.3f,%.3f)",
+                    REGION.size(), frustum, projection, missing, deferred, empty, streamed, local,
+                    snapshots, baked, cx, cz, eyeX, eyeY, eyeZ);
+        }
+    }
 
     private RemoteTerrainRenderer() {
     }
@@ -121,7 +152,7 @@ final class RemoteTerrainRenderer {
         BlockPos pos = BlockPos.containing(exit.origin().x, exit.origin().y, exit.origin().z);
         double distance = virtualCamera != null && mainCamera != null
                 ? virtualCamera.distance(mainCamera) : Double.NaN;
-        return needsRemoteTerrain(minecraft.level.hasChunkAt(pos), virtualCameraInsideGrid,
+        return needsRemoteTerrain(RemoteBlockView.loaded(minecraft.level, pos.getX() >> 4, pos.getZ() >> 4), virtualCameraInsideGrid,
                 distance, renderDistanceChunks(minecraft));
     }
 
@@ -157,7 +188,8 @@ final class RemoteTerrainRenderer {
         if (remoteDimension && !canRenderRemote(dimension, state)) {
             lastDrawnChunks = 0;
             lastDrawnQuads = 0;
-            lastCandidateSample = "skipped=missing-target-state";
+            lastSkip = "skipped=missing-target-state";
+            lastSelection = null;
             return false;
         }
         return render(minecraft, dimension, state, exit, eye, view, projection, baseProjection);
@@ -166,11 +198,18 @@ final class RemoteTerrainRenderer {
     static boolean render(Minecraft minecraft, ResourceKey<Level> dimension, RemoteDimensionState state,
                           PortalGeometry exit, Vector3d eye, Matrix4f view,
                           Matrix4f projection, Matrix4f baseProjection) {
+        return render(minecraft, dimension, state, exit, eye, view, projection, baseProjection, null);
+    }
+
+    static boolean render(Minecraft minecraft, ResourceKey<Level> dimension, RemoteDimensionState state,
+                          PortalGeometry exit, Vector3d eye, Matrix4f view,
+                          Matrix4f projection, Matrix4f baseProjection, SodiumView nativeView) {
         lastDrawnChunks = 0;
         lastDrawnQuads = 0;
         lastClipSample = "none";
         lastVertexSample = "none";
-        lastCandidateSample = "skipped=no-level-or-eye";
+        lastSkip = "skipped=no-level-or-eye";
+        lastSelection = null;
         boolean remoteOnly = state != null;
         if (minecraft.level == null || eye == null
                 || (remoteOnly && !canRenderRemote(dimension, state))
@@ -201,24 +240,6 @@ final class RemoteTerrainRenderer {
         Frustum portalFrustum = new Frustum(view, projection);
         portalFrustum.prepare(eye.x, eye.y, eye.z);
         long tick = remoteOnly ? state.gameTime() : minecraft.level.getGameTime();
-        List<int[]> region = new ArrayList<>();
-        Set<Long> liveKeys = new HashSet<>();
-        for (int dx = -RADIUS_CHUNKS; dx <= RADIUS_CHUNKS; dx++) {
-            for (int dz = -RADIUS_CHUNKS; dz <= RADIUS_CHUNKS; dz++) {
-                int cx = exitChunkX + dx;
-                int cz = exitChunkZ + dz;
-                region.add(new int[]{cx, cz});
-                liveKeys.add(((long) cx << 32) ^ (cz & 0xFFFFFFFFL));
-            }
-        }
-        region.sort(Comparator.comparingInt(pos -> {
-            int dx = pos[0] - exitChunkX;
-            int dz = pos[1] - exitChunkZ;
-            return dx * dx + dz * dz;
-        }));
-        RemoteMeshCache.beginFrame();
-        RemoteMeshCache.prune(dimension, liveKeys);
-
         BlockRenderDispatcher dispatcher = minecraft.getBlockRenderer();
         int drawnChunks = 0;
         int drawnQuads = 0;
@@ -232,7 +253,7 @@ final class RemoteTerrainRenderer {
         // 画之前采样一次 GL 状态：帧缓冲绑定、viewport、写入掩码、深度测试。
         // 必须在 push modelview / 投影切换之前采样——这些状态与我们自己的矩阵操作无关，
         // 要看的正是"进来时继承的是谁留下的状态"。
-        lastGlState = sampleGlState();
+        if (DIAGNOSTICS) lastGlState = sampleGlState();
         try {
             Matrix4fStack modelView = RenderSystem.getModelViewStack();
             modelView.pushMatrix();
@@ -254,9 +275,11 @@ final class RemoteTerrainRenderer {
                         : minecraft.renderBuffers().bufferSource();
                 net.minecraft.client.renderer.MultiBufferSource destinationBuffers = remoteOnly
                         ? layer -> buffers.getBuffer(RemoteRenderTypes.forLayer(layer)) : buffers;
-                for (int[] chunkPos : region) {
-                    int cx = chunkPos[0];
-                    int cz = chunkPos[1];
+                boolean useGpuCache = SodiumCompat.supported();
+                List<RemoteGpuMesh.Draw> draws = new ArrayList<>();
+                for (Offset offset : REGION) {
+                    int cx = exitChunkX + offset.x();
+                    int cz = exitChunkZ + offset.z();
                     AABB bounds = new AABB(cx << 4, minY, cz << 4, (cx << 4) + 16, maxY, (cz << 4) + 16);
                     if (!frustum.isVisible(bounds)) {
                         frustumRejected++;
@@ -266,13 +289,15 @@ final class RemoteTerrainRenderer {
                         portalRejected++;
                         continue;
                     }
+                    // Skip baking a complete local column. A built empty section also owns its space.
+                    if (nativeView != null && nativeView.covers(cx, cz, minY, maxY)) continue;
                     RemoteChunkData data = chunks.get(((long) cx << 32) ^ (cz & 0xFFFFFFFFL));
                     RemoteChunkMesh mesh;
                     if (data != null) {
                         streamed++;
                         mesh = RemoteMeshCache.meshFor(dimension, data, blocks, minY, maxY, dispatcher,
                                 center.x, center.y, center.z);
-                    } else if (!remoteOnly && minecraft.level.hasChunkAt(new BlockPos(cx << 4, centerY, cz << 4))) {
+                    } else if (!remoteOnly && RemoteBlockView.loaded(minecraft.level, cx, cz)) {
                         local++;
                         mesh = RemoteMeshCache.localMeshFor(dimension, cx, cz, blocks, minY, maxY, dispatcher,
                                 center.x, center.y, center.z, tick);
@@ -288,7 +313,7 @@ final class RemoteTerrainRenderer {
                         empty++;
                         continue;
                     }
-                    if (drawnChunks == 0) {
+                    if (drawnChunks == 0 && DIAGNOSTICS) {
                         // 只采样第一个真正要画的区块：这足以回答"这批几何到底落在裁剪空间哪里"、
                         // "烘焙出来的真实顶点数值到底是什么"，不需要对全部命中区块都算一遍
                         // （那只是重复同一结论）。
@@ -296,10 +321,16 @@ final class RemoteTerrainRenderer {
                         lastVertexSample = mesh.describeFirstVertex();
                     }
                     // 顶点是"相对锚点"的，这里按虚拟相机位置再减一次，得到原版区块那套"相对相机"坐标。
-                    mesh.draw(destinationBuffers, eye.x, eye.y, eye.z);
+                    if (nativeView != null && mesh.batches().stream().allMatch(b -> nativeView.built(cx, b.sectionY(), cz))) {
+                        continue;
+                    }
+                    draws.add(new RemoteGpuMesh.Draw(mesh, useGpuCache ? mesh.uploaded() : null, cx, cz));
                     drawnChunks++;
-                    drawnQuads += mesh.quads();
                 }
+                if (useGpuCache && !draws.isEmpty()) {
+                    drawnQuads += RemoteGpuMesh.draw(draws, remoteOnly, nativeView, eye, view, projection);
+                }
+                drawnQuads += RemoteChunkMesh.drawRemaining(draws, destinationBuffers, nativeView, eye.x, eye.y, eye.z);
                 buffers.endBatch();
             } finally {
                 modelView.popMatrix();
@@ -315,10 +346,7 @@ final class RemoteTerrainRenderer {
         }
         lastDrawnChunks = drawnChunks;
         lastDrawnQuads = drawnQuads;
-        lastCandidateSample = String.format(java.util.Locale.ROOT,
-                "candidates=%d rejectedFrustum=%d rejectedPortalProjection=%d missingData=%d bakeDeferred=%d emptyMesh=%d"
-                        + " streamed=%d local=%d snapshotChunks=%d baked=%d exit=(%d,%d) virtualEye=(%.3f,%.3f,%.3f)",
-                region.size(), frustumRejected, portalRejected, missing, deferred, empty, streamed, local,
+        lastSelection = new Selection(frustumRejected, portalRejected, missing, deferred, empty, streamed, local,
                 chunks.size(), RemoteMeshCache.bakedThisFrame(), exitChunkX, exitChunkZ, eye.x, eye.y, eye.z);
         return drawnChunks > 0;
     }
@@ -330,7 +358,8 @@ final class RemoteTerrainRenderer {
         lastGlState = "unsampled";
         lastClipSample = "none";
         lastVertexSample = "none";
-        lastCandidateSample = "unsampled";
+        lastSkip = "unsampled";
+        lastSelection = null;
         RemoteMeshCache.clear();
         RemoteDimensionLightmap.clear();
         PortalTerrainBridge.reset();
@@ -434,9 +463,10 @@ final class RemoteTerrainRenderer {
 
     /** 供诊断：本帧画出的区块数与四边形数（0 表示远端层没有内容）。 */
     static String probe() {
+        Selection sample = lastSelection;
         return "remoteChunks=" + lastDrawnChunks + " remoteQuads=" + lastDrawnQuads
                 + (disabled ? " disabled" : "")
-                + " selection(" + lastCandidateSample + ")"
+                + " selection(" + (sample == null ? lastSkip : sample.describe()) + ")"
                 + " gl(" + lastGlState + ") firstChunk(" + lastClipSample + ") vertex(" + lastVertexSample + ")";
     }
 }

@@ -13,6 +13,52 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class PortalLiftRouteTest {
+    @Test
+    void aBeltSectionOnlyHasASecondPoseWhenItSpansTheActualCut() {
+        var motor = new BlockPos(2, -30, 0);
+        var pair = PortalLiftPathTest.link(gate(0, -59.5, 5, 1), gate(23, -49.5, 6, -1));
+        var route = PortalLiftRoute.find(List.of(pair), Level.OVERWORLD, motor).orElseThrow();
+        assertNull(route.otherBeltShaft(29.5));
+        assertNull(route.otherBeltShaft(30.5));
+        assertSame(route.shafts().get(1), route.otherBeltShaft(29.51));
+        assertSame(route.shafts().get(1), route.otherBeltShaft(30));
+        assertSame(route.shafts().get(0), route.otherBeltShaft(30.01));
+        for (int f = 0; f < 100; f++) {
+            int supplemental = 0;
+            for (int i = 0; i < 40; i++) {
+                double d = i + f / 100.0;
+                var other = route.otherBeltShaft(d);
+                if (other == null) continue;
+                assertNotSame(route.segment(d), other);
+                supplemental++;
+            }
+            assertEquals(f == 50 ? 0 : 1, supplemental);
+        }
+    }
+
+    @Test
+    void beltProjectionNeverCrossesClientWorlds() {
+        var pair = PortalLink.of(UUID.randomUUID(), gate(0, -59.5, 5, 1), gate(23, -49.5, 6, -1),
+                Level.OVERWORLD, Level.NETHER);
+        var route = PortalLiftRoute.find(List.of(pair), Level.OVERWORLD, new BlockPos(2, -30, 0)).orElseThrow();
+        assertNull(route.otherBeltShaft(29.75));
+        assertNull(route.otherBeltShaft(30.25));
+    }
+
+    @Test
+    void localBeltRecyclerDoesNotMirrorBetweenTwoShaftsOfAForeignLevel() {
+        var first = PortalLink.of(UUID.randomUUID(), gate(0, -59.5, 5, 1), gate(23, -49.5, 6, -1),
+                Level.OVERWORLD, Level.NETHER);
+        var second = PortalLink.of(UUID.randomUUID(), gate(18, -59.5, 6, 1), gate(63, 55.5, -3, -1),
+                Level.NETHER, Level.NETHER);
+        var route = PortalLiftRoute.find(List.of(first, second), Level.OVERWORLD,
+                new BlockPos(2, -30, 0)).orElseThrow();
+        assertEquals(2, route.hops().size());
+        assertEquals(39.5, route.hops().getLast().ropeCut());
+        assertNull(route.otherBeltShaft(39.75));
+        assertNull(route.otherBeltShaft(40.25));
+    }
+
     private static PortalEndpoint gate(int x, double y, int z, int sign) {
         return PortalEndpoint.world(new Vector3d(x, y, z), new Vector3d(sign, 0, 0),
                 new Vector3d(0, 0, -1), 5, 5);

@@ -15,20 +15,35 @@ import net.minecraft.world.level.Level;
  * {@link RemoteChunkData} 实例替换旧的，所以"同一个实例"就等价于"数据没变"。
  * 用全局 revision 会过度失效——流式推送期间每来一个区块都会把所有缓存重建一遍。
  *
- * <p><b>每帧只烘焙一个区块</b>：一个区块的烘焙要跑上千次方块模型求值，一次做完会掉帧。
+ * <p><b>整帧共享烘焙预算</b>：一个区块的烘焙要跑上千次方块模型求值，一次做完会掉帧。
  * 调用方按"距门心由近及远"喂进来，所以核心视野先成型，边缘在随后几十帧补齐。
  */
 final class RemoteMeshCache {
 
-    private record Entry(RemoteChunkData source, RemoteChunkMesh mesh) {
+    // Two exits can occupy one column at different heights. Their baked ranges are not interchangeable.
+    private record Window(long column, int minY, int maxY) {}
+
+    private static final class Entry {
+        final RemoteChunkData source;
+        final long builtTick;
+        final RemoteChunkMesh mesh;
+        long lastUsed = frame;
+
+        Entry(RemoteChunkData source, long builtTick, RemoteChunkMesh mesh) {
+            this.source = source;
+            this.builtTick = builtTick;
+            this.mesh = mesh;
+        }
+
+        RemoteChunkMesh use() {
+            lastUsed = frame;
+            return mesh;
+        }
     }
 
-    /** 本地区块的烘焙结果：方块会被改，靠刷新间隔而不是身份来失效。 */
-    private record LocalEntry(long builtTick, RemoteChunkMesh mesh) {
-    }
-
-    private static final Map<ResourceKey<Level>, Map<Long, Entry>> CACHE = new ConcurrentHashMap<>();
-    private static final Map<ResourceKey<Level>, Map<Long, LocalEntry>> LOCAL_CACHE = new ConcurrentHashMap<>();
+    private static final Map<ResourceKey<Level>, Map<Window, Entry>> CACHE = new ConcurrentHashMap<>();
+    private static final Map<ResourceKey<Level>, Map<Window, Entry>> LOCAL_CACHE = new ConcurrentHashMap<>();
+    private static long frame;
 
     /**
      * 本地区块网格的刷新间隔（tick）。
@@ -61,6 +76,23 @@ final class RemoteMeshCache {
 
     static void beginFrame() {
         bakedThisFrame = 0;
+        // Never prune one portal using a sibling's frustum. Retain recently used windows across
+        // rapid turns, then drop them even if no other portal in that dimension was drawn.
+        if ((++frame & 15) == 0) {
+            expire(CACHE);
+            expire(LOCAL_CACHE);
+        }
+    }
+
+    private static void expire(Map<ResourceKey<Level>, Map<Window, Entry>> cache) {
+        cache.values().removeIf(entries -> {
+            entries.values().removeIf(entry -> {
+                if (frame - entry.lastUsed <= 16) return false;
+                entry.mesh.release();
+                return true;
+            });
+            return entries.isEmpty();
+        });
     }
 
     static int bakedThisFrame() {
@@ -75,18 +107,19 @@ final class RemoteMeshCache {
     static RemoteChunkMesh meshFor(ResourceKey<Level> dimension, RemoteChunkData chunk, RemoteBlockView view,
                                    int minY, int maxY, BlockRenderDispatcher dispatcher,
                                    double anchorX, double anchorY, double anchorZ) {
-        Map<Long, Entry> entries = CACHE.computeIfAbsent(dimension, ignored -> new ConcurrentHashMap<>());
-        long key = key(chunk.chunkX(), chunk.chunkZ());
+        Map<Window, Entry> entries = CACHE.computeIfAbsent(dimension, ignored -> new ConcurrentHashMap<>());
+        var key = new Window(key(chunk.chunkX(), chunk.chunkZ()), minY, maxY);
         Entry existing = entries.get(key);
-        if (existing != null && existing.source() == chunk) {
-            return existing.mesh();
+        if (existing != null && existing.source == chunk) {
+            return existing.use();
         }
         if (bakedThisFrame >= MAX_BAKES_PER_FRAME) {
             return null;
         }
         RemoteChunkMesh mesh = RemoteChunkMesh.bake(chunk, view, minY, maxY, dispatcher,
                 anchorX, anchorY, anchorZ);
-        entries.put(key, new Entry(chunk, mesh));
+        if (existing != null) existing.mesh.release();
+        entries.put(key, new Entry(chunk, 0, mesh));
         bakedThisFrame++;
         return mesh;
     }
@@ -100,40 +133,40 @@ final class RemoteMeshCache {
     static RemoteChunkMesh localMeshFor(ResourceKey<Level> dimension, int chunkX, int chunkZ, RemoteBlockView view,
                                         int minY, int maxY, BlockRenderDispatcher dispatcher,
                                         double anchorX, double anchorY, double anchorZ, long tick) {
-        Map<Long, LocalEntry> entries = LOCAL_CACHE.computeIfAbsent(dimension,
+        Map<Window, Entry> entries = LOCAL_CACHE.computeIfAbsent(dimension,
                 ignored -> new ConcurrentHashMap<>());
-        long key = key(chunkX, chunkZ);
-        LocalEntry existing = entries.get(key);
-        if (existing != null && tick - existing.builtTick() < LOCAL_REFRESH_TICKS) {
-            return existing.mesh();
+        var key = new Window(key(chunkX, chunkZ), minY, maxY);
+        Entry existing = entries.get(key);
+        if (existing != null && tick >= existing.builtTick && tick - existing.builtTick < LOCAL_REFRESH_TICKS) {
+            return existing.use();
         }
         if (bakedThisFrame >= MAX_BAKES_PER_FRAME) {
             return null;
         }
         RemoteChunkMesh mesh = RemoteChunkMesh.bakeLocal(chunkX, chunkZ, view, minY, maxY, dispatcher,
                 anchorX, anchorY, anchorZ);
-        entries.put(key, new LocalEntry(tick, mesh));
+        if (existing != null) existing.mesh.release();
+        entries.put(key, new Entry(null, tick, mesh));
         bakedThisFrame++;
         return mesh;
     }
 
     /** 丢掉已经不在远端缓存里的区块（卸载后不再占内存）。 */
     static void prune(ResourceKey<Level> dimension, Set<Long> liveChunkKeys) {
-        Map<Long, Entry> entries = CACHE.get(dimension);
-        if (entries == null) {
-            return;
-        }
-        entries.keySet().retainAll(liveChunkKeys);
-        if (entries.isEmpty()) {
-            CACHE.remove(dimension);
-        }
-        Map<Long, LocalEntry> localEntries = LOCAL_CACHE.get(dimension);
-        if (localEntries != null) {
-            localEntries.keySet().retainAll(liveChunkKeys);
-            if (localEntries.isEmpty()) {
-                LOCAL_CACHE.remove(dimension);
-            }
-        }
+        prune(CACHE, dimension, liveChunkKeys);
+        prune(LOCAL_CACHE, dimension, liveChunkKeys);
+    }
+
+    private static void prune(Map<ResourceKey<Level>, Map<Window, Entry>> cache, ResourceKey<Level> dimension,
+                              Set<Long> liveChunkKeys) {
+        var entries = cache.get(dimension);
+        if (entries == null) return;
+        entries.entrySet().removeIf(entry -> {
+            if (liveChunkKeys.contains(entry.getKey().column())) return false;
+            entry.getValue().mesh.release();
+            return true;
+        });
+        if (entries.isEmpty()) cache.remove(dimension, entries);
     }
 
     static Set<Long> keysOf(Iterable<RemoteChunkData> chunks) {
@@ -146,7 +179,7 @@ final class RemoteMeshCache {
 
     static int size() {
         int total = 0;
-        for (Map<Long, Entry> entries : CACHE.values()) {
+        for (Map<Window, Entry> entries : CACHE.values()) {
             total += entries.size();
         }
         return total;
@@ -154,25 +187,29 @@ final class RemoteMeshCache {
 
     /** Pin already baked exit meshes before retarget/unload or another portal prunes the live cache. */
     static Map<Long, RemoteChunkMesh> snapshotNear(ResourceKey<Level> dimension, int centerX, int centerZ,
-                                                   int radius, long tick) {
+                                                   int centerY, int radius, long tick) {
         Map<Long, RemoteChunkMesh> snapshot = new java.util.LinkedHashMap<>();
-        Map<Long, Entry> streamed = CACHE.getOrDefault(dimension, Map.of());
-        Map<Long, LocalEntry> local = LOCAL_CACHE.getOrDefault(dimension, Map.of());
-        for (int dx = -radius; dx <= radius; dx++) {
-            for (int dz = -radius; dz <= radius; dz++) {
-                long key = key(centerX + dx, centerZ + dz);
-                Entry remote = streamed.get(key);
-                LocalEntry nearby = local.get(key);
-                RemoteChunkMesh mesh = remote != null ? remote.mesh()
-                        : nearby != null && tick >= nearby.builtTick() && tick - nearby.builtTick() < LOCAL_REFRESH_TICKS
-                        ? nearby.mesh() : null;
-                if (mesh != null && !mesh.isEmpty()) snapshot.put(key, mesh);
-            }
-        }
+        addNearby(snapshot, CACHE.get(dimension), centerX, centerZ, centerY, radius, tick);
+        addNearby(snapshot, LOCAL_CACHE.get(dimension), centerX, centerZ, centerY, radius, tick);
         return Map.copyOf(snapshot);
     }
 
+    private static void addNearby(Map<Long, RemoteChunkMesh> snapshot, Map<Window, Entry> entries,
+                                  int cx, int cz, int y, int radius, long tick) {
+        if (entries == null) return;
+        entries.forEach((window, entry) -> {
+            long column = window.column();
+            if (Math.abs((int) (column >> 32) - cx) > radius || Math.abs((int) column - cz) > radius
+                    || y < window.minY() || y >= window.maxY() || entry.mesh.isEmpty()) return;
+            if (entry.source == null && (tick < entry.builtTick || tick - entry.builtTick >= LOCAL_REFRESH_TICKS)) return;
+            snapshot.putIfAbsent(column, entry.mesh);
+        });
+    }
+
     static void clear() {
+        frame = 0;
+        CACHE.values().forEach(entries -> entries.values().forEach(entry -> entry.mesh.release()));
+        LOCAL_CACHE.values().forEach(entries -> entries.values().forEach(entry -> entry.mesh.release()));
         CACHE.clear();
         LOCAL_CACHE.clear();
         bakedThisFrame = 0;

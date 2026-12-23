@@ -1,5 +1,12 @@
 package com.aeroportal.client;
 
+import com.aeroportal.portal.FrameSpace;
+import com.aeroportal.portal.PortalEndpoint;
+import com.aeroportal.portal.PortalGeometry;
+import java.util.UUID;
+import org.joml.Vector3d;
+import org.joml.Vector3fc;
+
 /**
  * Short visibility grace after a predicted same-level crossing. The old graph is
  * temporarily bypassed, never kept indefinitely when ticks stall or worlds change.
@@ -45,11 +52,40 @@ public final class PortalVisibilityGrace {
     private Object world;
     private long startedTick;
     private long startedNanos;
+    private MovingExit movingExit;
+
+    /**
+     * The confirmed side comes from the physical sweep. Sable's interpolated deck may still
+     * place the exit in front of the eye. In that narrow interval the bidirectional aperture
+     * would composite the source over the entire destination, even though the terrain is ready.
+     */
+    record MovingExit(UUID pair, PortalEndpoint endpoint, double sign) {
+        boolean occludes(UUID candidatePair, PortalEndpoint candidate, PortalGeometry rendered,
+                         Vector3d eye, Vector3fc look) {
+            if (!pair.equals(candidatePair) || !endpoint.equals(candidate)) return false;
+            var local = rendered.toLocal(eye);
+            if (sign * local.z >= 0 || !rendered.containsLocal(local.x, local.y)) return false;
+            return sign * rendered.normal().dot(look.x(), look.y(), look.z()) > 0;
+        }
+    }
 
     public void begin(Object world, long gameTime, long nanoTime) {
         this.world = world;
         this.startedTick = gameTime;
         this.startedNanos = nanoTime;
+        clearExit();
+    }
+
+    void recordExit(UUID pair, PortalEndpoint endpoint, double sign) {
+        movingExit = endpoint.space() instanceof FrameSpace.SubLevel ? new MovingExit(pair, endpoint, sign) : null;
+    }
+
+    MovingExit movingExit(Object level, long gameTime, long nanoTime) {
+        return movingExit != null && isActive(level, gameTime, nanoTime) ? movingExit : null;
+    }
+
+    void clearExit() {
+        movingExit = null;
     }
 
     public boolean isActive(Object world, long gameTime, long nanoTime) {
@@ -65,5 +101,6 @@ public final class PortalVisibilityGrace {
 
     public void reset() {
         world = null;
+        clearExit();
     }
 }

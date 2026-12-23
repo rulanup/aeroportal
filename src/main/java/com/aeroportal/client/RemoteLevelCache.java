@@ -31,6 +31,11 @@ public final class RemoteLevelCache {
     private RemoteLevelCache() {
     }
 
+    static void clear() {
+        LEVELS.clear();
+        lastResult = "none";
+    }
+
     /** 为一个维度尝试构造远端 ClientLevel；失败时返回 null 并记录原因。 */
     public static ClientLevel getOrCreate(Minecraft minecraft, String dimensionId) {
         ClientLevel existing = LEVELS.get(dimensionId);

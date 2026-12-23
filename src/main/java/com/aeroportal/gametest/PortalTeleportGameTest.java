@@ -99,6 +99,9 @@ public class PortalTeleportGameTest {
      */
     private static final TicketType<ChunkPos> GAMETEST_ENTITY_TICKING =
             TicketType.create("aeroportal_gametest_entity_ticking", Comparator.comparingLong(ChunkPos::toLong));
+    // Only the 120-tick mixedOrientationLoop fixture. Expire even if an assertion aborts it.
+    private static final TicketType<ChunkPos> FLOOR_RETURN =
+            TicketType.create("aeroportal_gametest_floor_return", Comparator.comparingLong(ChunkPos::toLong), 160);
 
     /**
      * 下界落点固定用近原点坐标，<b>绝不能</b>从 GameTest 结构坐标推导。
@@ -181,6 +184,10 @@ public class PortalTeleportGameTest {
         }
         level.getChunk(BlockPos.containing(wall.x,wall.y,wall.z));
         level.getChunk(BlockPos.containing(floor.x,floor.y,floor.z));
+        // The centre of the aperture can be in the next chunk on BOTH axes. Loading
+        // the corner does not give the falling item an entity-ticking destination.
+        ChunkPos landing = new ChunkPos(BlockPos.containing(floor.x + 1, floor.y + 1, floor.z + 1));
+        level.getChunkSource().addRegionTicket(FLOOR_RETURN, landing, 2, landing);
 
         ItemEntity item=helper.spawnItem(Items.STONE,.5f,.5f,.5f);
         item.setPos(wall.x+1.0,wall.y+1.0,wall.z-0.5);
@@ -202,6 +209,7 @@ public class PortalTeleportGameTest {
                     helper.assertTrue(level.noCollision(item,item.getBoundingBox()),
                             "second exit left the entity embedded in blocks: "+item.position());
                     links.remove(link.id());
+                    level.getChunkSource().removeRegionTicket(FLOOR_RETURN, landing, 2, landing);
                     phase[0]=2;
                     helper.succeed();
                 } else if(item.getY()<floor.y-0.3) {

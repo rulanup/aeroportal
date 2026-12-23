@@ -7,13 +7,17 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.gametest.framework.GameTest;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.TicketType;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.monster.Zombie;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.gametest.GameTestHolder;
 import org.joml.Vector3d;
+
+import java.util.Comparator;
 
 /**
  * 活体实体（LivingEntity）过门的覆盖。
@@ -44,6 +48,10 @@ public class LivingEntityTeleportGameTest {
 
     /** 穿门速度：沿 -Z（门的法向反方向）。 */
     private static final double CROSSING_SPEED = 0.5;
+
+    // Only the living4 fixture owns these tickets. Errors and timeouts also release them by expiry.
+    private static final TicketType<ChunkPos> RETURN_PATH = TicketType.create(
+            "aeroportal_gametest_return_path", Comparator.comparingLong(ChunkPos::toLong), 900);
 
     @GameTest(template = "portal_platform", timeoutTicks = 200, batch = "living1")
     public static void testLivingEntityCrossesAndKeepsRelativeVelocity(GameTestHelper helper) {
@@ -245,6 +253,12 @@ public class LivingEntityTeleportGameTest {
         }
         final int cooldownTicks = configuredCooldown;
 
+        // B and the walk out to z - 1.5 can fall outside the 5x5 template. At a chunk
+        // boundary the zombie then stops ticking even though the test clock advances.
+        BlockPos exit = bBase.east();
+        var returnChunks = ChunkPos.rangeClosed(new ChunkPos(exit.north(2)), new ChunkPos(exit)).toList();
+        returnChunks.forEach(pos -> level.getChunkSource().addRegionTicket(RETURN_PATH, pos, 2, pos));
+
         Zombie zombie = helper.spawnWithNoFreeWill(EntityType.ZOMBIE, 1, 1, 1);
         zombie.setPos(aOrigin.x + 1.0, aOrigin.y + 1.0, aOrigin.z + 0.4);
         zombie.setNoGravity(true);
@@ -305,13 +319,6 @@ public class LivingEntityTeleportGameTest {
                     } else if (!zombie.isRemoved()) {
                         zombie.setDeltaMovement(0, 0, CROSSING_SPEED);
                     }
-                    // 窗口从 180 抬到 360：这是**共享服务器负载**问题，不是逻辑问题——
-                    // 其它结构的实体/方块 churn 会拖慢 server tick，僵尸寻路节拍随之变稀，
-                    // 180 tick 内走不完 A→B→A 两个来回。判据（必须真的从 B 回到 A、且不来回震荡）不变。
-                    // 窗口 180 → 360 → 720：**纯负载问题**，不是逻辑问题。
-                    // 本地跑得动，但 CI 的 Game tests with Sable 步骤在共享 runner 上要跑 132 个结构，
-                    // server tick 被实体/方块 churn 拖慢，僵尸寻路节拍随之变稀。
-                    // 判据（必须真的从 B 回到 A、且不来回震荡）完全不变，只是给足时间。
                     helper.assertTrue(now < 720, "720 tick 内未通过反向门 B -> A 返回: " + zombie.position());
                 }
                 default -> {
@@ -319,6 +326,7 @@ public class LivingEntityTeleportGameTest {
                     helper.assertTrue(zombie.getX() < midX,
                             "返回 A 侧后发生二次回弹到 B: " + zombie.position());
                     if (now >= returnedATick[0] + 5) {
+                        returnChunks.forEach(pos -> level.getChunkSource().removeRegionTicket(RETURN_PATH, pos, 2, pos));
                         helper.succeed();
                     }
                 }

@@ -20,6 +20,7 @@ import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 public final class CreateMixinPlugin implements IMixinConfigPlugin {
 
     private static boolean createPresent;
+    private boolean liftCamera;
 
     /** 供 {@code CreateBridge} 之外的地方判断（目前只有日志用）。 */
     static boolean createPresent() {
@@ -52,7 +53,23 @@ public final class CreateMixinPlugin implements IMixinConfigPlugin {
         if (createPresent) {
             CreateCompat.install(new CreateBridge());
             LOG.info("[aeroportal] Create kinetic bridge active");
+            if (net.neoforged.fml.loading.FMLLoader.getDist() == net.neoforged.api.distmarker.Dist.CLIENT) {
+                String create = loadedVersion("create");
+                String flywheel = loadedVersion("flywheel");
+                liftCamera = "6.0.10".equals(create) && "1.0.6".equals(flywheel);
+                if (!liftCamera) {
+                    LOG.warn("Untested Create {} / Flywheel {}. Leaving the lift camera unchanged.",
+                            create, flywheel);
+                }
+            }
         }
+    }
+
+    private static String loadedVersion(String id) {
+        var mods = net.neoforged.fml.loading.FMLLoader.getLoadingModList();
+        if (mods == null) return "unknown";
+        return mods.getMods().stream().filter(m -> id.equals(m.getModId()))
+                .map(m -> m.getVersion().toString()).findFirst().orElse("unknown");
     }
 
     @Override
@@ -62,6 +79,9 @@ public final class CreateMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
+        if (mixinClassName.endsWith(".LiftCameraMixin") || mixinClassName.endsWith(".LiftProjectionMixin")) {
+            return liftCamera;
+        }
         return createPresent;
     }
 

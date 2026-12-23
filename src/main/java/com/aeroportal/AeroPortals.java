@@ -28,6 +28,7 @@ public class AeroPortals {
     public static final Logger LOGGER = LogUtils.getLogger();
 
     private static PortalLinkManager links;
+    private PortalTeleportService teleports;
 
     public AeroPortals(IEventBus modEventBus, ModContainer modContainer) {
         modContainer.registerConfig(ModConfig.Type.COMMON, AeroPortalsConfig.SPEC);
@@ -43,8 +44,9 @@ public class AeroPortals {
     public void onServerStarted(ServerStartedEvent event) {
         CreateCompat.onServerStarted();
         links = new PortalLinkManager(event.getServer(), new WorldFrameProvider());
-        NeoForge.EVENT_BUS.register(new PortalTeleportService(links,
-                new TeleportCooldown(AeroPortalsConfig.TELEPORT_COOLDOWN_TICKS.get())));
+        teleports = new PortalTeleportService(links,
+                new TeleportCooldown(AeroPortalsConfig.TELEPORT_COOLDOWN_TICKS.get()));
+        NeoForge.EVENT_BUS.register(teleports);
         LOGGER.info("{} loaded {} portal link(s)", MODID, links.all().size());
         if (com.aeroportal.compat.IpCompat.pipelineDelegated()) {
             // IP 托管：不再做任何门实体对账。门由 IP 自己的机制创建与销毁，
@@ -285,6 +287,19 @@ public class AeroPortals {
         com.aeroportal.server.CrossPortalDiggingService.reset();
         com.aeroportal.server.CrossPortalContainerSession.reset();
         com.aeroportal.server.CrossPortalSoundForwarder.reset();
+    }
+
+    // Wait until ServerStoppingEvent has run the ticket/stream cleanup on the old service.
+    // Leaving it subscribed makes every later integrated world drain *and reset* the same queue.
+    @SubscribeEvent
+    public void onServerStopped(net.neoforged.neoforge.event.server.ServerStoppedEvent event) {
+        if (teleports != null) {
+            NeoForge.EVENT_BUS.unregister(teleports);
+            teleports.detach();
+            teleports = null;
+        }
+        links = null;
+        com.aeroportal.compat.SableCompat.releaseWorlds(false);
     }
 
     @SubscribeEvent

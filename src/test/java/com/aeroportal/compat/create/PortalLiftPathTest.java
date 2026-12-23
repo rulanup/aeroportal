@@ -27,6 +27,93 @@ class PortalLiftPathTest {
     }
 
     @Test
+    void followingCameraCrossesBeforeTheStandingPassengerAndKeepsTheShaftRotation() {
+        var route = PortalLiftRoute.find(List.of(PAIR), Level.OVERWORLD, MOTOR).orElseThrow();
+        var view = PortalLiftCamera.map(route, 50, new Vec3(102, 118, 202),
+                new Vec3(101.5, 120.2, 203.5), new Vec3(98.75, 123, 203.5));
+        assertNotNull(view);
+        assertEquals(PAIR.pairId(), view.pair());
+        assertTrue(view.looksThrough(PAIR));
+        var reverse = PortalLink.of(UUID.randomUUID(), PAIR.pairId(), B, A, Level.OVERWORLD, Level.OVERWORLD);
+        assertFalse(view.looksThrough(reverse));
+        assertFalse(view.looksThrough(link(A, B)));
+        assertTrue(view.above());
+        assertEquals(120.5, view.plane());
+        assertEquals(73.0, view.position().y, 1.e-8);
+        var look = view.rotation().transform(new org.joml.Vector3f(0, 0, 1));
+        assertEquals(1, look.x, 1.e-6);
+        assertTrue(view.protrudes(119.0, 120.7));
+        assertFalse(view.protrudes(118, 120.5));
+    }
+
+    @Test
+    void eyesCanCrossBeforeTheCarAnchorInBothDirections() {
+        var route = PortalLiftRoute.find(List.of(PAIR), Level.OVERWORLD, MOTOR).orElseThrow();
+        var up = PortalLiftCamera.map(route, 50, new Vec3(102, 119.95, 202),
+                new Vec3(102.5, 122, 202.5), new Vec3(102.5, 125, 202.5));
+        assertNotNull(up);
+        assertEquals(75, up.position().y, 1.e-8);
+        var down = PortalLiftCamera.map(route, 0, new Vec3(2, 70.1, 2),
+                new Vec3(2.5, 72, 2.5), new Vec3(2.5, 69, 2.5));
+        assertNotNull(down);
+        assertEquals(119, down.position().y, 1.e-8);
+        assertFalse(down.looksThrough(PAIR));
+        assertTrue(down.looksThrough(PortalLink.of(UUID.randomUUID(), PAIR.pairId(), B, A,
+                Level.OVERWORLD, Level.OVERWORLD)));
+        assertFalse(down.above());
+        assertTrue(down.protrudes(70.4, 72.1));
+        assertFalse(down.protrudes(70.5, 72.1));
+    }
+
+    @Test
+    void followingCameraRespectsTheFiniteOpeningAndReturnsToOrdinaryView() {
+        var route = PortalLiftRoute.find(List.of(PAIR), Level.OVERWORLD, MOTOR).orElseThrow();
+        var car = new Vec3(102, 117, 202);
+        var focus = new Vec3(100.05, 119.5, 202.5);
+        assertNull(PortalLiftCamera.map(route, 50, car, focus, new Vec3(97, 121.5, 202.5)));
+        assertNull(PortalLiftCamera.map(route, 50, car, focus, new Vec3(101, 120.5, 202.5)));
+        assertNull(PortalLiftCamera.map(route, 50, car, focus, new Vec3(101, 119.8, 202.5)));
+        assertNull(PortalLiftCamera.map(route, 0, new Vec3(2, 71, 2), new Vec3(2, 73, 2), new Vec3(2, 76, 2)));
+    }
+
+    @Test
+    void firstPersonEyeAndFocusCanCoincideAndDoNotDivideByZero() {
+        var route = PortalLiftRoute.find(List.of(PAIR), Level.OVERWORLD, MOTOR).orElseThrow();
+        var car = new Vec3(102, 118.1, 202);
+        var eye = new Vec3(101.5, 120.725, 203.5);
+        var v = PortalLiftCamera.map(route, 50, car, eye, eye);
+        assertNotNull(v);
+        assertEquals(70.725, v.position().y, 1.e-9);
+        assertTrue(v.rotation().isFinite());
+        var below = new Vec3(101.5, 120.32, 203.5);
+        assertNull(PortalLiftCamera.map(route, 50, car, below, below));
+    }
+
+    @Test
+    void noProjectionForAnUnrelatedOrCrossDimensionCar() {
+        var route = PortalLiftRoute.find(List.of(PAIR), Level.OVERWORLD, MOTOR).orElseThrow();
+        var cross = PortalLink.of(UUID.randomUUID(), A, B, Level.OVERWORLD, Level.NETHER);
+        var across = PortalLiftRoute.find(List.of(cross), Level.OVERWORLD, MOTOR).orElseThrow();
+        var player = new Vec3(102.5, 120.3, 202.5);
+        var eye = new Vec3(102.5, 123, 202.5);
+        assertNull(PortalLiftCamera.map(route, 49, new Vec3(102, 118, 202), player, eye));
+        assertNull(PortalLiftCamera.map(route, 50, new Vec3(103, 118, 202), player, eye));
+        assertNull(PortalLiftCamera.map(across, 50, new Vec3(102, 118, 202), player, eye));
+    }
+
+    @Test
+    void cameraUsesTheUprightReturnTransformWhenBothClickedFacesPointUp() {
+        var opposite = B.resolveOrEmpty(null).orElseThrow().flipped();
+        var other = PortalEndpoint.world(opposite.origin(), opposite.axisW(), opposite.axisH(), 5, 5);
+        var route = PortalLiftRoute.find(List.of(link(A, other)), Level.OVERWORLD, MOTOR).orElseThrow();
+        var v = PortalLiftCamera.map(route, 50, new Vec3(102, 118, 202),
+                new Vec3(102, 120, 202), new Vec3(102, 122, 202));
+        assertNotNull(v);
+        assertEquals(72, v.position().y, 1.e-8);
+        assertEquals(1, v.rotation().transform(new org.joml.Vector3f(0, 1, 0)).y, 1.e-6);
+    }
+
+    @Test
     void continuousOffsetUsesTheExitBelowTheCutAndReturnsToTheSource() {
         var path = PortalLiftPath.find(List.of(PAIR), Level.OVERWORLD, MOTOR).orElseThrow();
         assertEquals(new Vec3(2, 70.25, 2), path.anchor(8.75));

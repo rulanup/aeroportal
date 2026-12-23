@@ -23,6 +23,7 @@ import com.aeroportal.net.PortalDimensionStatePayload;
 import com.aeroportal.net.PortalTerrainPayload;
 import com.aeroportal.client.RemoteTerrainCache;
 import com.aeroportal.net.PortalLinkSyncPayload;
+import com.aeroportal.net.PortalPosePayload;
 import com.aeroportal.net.PortalRemovalPayload;
 import com.aeroportal.client.PortalRemovalCleanup;
 import com.aeroportal.net.PortalPredictTeleportPayload;
@@ -119,6 +120,9 @@ public final class AeroPortalsNetwork {
         registrar.playToClient(AnchorPulsePayload.TYPE, AnchorPulsePayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(
                         () -> com.aeroportal.client.anchor.AnchorAnimations.accept(payload)));
+        registrar.playToClient(PortalPosePayload.TYPE, PortalPosePayload.STREAM_CODEC,
+                (payload, context) -> context.enqueueWork(
+                        () -> com.aeroportal.client.ClientPortalTeleportPrediction.onPortalPoses(payload)));
         registrar.playToClient(PortalLinkSyncPayload.TYPE, PortalLinkSyncPayload.STREAM_CODEC,
                 (payload, context) -> context.enqueueWork(
                         () -> ClientPortalCache.setSynced(payload.links())));

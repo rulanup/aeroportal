@@ -76,6 +76,12 @@ public final class ClientPortalCache {
         return SYNCED.size();
     }
 
+    /** Disconnect only. Dimension changes on the same connection keep the authoritative links. */
+    static void disconnect() {
+        SYNCED.clear();
+        LOCAL.clear();
+    }
+
     public static void addLocal(PortalLink link) {
         LOCAL.add(link);
         ClientPortalApertureClip.refreshCurrentLevel();

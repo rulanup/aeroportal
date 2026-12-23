@@ -126,7 +126,7 @@ public final class SableCompat {
      * <p>为什么记"代次"而不是调用方的 tick：两侧的 tick 计数器不同源（见类注释），
      * 混用会让一侧的条目被另一侧误判过期。
      */
-    private record Indexed(SubLevelAccess access, long generation) {
+    private record Indexed(SubLevelAccess access, long generation, Side owner) {
     }
 
     /**
@@ -473,9 +473,13 @@ public final class SableCompat {
                 PINNED.remove(entry.getKey());
                 continue;
             }
-            CACHE.put(entry.getKey(), new Indexed(pinned.access(), generation));
             Level level = pinned.level().get();
-            if (level != null && !level.isClientSide()) {
+            if (level == null) {
+                PINNED.remove(entry.getKey(), pinned);
+                continue;
+            }
+            CACHE.put(entry.getKey(), new Indexed(pinned.access(), generation, sideOf(level)));
+            if (!level.isClientSide()) {
                 SERVER_ACCESS.put(entry.getKey(), new ServerAccess(pinned.access(), pinned.level()));
             }
         }
@@ -509,7 +513,7 @@ public final class SableCompat {
         if (id == null) {
             return false;
         }
-        CACHE.put(id, new Indexed(access, generation));
+        CACHE.put(id, new Indexed(access, generation, side));
         // 服务端单独记一份：直供速度查询需要「服务端的 access + 能 cast 成 ServerLevel 的 Level」，
         // 而 CACHE 是两侧共用、会被客户端扫描覆盖的（见 SERVER_ACCESS 的注释）。
         if (level != null && !level.isClientSide()) {
@@ -861,7 +865,7 @@ public final class SableCompat {
         if (id == null) {
             return;
         }
-        CACHE.put(id, new Indexed(access, GENERATION.incrementAndGet()));
+        CACHE.put(id, new Indexed(access, GENERATION.incrementAndGet(), sideOf(level)));
         if (level != null && !level.isClientSide()) {
             SERVER_ACCESS.put(id, new ServerAccess(access, new WeakReference<>(level)));
         }
@@ -1109,6 +1113,22 @@ public final class SableCompat {
         } catch (Throwable t) {
             return "sable=present (describe failed: " + t.getClass().getSimpleName() + ")";
         }
+    }
+
+    /** The integrated server and client share this class, but release their indexes independently. */
+    public static void releaseWorlds(boolean clientSide) {
+        Side side = clientSide ? CLIENT : SERVER;
+        CACHE.values().removeIf(index -> index.owner() == side);
+        PINNED.values().removeIf(pin -> {
+            Level level = pin.level().get();
+            return level == null || level.isClientSide() == clientSide;
+        });
+        if (!clientSide) SERVER_ACCESS.clear();
+        side.policy().reset();
+        side.ranges().clear();
+        side.velocity().clear();
+        MISS_HINTS.clear();
+        missPending = false;
     }
 
     private static Side sideOf(Level level) {

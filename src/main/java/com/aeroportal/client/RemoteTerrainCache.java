@@ -28,4 +28,8 @@ public final class RemoteTerrainCache {
     public static int size() {
         return TERRAIN.size();
     }
+
+    static void clear() {
+        TERRAIN.clear();
+    }
 }

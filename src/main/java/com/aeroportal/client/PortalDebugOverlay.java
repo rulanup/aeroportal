@@ -1,83 +1,44 @@
 package com.aeroportal.client;
 
 import com.aeroportal.compat.SableCompat;
+import com.aeroportal.compat.sodium.SodiumCompat;
+import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.components.DebugScreenOverlay;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
-import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
-import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
+import net.neoforged.neoforge.client.event.CustomizeGuiOverlayEvent;
 
-/**
- * F3 调试叠加层：把传送门渲染管线的运行时计数直接画在左上角，省掉「看日志猜帧数」。
- *
- * <p>第 6 行是速度来源计数（{@code SableCompat.describe()} 里的 direct/fallback），
- * 用来回答"装了 Sable 却一直走降级"这个在游戏里完全不可见的问题。
- *
- * <p>为什么挂 {@code RenderGuiLayerEvent.Post} 而不是 {@code CustomizeGuiOverlayEvent.DebugText}：
- * 后者在 {@code DebugScreenOverlay#render} 里、原版文本之前派发（NeoForge 21.1.249 的补丁源码可见），
- * 在那里画出来的东西会被原版从 (2, 2) 起的 9px 行高背景条连同白字盖掉，等于看不见。
- * 前者是逐层派发的，挑中 {@link VanillaGuiLayers#DEBUG_OVERLAY} 这一层的 Post，
- * 时刻正好是「原版调试文本已经画完」，画出来才压在它上面；同时每帧只命中一次，
- * 不像 RenderGuiLayerEvent 不分层那样一帧被几十个层各调一次、把同样的文本叠几十遍。
- *
- * <p>为什么门控用 {@code DebugScreenOverlay#showDebugScreen()} 而不是 {@code Options#renderDebug}：
- * 1.21.1 里 renderDebug 是 {@code DebugScreenOverlay} 的私有字段，Options 上没有这个字段，
- * 写 options.renderDebug 根本编译不过；showDebugScreen() 是 public 的，且正是 F3 开关的真实状态
- * （F3 与 reducedDebugInfo 都会反映在里面），所以直接用它。
- */
+/** Supply F3 lines before layout so vanilla and Sodium retain their own rows. */
 @EventBusSubscriber(modid = "aeroportal", value = Dist.CLIENT)
 public final class PortalDebugOverlay {
-
-    /** 统一亮绿：门框描边是青/红、原版调试文本是白色，用绿色一眼能分出哪些行是本 mod 的。 */
-    private static final int TEXT_COLOR = 0xFF00FF00;
-    private static final int LEFT = 4;
-    private static final int TOP = 4;
-    private static final int LINE_HEIGHT = 10;
-
-    /**
-     * 7 行：前 5 行是渲染管线计数，第 6 行是 Sable 速度来源计数，
-     * 第 7 行是虚拟相机姿态（含 roll 是否真的写进了 Camera）。
-     *
-     * <p>速度那一行单独占一行、而不是挤进已有行里：它回答的是另一个问题
-     * （「速度是怎么取到的」而不是「画了几扇门」），混在一起之后任何一次取值都要重读整行。
-     *
-     * <p>相机姿态那一行同理：斜门是否带 roll、反射通道是否生效，是「门内画面歪不歪」的
-     * 第一现场证据；混在 scissor 行里之后，验收时就得逐字比对一串数字。
-     */
-    private static final int LINE_COUNT = 7;
     private static final String NONE = "none";
+    private static final String[] LINES = new String[7];
 
-    /** 渲染线程专用，预先分配好避免每帧 new 一个数组（HUD 路径上能省则省）。 */
-    private static final String[] LINES = new String[LINE_COUNT];
-
-    private PortalDebugOverlay() {
-    }
+    private PortalDebugOverlay() {}
 
     @SubscribeEvent
-    public static void onRenderGuiLayer(RenderGuiLayerEvent.Post event) {
-        if (!VanillaGuiLayers.DEBUG_OVERLAY.equals(event.getName())) {
-            return;
-        }
-        Minecraft minecraft = Minecraft.getInstance();
-        DebugScreenOverlay debugOverlay = minecraft.getDebugOverlay();
-        // 这一层的 lambda 自己会在 F3 关闭时什么都不画，但 Post 事件照样派发，所以门控必须放在这里
-        if (debugOverlay == null || !debugOverlay.showDebugScreen()) {
-            return;
-        }
+    public static void onDebugText(CustomizeGuiOverlayEvent.DebugText event) {
         refreshLines();
-        GuiGraphics graphics = event.getGuiGraphics();
-        for (int i = 0; i < LINE_COUNT; i++) {
-            graphics.drawString(minecraft.font, LINES[i], LEFT, TOP + i * LINE_HEIGHT, TEXT_COLOR);
+        var left = event.getLeft();
+        var right = event.getRight();
+        var font = Minecraft.getInstance().font;
+        int width = event.getGuiGraphics().guiWidth() - 8;
+        for (String line : LINES) {
+            int row = left.size();
+            String opposite = row < right.size() ? right.get(row) : null;
+            int occupied = opposite == null ? 0 : font.width(opposite) + 8;
+            int space = width - occupied;
+            // Keep narrow windows readable. The full precision pose is available in the render log.
+            if (space < 60) {
+                left.add("");
+                continue;
+            }
+            left.add(ChatFormatting.GREEN + (font.width(line) <= space ? line
+                    : font.plainSubstrByWidth(line, space - font.width("...")) + "..."));
         }
     }
 
-    /**
-     * 一次性把 6 行都取好：诊断叠加层最怕的就是行与行之间数据对不上，
-     * 所以先在同一个帧里把 volatile 字段读进局部变量，再拼字符串。
-     */
     private static void refreshLines() {
         int synced = ClientPortalCache.syncedCount();
         int cached = ClientPortalCache.links().size();
@@ -88,7 +49,8 @@ public final class PortalDebugOverlay {
         int crossDimFrames = PortalRenderHook.crossDimensionFrames;
         String terrainBox = PortalRenderHook.lastTerrainBox;
 
-        LINES[0] = "synced portals: " + synced;
+        LINES[0] = "AeroPortal " + synced + " synced"
+                + (SodiumCompat.installed() ? (SodiumCompat.supported() ? " / Sodium" : " / unsupported Sodium") : "");
         LINES[1] = "portals this frame: " + thisFrame + " (cached " + cached + ")";
         LINES[2] = "reentrant frames: " + reentrant + " (frames with portals: " + framesWithPortals + ")";
         LINES[3] = "scissor: " + nullSafe(scissor);

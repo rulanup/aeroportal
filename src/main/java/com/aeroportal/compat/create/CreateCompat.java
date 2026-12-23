@@ -35,6 +35,7 @@ public final class CreateCompat {
         void startLifts();
         void stopLifts();
         boolean handlesLift(net.minecraft.world.entity.Entity entity);
+        boolean isTrainCarriage(net.minecraft.world.entity.Entity entity);
 
 
         /** 该格子的跨门对端；没有配对或对端未加载时返回 {@code null}。 */
@@ -65,10 +66,19 @@ public final class CreateCompat {
     }
 
     public static boolean isLiftOrPassenger(net.minecraft.world.entity.Entity entity) {
+        return managedByCreate(entity, false);
+    }
+
+    /** A carriage can have one live entity per dimension. Only Create may move its seat tree. */
+    public static boolean skipPortalSweep(net.minecraft.world.entity.Entity entity) {
+        return managedByCreate(entity, true);
+    }
+
+    private static boolean managedByCreate(net.minecraft.world.entity.Entity entity, boolean includeTrains) {
         Bridge current = bridge;
         if (current == null) return false;
         for (var rider = entity; rider != null; rider = rider.getVehicle()) {
-            if (current.handlesLift(rider)) return true;
+            if ((includeTrains && current.isTrainCarriage(rider)) || current.handlesLift(rider)) return true;
         }
         return false;
     }

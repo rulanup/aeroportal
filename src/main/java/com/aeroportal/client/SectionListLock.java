@@ -29,6 +29,21 @@ public final class SectionListLock {
     private static final boolean[] FORCED_EMPTY = new boolean[PortalSectionProbe.MAX_DEPTH];
     private static final Object LOCK = new Object();
 
+    public static boolean containsColumn(int originX, int originZ, double x, double z) {
+        return x >= originX && x < originX + 16.0 && z >= originZ && z < originZ + 16.0;
+    }
+
+    /** Whether this view already owns a usable result, including a deliberately empty one. */
+    public static <T> boolean reuseCollection(int depth, List<T> target) {
+        if (isForcedEmpty(depth)) {
+            target.clear();
+            return true;
+        }
+        if (snapshotSize(depth) <= 0) return false;
+        restoreSnapshot(true, depth, target);
+        return true;
+    }
+
     private SectionListLock() {
     }
 

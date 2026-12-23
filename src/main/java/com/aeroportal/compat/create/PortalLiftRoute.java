@@ -12,6 +12,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
 
 /** A single rope, measured from the physical pulley even after multiple crossings. */
 public record PortalLiftRoute(List<PortalLiftPath> hops, List<Shaft> shafts) {
@@ -99,6 +100,26 @@ public record PortalLiftRoute(List<PortalLiftPath> hops, List<Shaft> shafts) {
 
     public Shaft segment(double ropeOffset) {
         return shafts.get(index(ropeOffset - 1));
+    }
+
+    /**
+     * A one-block belt model occupies [offset - 1, offset] measured down from the motor.
+     * When it straddles a portal, the ordinary centre assignment only supplies one of the
+     * two clipped views. At an exact segment boundary both neighbours already exist.
+     */
+    @Nullable
+    public Shaft otherBeltShaft(double offset) {
+        int owner = index(offset - 1);
+        if (!shafts.get(owner).dimension().equals(sourceDimension())) return null;
+        if (owner > 0) {
+            var previous = hops.get(owner - 1);
+            if (offset < previous.ropeCut() + 1 && !previous.crossDimension()) return shafts.get(owner - 1);
+        }
+        if (owner < hops.size()) {
+            var next = hops.get(owner);
+            if (offset > next.ropeCut() && !next.crossDimension()) return shafts.get(owner + 1);
+        }
+        return null;
     }
 
     public Vec3 anchor(double offset) {

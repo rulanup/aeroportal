@@ -92,6 +92,10 @@ public final class ClientPortalTeleportPrediction {
     private record FrameKey(UUID linkId, boolean sideA) {
     }
 
+    public static void onPortalPoses(com.aeroportal.net.PortalPosePayload payload) {
+        ClientPortalPredictionV3.acceptPoses(payload);
+    }
+
     private ClientPortalTeleportPrediction() {
     }
 
@@ -354,6 +358,7 @@ public final class ClientPortalTeleportPrediction {
 
     private static boolean tryCross(LocalPlayer player, PortalLink link, PortalFrameProvider frames,
                                     Vector3d feet, PortalCrossingDetector.Crossing crossing) {
+        if (com.aeroportal.compat.create.CreateCompat.isLiftOrPassenger(player)) return false;
         PortalEndpoint endpoint = link.a();
         PortalGeometry src = endpoint.resolve(frames);
         if (shouldBlockByExitHysteresis(src, feet, lastExitPortal, lastExitSign, tickCounter - lastExitTick)) {
@@ -396,7 +401,7 @@ public final class ClientPortalTeleportPrediction {
                 new Vector3d(look.x, look.y, look.z));
 
         apply(player, newFeet, newPreviousFeet, newEntityPreviousFeet, velocity, newLook, src, dst);
-        PortalTerrainBridge.begin(Minecraft.getInstance(), src, dst, newFeet);
+        PortalTerrainBridge.begin(Minecraft.getInstance(), src, dst, newFeet, link, link.b(), exitSign);
 
         // 本 tick 的 LocalPlayer#tick 已先于 RenderFrameEvent.Pre 发出了旧位置移动包；
         // 当帧直发确认包（连接未就绪时排队到下一次 ClientTickEvent.Pre 先于移动包补发），

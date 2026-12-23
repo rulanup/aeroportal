@@ -2,6 +2,8 @@ package com.aeroportal.client;
 
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import java.lang.reflect.Constructor;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import net.minecraft.client.renderer.RenderType;
 import org.junit.jupiter.api.Test;
@@ -29,6 +31,30 @@ class RemoteTerrainBridgeMeshTest {
         assertEquals(3.743f, vertices.z, 1e-5);
         assertEquals(0, mesh.drawLayer(solid, sectionY -> false, vertices, 0, 0, 0));
         assertEquals(4, vertices.count, "uploaded sections must emit no duplicate vertices");
+    }
+
+    @Test
+    void glassInANearChunkIsSubmittedAfterOpaqueGeometryInTheNextChunk() throws Exception {
+        var constructor = RemoteChunkMesh.class.getDeclaredConstructor(
+                Map.class, int.class, double.class, double.class, double.class);
+        constructor.setAccessible(true);
+        var solid = RenderType.solid();
+        var glass = RenderType.translucent();
+        var near = constructor.newInstance(Map.of(
+                new RemoteChunkMesh.Batch(glass, -3), quad(1, 2, 3),
+                new RemoteChunkMesh.Batch(solid, -4), quad(4, 5, 6)), 2, 0.0, 0.0, 0.0);
+        var far = constructor.newInstance(Map.of(
+                new RemoteChunkMesh.Batch(solid, -3), quad(7, 8, 9)), 1, 0.0, 0.0, 0.0);
+        var layers = new ArrayList<RenderType>();
+        var vertices = new RecordingVertices();
+        assertEquals(3, RemoteChunkMesh.drawRemaining(List.of(
+                new RemoteGpuMesh.Draw(near, null, 0, 0),
+                new RemoteGpuMesh.Draw(far, null, 0, 1)), layer -> {
+                    layers.add(layer);
+                    return vertices;
+                }, null, 0, 0, 0));
+        assertEquals(List.of(solid, glass), layers);
+        assertEquals(12, vertices.count);
     }
 
     private static float[] quad(float x, float y, float z) {

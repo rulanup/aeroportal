@@ -6,6 +6,7 @@ import com.aeroportal.portal.FrameSpace;
 import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.PortalGeometry;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.RenderType;
@@ -36,6 +37,11 @@ public final class FrameLight {
     private double depth;
     private PortalGeometry fixed;
     private BlockPos firstCorner, lastCorner;
+
+    static void clearWorld() {
+        lights.clear();
+        world = null;
+    }
 
     public static void flash(UUID pair) {
         lights.forEach((key, light) -> {
@@ -119,12 +125,19 @@ public final class FrameLight {
             // Ship plot positions do not belong to the main world's section grid.
             if (l.fixed != null && (!mc.levelRenderer.isSectionCompiled(l.firstCorner)
                     || !mc.levelRenderer.isSectionCompiled(l.lastCorner))) continue;
-            var g = l.fixed != null ? l.fixed : entry.getKey().end.resolveOrEmpty(PortalRenderHook.frameProvider()).orElse(null);
+            var g = l.fixed != null ? l.fixed : PortalRenderHook.renderGeometry(entry.getKey().end, PortalRenderHook.frameProvider());
             if (g == null || g.origin().distanceSquared(camera.x, camera.y, camera.z) > 128*128) continue;
             if (out == null) out = buffers.getBuffer(RenderType.debugQuads());
             l.draw(g, camera, event.getPoseStack().last().pose(), out, time);
         }
-        if (out != null) buffers.endBatch(RenderType.debugQuads());
+        if (out != null) {
+            var shader = RenderSystem.getShader();
+            try {
+                buffers.endBatch(RenderType.debugQuads());
+            } finally {
+                RenderSystem.setShader(() -> shader);
+            }
+        }
     }
 
     private void draw(PortalGeometry g, Vec3 eye, Matrix4f view, VertexConsumer out, double time) {

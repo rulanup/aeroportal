@@ -216,6 +216,13 @@ public final class ClientTraversalHarness {
                     "intersectionLocal=" + intersectionLocal, "crossingEndpointLocal=" + crossingEndpointLocal,
                     "camera=" + PortalRenderHook.lastCamera, "poseExact=" + PortalRenderHook.lastPoseExact,
                     "oblique=" + PortalRenderHook.lastObliqueApplied);
+            // The next independent course is constructed at the live acknowledged position.
+            // After checking continued motion, stop residual creative-flight drift during setup:
+            // 12 settling ticks otherwise move the eye several blocks past the diagonal aim line.
+            // Keep both legs of the live round trip continuous. Never relocate the player.
+            if (setup.stage() != PortalTraversalSetupPayload.ROUND_TRIP) {
+                player.setDeltaMovement(0.0, 0.0, 0.0);
+            }
             PacketDistributor.sendToServer(new PortalTraversalAdvancePayload(setup.stage(), setup.leg(), sequence));
             stopInput();
             if (setup.stage() == PortalTraversalSetupPayload.ROUND_TRIP && setup.leg() == 1) {

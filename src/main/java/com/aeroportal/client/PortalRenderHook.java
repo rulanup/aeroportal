@@ -1,6 +1,9 @@
 package com.aeroportal.client;
 
 import com.aeroportal.AeroPortals;
+import com.aeroportal.compat.sodium.SodiumCompat;
+import com.aeroportal.compat.create.PortalLiftCamera;
+import com.aeroportal.compat.sodium.SodiumView;
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalFrameProvider;
 import com.aeroportal.portal.PortalLink;
@@ -16,7 +19,6 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.blaze3d.vertex.VertexSorting;
 import org.lwjgl.opengl.GL11;
-import org.lwjgl.opengl.GL30;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -220,8 +222,17 @@ public final class PortalRenderHook {
     private static boolean reentrancySupported = true;
     /** 离屏传送门渲染帧缓冲（同视口大小，带深度缓冲）。 */
     private static final PortalRenderFrameBuffer PORTAL_FRAME_BUFFER = new PortalRenderFrameBuffer();
-    /** 门到相机的最小/最大渲染距离（方块）。极近平面（5mm）内才跳过，贴近穿门前后配合近距离偏移收紧照常渲染。 */
-    private static final double MIN_RENDER_DISTANCE = 0.005;
+    private static final boolean[] WORLD_MATRIX = new boolean[PortalRenderFrameBuffer.MAX_DEPTH];
+
+    /** Vanilla's renderLevel has a push/pop pair without finally. Track only an active inner call. */
+    public static void worldMatrixPushed(boolean pushed) {
+        if (renderDepth > 0 && renderDepth <= WORLD_MATRIX.length) WORLD_MATRIX[renderDepth - 1] = pushed;
+    }
+
+    // Match the homogeneous divide guard. A 5 mm gap used to reveal the source world for a
+    // frame when the last interpolated eye sample was only 0.000526 blocks in front of a door.
+    private static final double MIN_RENDER_DISTANCE = 1.0e-6;
+    private static final double NEAR_PORTAL_DISTANCE = 1.5;
     private static final double MAX_RENDER_DISTANCE = 128.0;
     /**
      * 出口斜裁剪平面沿外法线前推的距离（格）：收紧为 {@code 0.02} 格，
@@ -234,6 +245,19 @@ public final class PortalRenderHook {
             !"false".equals(System.getProperty("aeroportal.portalView"));
 
     private PortalRenderHook() {
+    }
+
+    /** Implemented by the optional Create camera. Only the outer scene owns a follow camera. */
+    public interface LiftCamera {
+        void aeroportal$drawCrossing(float partialTick);
+        PortalLiftCamera aeroportal$followView();
+    }
+
+    public static boolean canFollowLift() {
+        return renderDepth == 0 && reentrancySupported && PORTAL_VIEW_ENABLED
+                && !com.aeroportal.compat.IpCompat.pipelineDelegated()
+                && (!SodiumCompat.installed() || SodiumCompat.supported())
+                && PortalRenderShaders.portalFbShader() != null;
     }
 
     /** 当前是否正处于传送门透视重入渲染期间（供客户端 Mixin 隔离视锥与遮挡图状态）。 */
@@ -253,6 +277,10 @@ public final class PortalRenderHook {
 
     @SubscribeEvent
     public static void onRenderLevel(RenderLevelStageEvent event) {
+        if (event.getStage() == RenderLevelStageEvent.Stage.AFTER_ENTITIES
+                && renderDepth == 0 && event.getCamera() instanceof LiftCamera lift) {
+            lift.aeroportal$drawCrossing(event.getPartialTick().getGameTimeDeltaPartialTick(false));
+        }
         if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
             return;
         }
@@ -265,6 +293,7 @@ public final class PortalRenderHook {
         }
         List<PortalLink> links = ClientPortalCache.links();
         lastLinkCount = links.size();
+        if (renderDepth == 0) RemoteMeshCache.beginFrame();
         if (links.isEmpty()) {
             return;
         }
@@ -317,6 +346,12 @@ public final class PortalRenderHook {
         Vector3d camVec = new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z);
         PortalRenderContext.Layer activeLayer = PortalRenderContext.current();
         PortalGeometry currentExit = (renderDepth >= 1 && activeLayer != null) ? activeLayer.destination() : null;
+        PortalLiftCamera follow = renderDepth == 0 && event.getCamera() instanceof LiftCamera lift
+                ? lift.aeroportal$followView() : null;
+        var movingExit = renderDepth == 0 && !event.getCamera().isDetached()
+                && event.getCamera().getEntity() == minecraft.player
+                ? PortalVisibilityGrace.GLOBAL.movingExit(minecraft.level, minecraft.level.getGameTime(), System.nanoTime())
+                : null;
         List<PortalCandidate> candidates = new java.util.ArrayList<>();
         for (PortalLink link : links) {
             if (!link.dimA().equals(minecraft.level.dimension())) {
@@ -324,7 +359,7 @@ public final class PortalRenderHook {
             }
             // SubLevel 姿态缺失时不要退回恒等姿态：那会把 plot 局部坐标当世界坐标，
             // 虚拟相机会被摆到几百万格外，画面/裁剪全错。跳过本帧候选，等 Sable 索引恢复。
-            PortalGeometry rawGeometry = link.a().resolveOrEmpty(frames).orElse(null);
+            PortalGeometry rawGeometry = renderGeometry(link.a(), frames);
             if (rawGeometry == null) {
                 continue;
             }
@@ -337,8 +372,12 @@ public final class PortalRenderHook {
                 continue;
             }
             double signedDistance = rawGeometry.signedDistance(camVec);
-            // 双面自适应：正反两侧均可渲染；仅当眼位几乎精确落在零厚度平面内（< 5mm）时跳过
+            // 双面自适应。只在齐次除法退化时跳过，贴近门面时仍需用深度钳制绘制。
             if (Math.abs(signedDistance) < MIN_RENDER_DISTANCE) {
+                continue;
+            }
+            if (movingExit != null && Math.abs(signedDistance) < NEAR_PORTAL_DISTANCE
+                    && movingExit.occludes(link.pairId(), link.a(), rawGeometry, camVec, event.getCamera().getLookVector())) {
                 continue;
             }
             Vector3d center = new Vector3d(rawGeometry.origin())
@@ -365,12 +404,20 @@ public final class PortalRenderHook {
                 }
                 continue;
             }
-            PortalGeometry rawMirror = link.b().resolveOrEmpty(frames).orElse(null);
+            PortalGeometry rawMirror = renderGeometry(link.b(), frames);
             if (rawMirror == null) {
                 continue;
             }
             PortalGeometry mirror = backSide ? rawMirror.flipped() : rawMirror;
-            candidates.add(new PortalCandidate(link, geometry, mirror, sameDim, useFbPortal, distSq));
+            // Lift shafts always preserve vertical direction, even for clicks on matching faces.
+            boolean throughLift = follow != null && follow.looksThrough(link);
+            if (throughLift && geometry.normal().dot(mirror.normal()) > 0) {
+                mirror = mirror.flipped();
+            }
+            // The opening between the follow camera and its rider must fit in the same
+            // per-view budget even if another portal's centre happens to be closer.
+            double priority = throughLift ? -1.0 : distSq;
+            candidates.add(new PortalCandidate(link, geometry, mirror, sameDim, useFbPortal, priority));
         }
         if (candidates.size() > 1) {
             candidates.sort(java.util.Comparator.comparingDouble(PortalCandidate::distSq));
@@ -416,56 +463,62 @@ public final class PortalRenderHook {
             framesWithPortals++;
         }
 
-        if (drawNestedVoid) {
-            // 仅嵌套子门（targetDepth >= 2）超过允许深度时停止重入并绘制纯黑（#000000）不透明虚空遮罩
-            probeSkipDepthLimit += viewPortals.size();
-            viewPortals.forEach(candidate -> voidFallbackPortals.add(candidate.geometry()));
+        if (drawn == 0 && voidFallbackPortals.isEmpty()) {
+            publishProbe(minecraft, event, cameraPos);
+            return;
+        }
+        try (var parentState = new PortalDrawState()) {
+            if (drawNestedVoid) {
+                // 仅嵌套子门（targetDepth >= 2）超过允许深度时停止重入并绘制纯黑（#000000）不透明虚空遮罩
+                probeSkipDepthLimit += viewPortals.size();
+                viewPortals.forEach(candidate -> voidFallbackPortals.add(candidate.geometry()));
+                if (!voidFallbackPortals.isEmpty()) {
+                    probeNestedSkipped += voidFallbackPortals.size();
+                    probeNestedFallback = "void";
+                    drawNestedFallback(minecraft, event, voidFallbackPortals, cameraPos);
+                }
+                publishProbe(minecraft, event, cameraPos);
+                return;
+            }
+
+            // 同维度与跨维度门都在隔离 FBO 中渲染；跨维度分支从不重入源 LevelRenderer。
+            if (canRecurse && !viewPortals.isEmpty() && fbPipelineReady) {
+                for (PortalCandidate candidate : viewPortals) {
+                    if (renderPortalView(minecraft, event, candidate.geometry(), candidate.mirror(),
+                            candidate.link(), fbShader, parentState)) {
+                        probeRenderedPortals++;
+                    } else if (renderDepth >= 1) {
+                        voidFallbackPortals.add(candidate.geometry());
+                    }
+                }
+            }
+
             if (!voidFallbackPortals.isEmpty()) {
                 probeNestedSkipped += voidFallbackPortals.size();
                 probeNestedFallback = "void";
                 drawNestedFallback(minecraft, event, voidFallbackPortals, cameraPos);
             }
-            publishProbe(minecraft, event, cameraPos);
-            return;
-        }
 
-        // 同维度与跨维度门都在隔离 FBO 中渲染；跨维度分支从不重入源 LevelRenderer。
-        if (canRecurse && !viewPortals.isEmpty() && fbPipelineReady) {
-            for (PortalCandidate candidate : viewPortals) {
-                if (renderPortalView(minecraft, event, candidate.geometry(), candidate.mirror(),
-                        candidate.link(), fbShader)) {
-                    probeRenderedPortals++;
-                } else if (renderDepth >= 1) {
-                    voidFallbackPortals.add(candidate.geometry());
+            // 仅在需要调试叠加或降级占位时绘制边框与半透明指示层（绘制在 FBO 门面之后以免被覆盖）
+            if (!overlayPortals.isEmpty()) {
+                PoseStack poseStack = event.getPoseStack();
+                MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
+                poseStack.pushPose();
+                poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
+                Matrix4f matrix = poseStack.last().pose();
+                for (int i = 0; i < overlayPortals.size(); i++) {
+                    PortalGeometry geometry = overlayPortals.get(i);
+                    int idx = overlayColors.get(i);
+                    VertexConsumer consumer = buffers.getBuffer(RenderType.lines());
+                    float[] color = idx == 0 ? new float[]{0.35f, 0.85f, 1.0f} : new float[]{1.0f, 0.35f, 0.35f};
+                    drawOutline(consumer, matrix, geometry, color);
+                    PortalSurfaceRenderer.render(buffers, poseStack, geometry, 0x5FF0FFFF);
                 }
+                buffers.endBatch(RenderType.lines());
+                poseStack.popPose();
             }
-        }
 
-        if (!voidFallbackPortals.isEmpty()) {
-            probeNestedSkipped += voidFallbackPortals.size();
-            probeNestedFallback = "void";
-            drawNestedFallback(minecraft, event, voidFallbackPortals, cameraPos);
         }
-
-        // 仅在需要调试叠加或降级占位时绘制边框与半透明指示层（绘制在 FBO 门面之后以免被覆盖）
-        if (!overlayPortals.isEmpty()) {
-            PoseStack poseStack = event.getPoseStack();
-            MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
-            poseStack.pushPose();
-            poseStack.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
-            Matrix4f matrix = poseStack.last().pose();
-            for (int i = 0; i < overlayPortals.size(); i++) {
-                PortalGeometry geometry = overlayPortals.get(i);
-                int idx = overlayColors.get(i);
-                VertexConsumer consumer = buffers.getBuffer(RenderType.lines());
-                float[] color = idx == 0 ? new float[]{0.35f, 0.85f, 1.0f} : new float[]{1.0f, 0.35f, 0.35f};
-                drawOutline(consumer, matrix, geometry, color);
-                PortalSurfaceRenderer.render(buffers, poseStack, geometry, 0x5FF0FFFF);
-            }
-            buffers.endBatch(RenderType.lines());
-            poseStack.popPose();
-        }
-
         publishProbe(minecraft, event, cameraPos);
     }
 
@@ -804,6 +857,23 @@ public final class PortalRenderHook {
         return CLIENT_FRAME_PROVIDER;
     }
 
+    /** Match Sable's interpolated mesh. Keep simulation, selection and prediction on logical poses. */
+    static PortalGeometry renderGeometry(com.aeroportal.portal.PortalEndpoint endpoint, PortalFrameProvider frames) {
+        if (SodiumCompat.supported() && endpoint.space() instanceof com.aeroportal.portal.FrameSpace.SubLevel ship
+                && com.aeroportal.compat.SableCompat.isAvailable()) {
+            var origin = endpoint.localOrigin();
+            var client = dev.ryanhcode.sable.companion.SableCompanion.INSTANCE.getContainingClient(origin.x, origin.z);
+            if (client != null && client.getUniqueId().equals(ship.id())) {
+                var render = client.renderPose();
+                var pose = Pose.fromRotatedAbout(new Vector3d(render.position()),
+                        new Quaterniond(render.orientation()), new Vector3d(render.rotationPoint()));
+                return new PortalGeometry(pose.transform(origin), pose.rotate(endpoint.axisW()),
+                        pose.rotate(endpoint.axisH()), endpoint.width(), endpoint.height());
+            }
+        }
+        return endpoint.resolveOrEmpty(frames).orElse(null);
+    }
+
     /** 把跨维度地形画在门框矩形内（独立 scissor 批次）。 */
     private static void drawRemoteTerrainClipped(Minecraft minecraft, RenderLevelStageEvent event,
                                                  PortalGeometry portal, PortalGeometry mirrorTarget,
@@ -859,6 +929,16 @@ public final class PortalRenderHook {
         LOGGER.debug("invalidated portal frame state after removing {}", removedIds);
     }
 
+    static void releaseRenderResources() {
+        PORTAL_FRAME_BUFFER.destroy();
+        PortalVisibilityGrace.GLOBAL.reset();
+        SodiumView.release();
+        RemoteTerrainRenderer.reset();
+        PortalRenderContext.clear();
+        resetFrameProbes();
+        reentrancySupported = true;
+    }
+
     static void resetFrameProbes() {
         PortalSectionProbe.reset();
         SectionListLock.resetAll();
@@ -904,7 +984,7 @@ public final class PortalRenderHook {
     /** 探针 B：摆虚拟相机 + 离屏 FBO 重入 renderLevel + 3D 门面深度采样合成。 */
     private static boolean renderPortalView(Minecraft minecraft, RenderLevelStageEvent event,
                                              PortalGeometry portal, PortalGeometry mirrorTarget,
-                                             PortalLink link, ShaderInstance fbShader) {
+                                             PortalLink link, ShaderInstance fbShader, PortalDrawState parentState) {
         boolean crossDimension = !link.dimA().equals(link.dimB());
         net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> targetDimension = link.dimB();
         RemoteDimensionState targetState = crossDimension
@@ -1022,32 +1102,37 @@ public final class PortalRenderHook {
             boolean wasMirrored = minecraft.options.getCameraType().isMirrored();
             Entity incomingCamEntity = camera.getEntity();
             boolean incomingCamDetached = camera.isDetached();
-            PortalCameraOrientation.YawPitchRoll incomingCamAngles =
-                    PortalCameraOrientation.fromRotation(new Quaternionf(camera.rotation()));
+            // Euler round-tripping loses the exact axes supplied by camera mods (and signed zero).
+            var incomingCamAngles = new PortalCameraOrientation.YawPitchRoll(
+                    camera.getYRot(), camera.getXRot(), camera.getRoll());
+            var incomingRotation = new Quaternionf(camera.rotation());
+            var incomingLook = new org.joml.Vector3f(camera.getLookVector());
+            var incomingUp = new org.joml.Vector3f(camera.getUpVector());
+            var incomingLeft = new org.joml.Vector3f(camera.getLeftVector());
             // detached 传 false：detached=true 是第三人称分支，setup 会把相机沿视线向后推
             // 最多 4 格（move(-getMaxZoom(4.0))），虚拟相机不能有这种偏移。
-            camera.setup(minecraft.level, ghost, false, false, partialTick);
-            // setup 的旋转只有 yaw/pitch，位置还叠了 eyeHeight 插值（按**玩家**实体算的，
-            // 不是幽灵的），两处都用完整姿态覆盖掉；反射不可用时保持 setup 的结果。
-            boolean poseExact = PortalCameraPose.apply(camera,
-                    new Vec3(virtual.position().x, virtual.position().y, virtual.position().z), angles);
-            if (isOuterDepth) {
-                lastPoseExact = poseExact;
-            }
-            // 视图矩阵的旋转必须与相机位置**同源**。
-            // poseExact 为 true 时相机位置 = T(E)、旋转 = R·Q，两者来自同一个虚拟姿态，画面与门框严格锁定；
-            // 反射不可用时相机位置退回 setup 的结果（T(E) 再叠一个眼高）、旋转只剩 yaw/pitch——
-            // 此时若仍拿 R·Q 构造视图矩阵，世界平移与旋转就来自两个**不同**姿态：转动视角时
-            // 门内画面会整块相对门框滑动，看起来就是"主相机往右转、门里往左漂"。
-            // 宁可按相机对象的实际姿态渲染（少一点 roll、眼位差一个眼高），
-            // 也不要交出一对不一致的 (eye, view)——不一致的代价是画面滑动，而这两个代价都是静态的。
-            Quaternionf poseRotation = poseExact
-                    ? new Quaternionf(virtualRotation)
-                    : new Quaternionf(camera.rotation());
-            Vector3d forward = new Quaterniond(poseRotation).transform(new Vector3d(0, 0, -1));
             TextureTarget portalFb = null;
             boolean viewRendered = false;
             try {
+                camera.setup(minecraft.level, ghost, false, false, partialTick);
+                // setup 的旋转只有 yaw/pitch，位置还叠了 eyeHeight 插值（按**玩家**实体算的，
+                // 不是幽灵的），两处都用完整姿态覆盖掉；反射不可用时保持 setup 的结果。
+                boolean poseExact = PortalCameraPose.apply(camera,
+                        new Vec3(virtual.position().x, virtual.position().y, virtual.position().z), angles);
+                if (isOuterDepth) {
+                    lastPoseExact = poseExact;
+                }
+                // 视图矩阵的旋转必须与相机位置**同源**。
+                // poseExact 为 true 时相机位置 = T(E)、旋转 = R·Q，两者来自同一个虚拟姿态，画面与门框严格锁定；
+                // 反射不可用时相机位置退回 setup 的结果（T(E) 再叠一个眼高）、旋转只剩 yaw/pitch——
+                // 此时若仍拿 R·Q 构造视图矩阵，世界平移与旋转就来自两个**不同**姿态：转动视角时
+                // 门内画面会整块相对门框滑动，看起来就是"主相机往右转、门里往左漂"。
+                // 宁可按相机对象的实际姿态渲染（少一点 roll、眼位差一个眼高），
+                // 也不要交出一对不一致的 (eye, view)——不一致的代价是画面滑动，而这两个代价都是静态的。
+                Quaternionf poseRotation = poseExact
+                        ? new Quaternionf(virtualRotation)
+                        : new Quaternionf(camera.rotation());
+                Vector3d forward = new Quaterniond(poseRotation).transform(new Vector3d(0, 0, -1));
                 if (!isFinite(camera.getPosition()) || !Float.isFinite(camera.rotation().x)) {
                     return false;
                 }
@@ -1103,164 +1188,166 @@ public final class PortalRenderHook {
                         minecraft.levelRenderer instanceof PortalLevelRendererState s ? s : null;
                 PortalLevelRendererState.Snapshot savedLevelState =
                         levelRendererState != null ? levelRendererState.aeroportal$pushPortalRenderState() : null;
-                int savedDrawFbo = GL30.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
-                int savedReadFbo = GL30.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+                boolean contextPushed = false;
+                boolean matrixPushed = false;
+                Matrix4fStack modelViewStack = RenderSystem.getModelViewStack();
+                try {
+                    // 主 FBO 上尚未提交的 entity/lines 批次不能跨 FBO 带入离屏层；先在父目标完成提交。
+                    minecraft.renderBuffers().bufferSource().endBatch();
+                    parentState.prepareOffscreen();
+                    minecraftAccess.aeroportal$setMainRenderTarget(portalFb);
+                    portalFb.bindWrite(true);
+                    GlStateManager._clearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                    GlStateManager._clearDepth(1.0);
+                    GlStateManager._clear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX);
 
-                // 主 FBO 上尚未提交的 entity/lines 批次不能跨 FBO 带入离屏层；先在父目标完成提交。
-                minecraft.renderBuffers().bufferSource().endBatch();
-                minecraftAccess.aeroportal$setMainRenderTarget(portalFb);
-                portalFb.bindWrite(true);
-                GlStateManager._clearColor(0.0f, 0.0f, 0.0f, 1.0f);
-                GlStateManager._clearDepth(1.0);
-                GlStateManager._clear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX);
-                // 模板隔离：Immersive Portals 用模板缓冲做它自己的门洞遮罩，而它同样在这条管线里挂钩子。
-                // 若它留下"模板测试开启 + 引用值非零"，我们离屏通道画的地形/实体/门面会被整块筛掉
-                // （实机表现为门旁多一块悬空黑块）。这里在离屏渲染期间挂起模板测试，退出时恢复原值。
-                PortalGlStateGuard stencilGuard = PortalGlStateGuard.suspendStencil(STENCIL_STATE);
-
-                Frustum standardFrustum = new Frustum(view, baseProjection);
-                standardFrustum.prepare(eye.x, eye.y, eye.z);
-                if (!crossDimension) {
-                    minecraft.levelRenderer.prepareCullFrustum(eye, view, baseProjection);
-                }
-                PortalRenderContext.push(portal, mirrorTarget, eye, standardFrustum, baseProjection,
-                        childScissor, !crossDimension);
-                // 显式按虚拟视锥重建离屏区段列表：不依赖 SectionOcclusionGraph 的连通扩散。
-                // 两扇门相距较远时，目标侧区段不在主相机的扩散链上，靠原版那张图一个都收不到。
-                // 收集后立即将完整列表快照存入 SectionListLock，确保 setupRender/renderSectionLayer 期间不被篡改。
-                if (!crossDimension && levelRendererState != null) {
-                    int collected = levelRendererState.aeroportal$collectPortalSections();
-                    if (isOuterDepth) {
-                        probeCollectedSections = collected;
-                        if (collected >= 0) {
-                            probeFrustumApplied = true;
+                    Frustum standardFrustum = new Frustum(view, baseProjection);
+                    standardFrustum.prepare(eye.x, eye.y, eye.z);
+                    if (!crossDimension) {
+                        minecraft.levelRenderer.prepareCullFrustum(eye, view, baseProjection);
+                    }
+                    PortalRenderContext.push(portal, mirrorTarget, eye, standardFrustum, baseProjection,
+                            childScissor, !crossDimension);
+                    contextPushed = true;
+                    // 显式按虚拟视锥重建离屏区段列表：不依赖 SectionOcclusionGraph 的连通扩散。
+                    // 两扇门相距较远时，目标侧区段不在主相机的扩散链上，靠原版那张图一个都收不到。
+                    // 收集后立即将完整列表快照存入 SectionListLock，确保 setupRender/renderSectionLayer 期间不被篡改。
+                    if (!crossDimension && !SodiumCompat.installed() && levelRendererState != null) {
+                        int collected = levelRendererState.aeroportal$collectPortalSections();
+                        if (isOuterDepth) {
+                            probeCollectedSections = collected;
+                            if (collected >= 0) {
+                                probeFrustumApplied = true;
+                            }
                         }
                     }
-                }
 
-                // 离屏实体渲染解耦：RenderLevelStageEvent.AFTER_TRANSLUCENT_BLOCKS 触发时，
-                // RenderSystem.getModelViewStack() 栈顶仍压着主摄像机的 frustumMatrix；
-                // LevelRenderer.renderLevel 内层只会把虚拟相机 view 乘到当前栈顶上，若不清零栈顶，
-                // 门内所有实体与本地玩家模型都会叠加一层主相机旋转（表现为左右/上下反向及随主镜头漂移）。
-                Matrix4fStack modelViewStack = RenderSystem.getModelViewStack();
-                modelViewStack.pushMatrix();
-                modelViewStack.identity();
-                RenderSystem.applyModelViewMatrix();
-                lastMvStackDecoupled = true;
-                // LevelRenderer 的 terrain 路径使用 renderLevel 显式传入的 projection，实体 shader/RenderType
-                // 使用 RenderSystem 当前全局 projection；两者必须在同一递归层绑定同一矩阵，否则实体深度
-                // 会按主相机矩阵写入，正对门时被门内地形深度错误遮挡。RenderSystem 的 backupProjectionMatrix
-                // 是单槽保存，递归层必须各自保存完整 projection + sorting，不能互相覆盖。
-                ProjectionState portalProjection = ProjectionState.capture(projection, VertexSorting.DISTANCE_TO_ORIGIN);
-                try (ProjectionScope ignoredProjection = ProjectionScope.renderSystem(portalProjection)) {
-                    lastProjectionAligned = projectionMatricesEqual(projection, RenderSystem.getProjectionMatrix());
-                    if (crossDimension) {
-                        Vector3d targetCenter = new Vector3d(mirrorTarget.origin())
-                                .fma(mirrorTarget.width() * 0.5, mirrorTarget.axisW())
-                                .fma(mirrorTarget.height() * 0.5, mirrorTarget.axisH());
-                        int minY = targetState.minBuildHeight();
-                        int maxY = minY + targetState.height();
-                        RemoteBlockView remoteView = new RemoteBlockView(
-                                RemoteChunkStorage.snapshot(targetDimension),
-                                minecraft.level.registryAccess(), targetState);
-                        float viewDistance = Math.max(16.0F,
-                                minecraft.options.renderDistance().get() * 16.0F);
-                        try (RemoteDimensionEnvironmentRenderer.EnvironmentScope ignoredEnvironment =
-                                     RemoteDimensionEnvironmentRenderer.activate(targetState, remoteView,
-                                             net.minecraft.core.BlockPos.containing(
-                                                     targetCenter.x, targetCenter.y, targetCenter.z),
-                                             viewDistance)) {
-                            RemoteTerrainRenderer.render(minecraft, targetDimension, targetState,
-                                    mirrorTarget, renderEye, view, projection, baseProjection);
+                    // 离屏实体渲染解耦：RenderLevelStageEvent.AFTER_TRANSLUCENT_BLOCKS 触发时，
+                    // RenderSystem.getModelViewStack() 栈顶仍压着主摄像机的 frustumMatrix；
+                    // LevelRenderer.renderLevel 内层只会把虚拟相机 view 乘到当前栈顶上，若不清零栈顶，
+                    // 门内所有实体与本地玩家模型都会叠加一层主相机旋转（表现为左右/上下反向及随主镜头漂移）。
+                    modelViewStack.pushMatrix();
+                    matrixPushed = true;
+                    modelViewStack.identity();
+                    RenderSystem.applyModelViewMatrix();
+                    lastMvStackDecoupled = true;
+                    // LevelRenderer 的 terrain 路径使用 renderLevel 显式传入的 projection，实体 shader/RenderType
+                    // 使用 RenderSystem 当前全局 projection；两者必须在同一递归层绑定同一矩阵，否则实体深度
+                    // 会按主相机矩阵写入，正对门时被门内地形深度错误遮挡。RenderSystem 的 backupProjectionMatrix
+                    // 是单槽保存，递归层必须各自保存完整 projection + sorting，不能互相覆盖。
+                    ProjectionState portalProjection = ProjectionState.capture(projection, VertexSorting.DISTANCE_TO_ORIGIN);
+                    try (ProjectionScope ignoredProjection = ProjectionScope.renderSystem(portalProjection);
+                         SodiumView sodium = crossDimension ? null : SodiumView.open(standardFrustum, eye)) {
+                        lastProjectionAligned = projectionMatricesEqual(projection, RenderSystem.getProjectionMatrix());
+                        if (crossDimension) {
+                            Vector3d targetCenter = new Vector3d(mirrorTarget.origin())
+                                    .fma(mirrorTarget.width() * 0.5, mirrorTarget.axisW())
+                                    .fma(mirrorTarget.height() * 0.5, mirrorTarget.axisH());
+                            int minY = targetState.minBuildHeight();
+                            int maxY = minY + targetState.height();
+                            RemoteBlockView remoteView = new RemoteBlockView(
+                                    RemoteChunkStorage.snapshot(targetDimension),
+                                    minecraft.level.registryAccess(), targetState);
+                            float viewDistance = Math.max(16.0F,
+                                    minecraft.options.renderDistance().get() * 16.0F);
+                            try (RemoteDimensionEnvironmentRenderer.EnvironmentScope ignoredEnvironment =
+                                         RemoteDimensionEnvironmentRenderer.activate(targetState, remoteView,
+                                                 net.minecraft.core.BlockPos.containing(
+                                                         targetCenter.x, targetCenter.y, targetCenter.z),
+                                                 viewDistance)) {
+                                RemoteTerrainRenderer.render(minecraft, targetDimension, targetState,
+                                        mirrorTarget, renderEye, view, projection, baseProjection);
+                            }
+                            // **远端实体的唯一补画点（跨维度）。**
+                            //
+                            // 跨维度分支刻意不重入 `LevelRenderer#renderLevel`（远端地形是自绘网格），
+                            // 所以原版那段 `for (Entity : level.entitiesForRendering())` 根本不存在——
+                            // 门内一个实体都看不到，正是本缺陷的直接成因。
+                            //
+                            // 必须在 `RemoteTerrainRenderer.render` 之后、FBO 仍绑定时画：实体要叠在地形上。
+                            // `standardFrustum` 已按虚拟相机 prepare 过（上面 1109-1110），不能换成主相机视锥。
+                            RemoteEntityRenderer.renderIntoOffscreen(minecraft,
+                                    targetDimension.location().toString(), camera, view, projection,
+                                    minecraft.renderBuffers().bufferSource(),
+                                    event.getPartialTick().getGameTimeDeltaPartialTick(false),
+                                    standardFrustum);
+                            crossDimensionFrames++;
+                            crossDimensionDrawnChunks = RemoteTerrainRenderer.lastDrawnChunks();
+                            reentrantRenders++;
+                            cameraMovedRenders++;
+                            viewRendered = true;
+                        } else {
+                            if (!SodiumCompat.installed() || sodium != null) {
+                                minecraft.levelRenderer.renderLevel(
+                                        event.getPartialTick(), false, camera, minecraft.gameRenderer,
+                                        minecraft.gameRenderer.lightTexture(), view, projection);
+                            }
+                            // A remote column can straddle the local build frontier. Only replay missing
+                            // sections; submitting both meshes produces depth fighting and double glass.
+                            boolean insideGrid = SodiumCompat.installed()
+                                    ? sodium != null && sodium.built(Mth.floor(eye.x) >> 4,
+                                            Mth.floor(eye.y) >> 4, Mth.floor(eye.z) >> 4)
+                                    : levelRendererState == null
+                                            || levelRendererState.aeroportal$isInsideViewArea(renderEye.x, renderEye.z);
+                            if ((sodium != null && sodium.missingSections())
+                                    || RemoteTerrainRenderer.shouldDrawRemote(minecraft, mirrorTarget, renderEye,
+                                            new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z), insideGrid)) {
+                                RemoteTerrainRenderer.render(minecraft, minecraft.level.dimension(), null,
+                                        mirrorTarget, renderEye, view, projection, baseProjection, sodium);
+                            }
+                            // 同维度的远端实体：重入的 `renderLevel` 只画**本地已追踪**的实体，
+                            // 出口超出原版追踪距离时那些实体根本不在 `ClientLevel` 里，同样看不到。
+                            // 去重由 `RemoteEntityPolicy.shouldDrawMirror` 负责——本地已有的同 UUID 实体
+                            // 已经被上面那次 renderLevel 画过，这里必须跳过，否则就是像素级完全重合的重影。
+                            RemoteEntityRenderer.renderIntoOffscreen(minecraft,
+                                    minecraft.level.dimension().location().toString(), camera, view, projection,
+                                    minecraft.renderBuffers().bufferSource(),
+                                    event.getPartialTick().getGameTimeDeltaPartialTick(false),
+                                    standardFrustum);
+                            supplementOffscreenLocalPlayer(
+                                    minecraft, portalFb, event.getPartialTick(), camera, ghost,
+                                    virtual.position(), angles, poseExact, view, projection, isOuterDepth);
+                            reentrantRenders++;
+                            cameraMovedRenders++;
+                            viewRendered = true;
                         }
-                        // **远端实体的唯一补画点（跨维度）。**
-                        //
-                        // 跨维度分支刻意不重入 `LevelRenderer#renderLevel`（远端地形是自绘网格），
-                        // 所以原版那段 `for (Entity : level.entitiesForRendering())` 根本不存在——
-                        // 门内一个实体都看不到，正是本缺陷的直接成因。
-                        //
-                        // 必须在 `RemoteTerrainRenderer.render` 之后、FBO 仍绑定时画：实体要叠在地形上。
-                        // `standardFrustum` 已按虚拟相机 prepare 过（上面 1109-1110），不能换成主相机视锥。
-                        RemoteEntityRenderer.renderIntoOffscreen(minecraft,
-                                targetDimension.location().toString(), camera, view, projection,
-                                minecraft.renderBuffers().bufferSource(),
-                                event.getPartialTick().getGameTimeDeltaPartialTick(false),
-                                standardFrustum);
-                        crossDimensionFrames++;
-                        crossDimensionDrawnChunks = RemoteTerrainRenderer.lastDrawnChunks();
-                        reentrantRenders++;
-                        cameraMovedRenders++;
-                        viewRendered = true;
-                    } else {
-                        minecraft.levelRenderer.renderLevel(
-                                event.getPartialTick(),
-                                false,
-                                camera,
-                                minecraft.gameRenderer,
-                                minecraft.gameRenderer.lightTexture(),
-                                view,
-                                projection);
-                        boolean virtualInsideGrid = levelRendererState == null
-                                || levelRendererState.aeroportal$isInsideViewArea(renderEye.x, renderEye.z);
-                        if (RemoteTerrainRenderer.shouldDrawRemote(minecraft, mirrorTarget, renderEye,
-                                new Vector3d(cameraPos.x, cameraPos.y, cameraPos.z), virtualInsideGrid)) {
-                            RemoteTerrainRenderer.render(minecraft,
-                                    minecraft.level.dimension(),
-                                    mirrorTarget, renderEye, view, projection, baseProjection);
-                        }
-                        // 同维度的远端实体：重入的 `renderLevel` 只画**本地已追踪**的实体，
-                        // 出口超出原版追踪距离时那些实体根本不在 `ClientLevel` 里，同样看不到。
-                        // 去重由 `RemoteEntityPolicy.shouldDrawMirror` 负责——本地已有的同 UUID 实体
-                        // 已经被上面那次 renderLevel 画过，这里必须跳过，否则就是像素级完全重合的重影。
-                        RemoteEntityRenderer.renderIntoOffscreen(minecraft,
-                                minecraft.level.dimension().location().toString(), camera, view, projection,
-                                minecraft.renderBuffers().bufferSource(),
-                                event.getPartialTick().getGameTimeDeltaPartialTick(false),
-                                standardFrustum);
-                        supplementOffscreenLocalPlayer(
-                                minecraft, portalFb, event.getPartialTick(), camera, ghost,
-                                virtual.position(), angles, poseExact, view, projection, isOuterDepth);
-                        reentrantRenders++;
-                        cameraMovedRenders++;
-                        viewRendered = true;
                     }
                 } finally {
-                    // ProjectionScope 已在 try-with-resources close 中恢复父层 projection + sorting。
-                    modelViewStack.popMatrix();
-                    RenderSystem.applyModelViewMatrix();
-                    // 先恢复别人的 GL 状态，再还原我们自己的渲染目标
-                    stencilGuard.close();
-                    SectionListLock.clearDepth(renderDepth);
-                    PortalRenderContext.pop();
-                    minecraftAccess.aeroportal$setMainRenderTarget(oldMainTarget);
-                    oldMainTarget.bindWrite(true);
-                    GlStateManager._glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, savedDrawFbo);
-                    GlStateManager._glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, savedReadFbo);
-                    if (levelRendererState != null) {
-                        levelRendererState.aeroportal$popPortalRenderState(savedLevelState);
+                    // These mutations start before rendering (including shader setup and list collection).
+                    // Unwind even when opening an inner scope fails.
+                    try {
+                        if (matrixPushed) {
+                            if (WORLD_MATRIX[renderDepth - 1]) {
+                                WORLD_MATRIX[renderDepth - 1] = false;
+                                modelViewStack.popMatrix();
+                            }
+                            modelViewStack.popMatrix();
+                            RenderSystem.applyModelViewMatrix();
+                        }
+                    } finally {
+                        SectionListLock.clearDepth(renderDepth);
+                        if (contextPushed) PortalRenderContext.pop();
+                        minecraftAccess.aeroportal$setMainRenderTarget(oldMainTarget);
+                        if (levelRendererState != null) {
+                            levelRendererState.aeroportal$popPortalRenderState(savedLevelState);
+                        } else {
+                            minecraft.levelRenderer.prepareCullFrustum(savedCameraPos, savedView, savedProjection);
+                        }
                     }
-                    minecraft.levelRenderer.prepareCullFrustum(savedCameraPos, savedView, savedProjection);
                 }
             } finally {
-                if (isOuterDepth) {
-                    Entity player = minecraft.player;
-                    if (player != null) {
-                        // detached/mirrored 用原来的值：第三人称时真实相机是 detached 的，
-                        // 一律传 false 会让这一帧剩下的渲染看到一个"第一人称"的相机。
-                        camera.setup(minecraft.level, player, wasDetached, wasMirrored, partialTick);
-                        // 同步还原 EntityRenderDispatcher 的主相机朝向，避免后续粒子/轮廓与实体广告牌朝向闪烁
-                        minecraft.getEntityRenderDispatcher().prepare(
-                                minecraft.level, camera, minecraft.crosshairPickEntity);
-                    }
-                } else {
-                    // 嵌套内层退出：还原回上一层虚拟相机，保证父层剩余阶段与 LocalPlayer 补画不受破坏
-                    if (incomingCamEntity != null) {
-                        camera.setup(minecraft.level, incomingCamEntity, incomingCamDetached, false, partialTick);
-                    }
-                    PortalCameraPose.apply(camera, savedCameraPos, incomingCamAngles);
-                    minecraft.getEntityRenderDispatcher().prepare(
-                            minecraft.level, camera, minecraft.crosshairPickEntity);
+                parentState.restoreTarget();
+                Entity parent = incomingCamEntity != null ? incomingCamEntity : minecraft.player;
+                if (parent != null) {
+                    camera.setup(minecraft.level, parent, isOuterDepth ? wasDetached : incomingCamDetached,
+                            isOuterDepth && wasMirrored, partialTick);
                 }
+                PortalCameraPose.apply(camera, savedCameraPos, incomingCamAngles);
+                camera.rotation().set(incomingRotation);
+                camera.getLookVector().set(incomingLook);
+                camera.getUpVector().set(incomingUp);
+                camera.getLeftVector().set(incomingLeft);
+                minecraft.getEntityRenderDispatcher().prepare(minecraft.level, camera, minecraft.crosshairPickEntity);
             }
 
             // 相机与主帧缓冲还原后，在真实主视角的 3D 门面四边形上开启深度测试采样离屏 FBO；
@@ -1553,7 +1640,7 @@ public final class PortalRenderHook {
             return false;
         }
         double distanceToPlane = Math.abs(portal.signedDistance(cameraPos));
-        if (distanceToPlane < 1.5) {
+        if (distanceToPlane < NEAR_PORTAL_DISTANCE) {
             return false;
         }
         AABB portalBox = portalBoundingBox(portal).inflate(1.0);

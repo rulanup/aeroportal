@@ -28,7 +28,10 @@ public final class PortalRenderShaders {
                         event.getResourceProvider(),
                         ResourceLocation.fromNamespaceAndPath(AeroPortals.MODID, "portal_draw_fb_in_area"),
                         DefaultVertexFormat.POSITION_COLOR),
-                shader -> portalFbShader = shader);
+                shader -> {
+                    if (portalFbShader != null) PortalRenderHook.releaseRenderResources();
+                    portalFbShader = shader;
+                });
     }
 
     public static ShaderInstance portalFbShader() {

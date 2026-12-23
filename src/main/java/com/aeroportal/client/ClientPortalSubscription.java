@@ -178,6 +178,7 @@ public final class ClientPortalSubscription {
     /** 断线时远端数据和订阅记录全部失效。 */
     @SubscribeEvent
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
+        ClientPortalCache.disconnect();
         clearWorldState();
     }
 
@@ -195,9 +196,13 @@ public final class ClientPortalSubscription {
 
     private static void clearWorldState() {
         reset();
+        FrameLight.clearWorld();
+        com.aeroportal.compat.SableCompat.releaseWorlds(true);
+        RemoteLevelCache.clear();
+        RemoteTerrainCache.clear();
         RemoteChunkStorage.clear();
         RemoteDimensionStateCache.clear();
-        RemoteTerrainRenderer.reset();
+        PortalRenderHook.releaseRenderResources();
         // 远端实体与区块同寿命：区块没了，按远端坐标画出来的生物就没有立足的地形。
         // 漏掉这一步的实机表现是"退出重进后门里站着上一局的人形"，因为它们只在
         // 服务端主动发 remove 时才会消失，而重连后的新会话并不知道旧的那批 id。

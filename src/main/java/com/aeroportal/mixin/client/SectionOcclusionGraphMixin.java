@@ -118,9 +118,13 @@ public abstract class SectionOcclusionGraphMixin {
 
     private void aeroportal$collectFromViewArea(Frustum frustum, @Nullable Vec3 camPos,
                                                 List<SectionRenderDispatcher.RenderSection> visibleSections) {
-        visibleSections.clear();
         boolean portalPass = PortalRenderHook.isRenderingPortalView();
         Frustum standardFrustum = portalPass ? PortalRenderContext.standardFrustum() : null;
+        // The current pass has normally just collected and sorted the same standard frustum.
+        // The per-depth snapshot is cleared on exit, including when a nested draw fails.
+        if (standardFrustum != null && SectionListLock.reuseCollection(
+                PortalRenderHook.currentRenderDepth(), visibleSections)) return;
+        visibleSections.clear();
         Frustum effectiveFrustum = standardFrustum != null ? standardFrustum : frustum;
         Vec3 effectiveCamPos = camPos != null ? camPos : portalPass
                 ? PortalRenderContext.virtualCameraPos()

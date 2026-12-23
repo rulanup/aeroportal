@@ -6,6 +6,10 @@ plugins {
 }
 
 repositories {
+    exclusiveContent {
+        forRepository { maven { url = 'https://api.modrinth.com/maven' } }
+        filter { includeModule('maven.modrinth', 'sodium') }
+    }
     // Sable Companion：Sable（Create Aeronautics 的物理库）官方提供的兼容层。
     // 用 exclusiveContent 只放行这一个 group，不给整个 maven 站点开信任。
     exclusiveContent {
@@ -32,7 +36,35 @@ if (hasCreateJar) {
     sourceSets.main.java.srcDir 'src/createCompat/java'
 }
 
+configurations {
+    sodiumApi {
+        canBeConsumed = false
+        transitive = false
+    }
+}
+
+// Both NeoForge releases ship Renderer API inside their own jar. Use the matching nested
+// interfaces for javac only. The player's mod and its nested libraries remain untouched.
+def rendererApi = tasks.register('extractSodiumRendererApi', Copy) {
+    from({ zipTree(configurations.sodiumApi.singleFile) }) {
+        include 'META-INF/jarjar/fabric-renderer-api-v1-*.jar'
+        eachFile { path = 'renderer-api.jar' }
+        includeEmptyDirs = false
+    }
+    into layout.buildDirectory.dir('sodium-api')
+}
+
 dependencies {
+    // NeoForge 1.21.1 0.6.13 exposes the shared renderer classes in its outer JAR.
+    // 0.8.12-specific signatures are isolated in gated mixins. No runtime or JiJ dependency.
+    def sodiumFile = providers.gradleProperty('sodiumCompileJar')
+    if (sodiumFile.isPresent()) {
+        sodiumApi files(sodiumFile.get())
+    } else {
+        sodiumApi 'maven.modrinth:sodium:Pb3OXVqC'
+    }
+    compileOnly files(configurations.sodiumApi)
+    compileOnly files(layout.buildDirectory.file('sodium-api/renderer-api.jar')).builtBy(rendererApi)
     // MC 自带 JOML，但 moddev 不把它传到 test 源集，显式声明一次（版本与 1.21.1 一致）
     implementation 'org.joml:joml:1.10.5'
     // Sable Companion 是 JiJ 友好的兼容库：自带全部方法的"安全默认实现"，

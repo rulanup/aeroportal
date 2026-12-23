@@ -69,19 +69,24 @@ final class LiftRiders {
         if (entity instanceof ControlledContraptionEntity car) {
             return car.getContraption() instanceof PulleyContraption && car.getPersistentData().getBoolean(LiftDrive.ACTIVE);
         }
-        if (entity.getVehicle() instanceof ControlledContraptionEntity vehicle && handles(vehicle)) return true;
-        if (!(entity instanceof LivingEntity) || entity.isPassenger() || !eligible(entity)) return false;
+        return carrier(entity) != null;
+    }
+
+    /** Also used by the client camera. A nearby car alone is not evidence of contact. */
+    static ControlledContraptionEntity carrier(Entity entity) {
+        if (entity.getVehicle() instanceof ControlledContraptionEntity vehicle && handles(vehicle)) return vehicle;
+        if (!(entity instanceof LivingEntity) || entity.isPassenger() || !eligible(entity)) return null;
         for (var car : entity.level().getEntitiesOfClass(ControlledContraptionEntity.class,
                 entity.getBoundingBox().inflate(3, 12, 3))) {
             if (!handles(car)) continue;
-            if (supported(car, entity, null) != null) return true;
+            if (supported(car, entity, null) != null) return car;
             // A delayed move packet can put the player a few tenths below the floor
             // before the next pulley tick. Keep the normal portal sampler out of the
             // same handoff, even if both portals are in this level and have no cooldown.
             if (entity instanceof ServerPlayer player && car.collidingEntities.containsKey(player)
-                    && LiftDrive.arriving(car, player)) return true;
+                    && LiftDrive.arriving(car, player)) return car;
         }
-        return false;
+        return null;
     }
 
     private static boolean eligible(Entity e) {

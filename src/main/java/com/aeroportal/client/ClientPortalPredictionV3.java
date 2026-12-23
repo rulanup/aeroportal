@@ -4,6 +4,7 @@ import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.compat.SableCompat;
 import com.aeroportal.frame.WorldFrameProvider;
 import com.aeroportal.net.PortalPredictSweepPayload;
+import com.aeroportal.net.PortalPosePayload;
 import com.aeroportal.net.PortalPredictPreflightAbortPayload;
 import com.aeroportal.net.PortalPredictionResultPayload;
 import com.aeroportal.portal.*;
@@ -19,7 +20,7 @@ import org.joml.Vector3d;
 /** Negotiated sweep protocol. Frame and simulation observations never share a mutable sample. */
 final class ClientPortalPredictionV3 {
     private record Key(UUID id,boolean sideA) { }
-    private record Frames(Pose source,Pose destination) { }
+    private record Frames(Pose source,Pose destination,long tick) { }
     private static final class Track {
         final PortalLink link;
         final boolean sideA;
@@ -40,6 +41,9 @@ final class ClientPortalPredictionV3 {
     private static long sequence;
     private static long pausedAt;
     private static long observedLevelTick=Long.MIN_VALUE;
+    private static int ticksSinceFrame;
+    private static final PortalPoseHistory networkPoses = new PortalPoseHistory();
+    private static long lastPosePacket = Long.MIN_VALUE;
 
     private ClientPortalPredictionV3() { }
     static boolean negotiated() {
@@ -50,6 +54,9 @@ final class ClientPortalPredictionV3 {
     }
     static void reset() {
         tracks.clear();SESSION.clear();COOLDOWN.clear();queued=null;owner=null;world=null;pausedAt=0;observedLevelTick=Long.MIN_VALUE;
+        ticksSinceFrame = 0;
+        networkPoses.clear();
+        lastPosePacket = Long.MIN_VALUE;
         PortalTerrainBridge.reset();
     }
     private static boolean bind() {
@@ -71,9 +78,20 @@ final class ClientPortalPredictionV3 {
         if(queued!=null&&SESSION.pending().isEmpty())apply(queued,1.0);
         observe(false,1.0);
     }
-    static void tickPost() { if(bind())observe(false,1.0); }
+    static void tickPost() {
+        if (!bind()) return;
+        observe(false, 1.0);
+        // During catch-up, waiting for a slow render callback can outlive the server's
+        // crossing witness. The normal old-position packet has already been sent by this tick.
+        // Use the real interpolation fraction. apply() still waits if the eye has not crossed.
+        if (++ticksSinceFrame > 1 && queued != null && SESSION.pending().isEmpty()
+                && !PortalRenderHook.isRenderingPortalView()) {
+            apply(queued, Minecraft.getInstance().getTimer().getGameTimeDeltaPartialTick(false));
+        }
+    }
     static void render() {
         if(!bind()||PortalRenderHook.isRenderingPortalView())return;
+        ticksSinceFrame = 0;
         if(!retry())return;
         double alpha=Minecraft.getInstance().getTimer().getGameTimeDeltaPartialTick(false);
         observe(true,Math.max(0,Math.min(1,alpha)));
@@ -93,13 +111,65 @@ final class ClientPortalPredictionV3 {
         }
         return true;
     }
+    private static boolean moving(Track track) {
+        return track.source().space() instanceof FrameSpace.SubLevel
+                || track.destination().space() instanceof FrameSpace.SubLevel;
+    }
+
+    static void acceptPoses(PortalPosePayload payload) {
+        var mc = Minecraft.getInstance();
+        if (mc.hasSingleplayerServer() || !bind() || payload.tick() <= lastPosePacket
+                || !mc.level.dimension().location().equals(payload.dimension())) return;
+        lastPosePacket = payload.tick();
+        networkPoses.retain(payload.poses().keySet());
+        for (var link : ClientPortalCache.links()) {
+            var pair = payload.poses().get(link.id());
+            if (pair == null || !link.dimA().equals(mc.level.dimension()) || !link.dimA().equals(link.dimB())) continue;
+            networkPoses.remember(link, payload.tick(), space -> Optional.of(
+                    space.equals(link.a().space()) ? pair.a() : pair.b()));
+        }
+    }
+
+    private static boolean usesPublishedFrames(Minecraft mc) {
+        return mc.hasSingleplayerServer() || mc.getConnection() != null
+                && mc.getConnection().hasChannel(PortalPosePayload.TYPE);
+    }
+
+    private static Frames published(Track track, long tick) {
+        Optional<PortalPoseHistory.Sample> sample;
+        if (Minecraft.getInstance().hasSingleplayerServer()) {
+            var service = PortalTeleportService.instance();
+            if (service == null) return null;
+            sample = service.predictionSample(track.link, track.sideA, tick);
+        } else {
+            sample = networkPoses.publishedForClient(track.link, track.sideA, tick);
+        }
+        if (sample.isEmpty()) return null;
+        var frame = sample.get();
+        return new Frames(frame.source(), frame.destination(), frame.tick());
+    }
+
     private static Frames frames(Track track) {
+        var mc = Minecraft.getInstance();
+        long tick = mc.level.getGameTime();
+        if (moving(track) && usesPublishedFrames(mc)) return published(track, tick);
         var a=FRAMES.poseOf(track.source().space());var b=FRAMES.poseOf(track.destination().space());
         if(a.isEmpty()||b.isEmpty())return null;
-        return new Frames(new Pose(a.get().position(),a.get().rotation()),new Pose(b.get().position(),b.get().rotation()));
+        return new Frames(new Pose(a.get().position(),a.get().rotation()),new Pose(b.get().position(),b.get().rotation()),tick);
     }
     private static PortalGeometry geometry(PortalEndpoint endpoint,Pose pose) {
         return endpoint.resolve(space->Optional.of(pose));
+    }
+
+    /** Static visual feet interpolate from the previous simulation endpoint to the current one.
+     * Moving endpoints additionally address the server pose by floor(time), so keep its stamp.
+     */
+    static double visualTime(long tick, double alpha, boolean moving) {
+        return moving ? tick + Math.min(.999999, alpha) : tick - 1.0 + alpha;
+    }
+
+    private static double visualTime(Track track, long tick, double alpha) {
+        return visualTime(tick, alpha, moving(track));
     }
     private static void observe(boolean render,double alpha) {
         Minecraft mc=Minecraft.getInstance();LocalPlayer p=owner;
@@ -115,6 +185,8 @@ final class ClientPortalPredictionV3 {
                 if(track==null||!track.link.equals(link)) { track=new Track(link,sideA);tracks.put(key,track); }
                 Frames f=frames(track);
                 if(f==null) { track.tick.clear();track.render.clear();track.poses.clear();continue; }
+                // A client can process multiple motion samples against the same
+                // published pose. Keep their local simulation intervals distinct.
                 long tick=mc.level.getGameTime();track.poses.put(tick,f);
                 track.poses.headMap(tick-3,false).clear();
                 while(track.poses.size()>4)track.poses.pollFirstEntry();
@@ -127,7 +199,7 @@ final class ClientPortalPredictionV3 {
                 boolean onCooldown=COOLDOWN.isOnCooldown(p.getUUID(),tick);
                 boolean exitHysteresis=COOLDOWN.isBlockedByExitHysteresis(p.getUUID(),source,position(p),tick);
                 boolean enabled=!pending&&eligible&&!onCooldown&&!exitHysteresis;
-                double time=tick+(render?Math.min(.999999,alpha):0.0);
+                double time = render ? visualTime(track, tick, alpha) : tick;
                 var sample=new PortalPredictionSampler.Sample(feet,f.source(),time);
                 PortalPredictionSampler sampler=render?track.render:track.tick;
                 var previousSample=sampler.previousSample();
@@ -165,20 +237,53 @@ final class ClientPortalPredictionV3 {
     }
     private static void apply(Candidate candidate,double alpha) {
         Minecraft mc=Minecraft.getInstance();LocalPlayer p=owner;Track track=candidate.track();
+        // Create can move a standing player across the exit plane again after the cabin's
+        // handoff. Match the server's ownership check before issuing an independent sweep.
+        if (com.aeroportal.compat.create.CreateCompat.isLiftOrPassenger(p)) {
+            PortalTraversalDiagnostics.event("client.v3_candidate_cleared", 0L,
+                    "reason", "lift_contact", "link", track.link.id());
+            tracks.clear();
+            queued = null;
+            return;
+        }
         if(!ClientPortalTeleportPrediction.isPredictionEligible(p.isPassenger(),p.isSleeping(),p.isDeadOrDying())) {
             PortalTraversalDiagnostics.event("client.v3_candidate_cleared",0L,"reason","ineligible_at_apply","link",track.link.id(),"sideA",track.sideA);
             queued=null;return;
         }
         alpha=Math.max(0,Math.min(1,alpha));
         Frames now=frames(track);if(now==null) { queued=null;return; }
-        long tick=mc.level.getGameTime();
-        Frames old=track.poses.get(tick-1);
-        if(old==null) {
-            if(track.source().space() instanceof FrameSpace.World&&track.destination().space() instanceof FrameSpace.World)old=now;
-            else { queued=null;return; }
+        long tick = mc.level.getGameTime();
+        double previousTime = candidate.sweep().previous().time();
+        double currentTime = visualTime(track, tick, alpha);
+        Pose previousPose = candidate.sweep().previous().pose();
+        Frames old;
+        if (moving(track) && usesPublishedFrames(mc)) {
+            // Use exactly the published interval for all three poses the server will select.
+            // Recompute intersection and placement below before sending any prediction.
+            long shift = tick - now.tick();
+            previousTime -= shift;
+            currentTime -= shift;
+            long start = (long) Math.floor(previousTime);
+            old = published(track, now.tick() - 1);
+            Frames first = start == now.tick() ? now : start == now.tick() - 1 ? old : published(track, start);
+            if (old == null || old.tick() != now.tick() - 1 || first == null || first.tick() != start) {
+                PortalTraversalDiagnostics.event("client.v3_candidate_cleared", 0L,
+                        "reason", "missing_published_interval", "link", track.link.id());
+                queued = null;
+                return;
+            }
+            previousPose = first.source();
+            if (shift != 0) PortalTraversalDiagnostics.event("client.shipClock", 0L,
+                    "client", tick, "published", now.tick(), "start", start);
+        } else {
+            old = track.poses.get(tick - 1);
+            if (old == null) {
+                if (moving(track)) { queued = null; return; }
+                old = now;
+            }
         }
         PortalGeometry src=geometry(track.source(),now.source()),dst=geometry(track.destination(),now.destination());
-        PortalGeometry previousSource=geometry(track.source(),candidate.sweep().previous().pose());
+        PortalGeometry previousSource=geometry(track.source(),previousPose);
         Vector3d visual=visualFeet(p,alpha);
         var hit=PortalCrossingDetector.detectEyeApertureCrossing(previousSource,src,
                 candidate.sweep().previous().feet(),visual,p.getEyeHeight(),p.getBbWidth(),p.getBbHeight());
@@ -217,12 +322,22 @@ final class ClientPortalPredictionV3 {
                         point->mc.level.noCollision(p,p.getBoundingBox().move(point.x-current.x,point.y-current.y,point.z-current.z)))
                     : Optional.of(new Vector3d(mappedPlacementFeet.get())))
                 : Optional.<Vector3d>empty();
+        if (!mc.hasSingleplayerServer() && track.source().space() instanceof FrameSpace.World
+                && track.destination().space() instanceof FrameSpace.World
+                && mc.level instanceof PortalPredictionClock clock) {
+            double lead = clock.aeroportal$clockLead(currentTime);
+            if (lead > 0) {
+                PortalTraversalDiagnostics.event("client.staticClock", 0L, "visual", currentTime, "lead", lead);
+                previousTime -= lead;
+                currentTime -= lead;
+            }
+        }
         if(exit.isEmpty()) {
             boolean apertureRejected=apertureCrossFeet.isEmpty()||mappedPlacementFeet.isEmpty();
             String reason=apertureRejected?"destination_aperture_not_fit":"resolveMapped_empty";
             long abortSequence=++sequence;
             var abort=new PortalPredictPreflightAbortPayload(abortSequence,track.link.id(),track.sideA,
-                    mc.level.dimension().location(),candidate.sweep().previous().time(),tick+Math.min(.999999,alpha),
+                    mc.level.dimension().location(),previousTime,currentTime,
                     candidate.sweep().previous().feet(),visual,hit.get().local(),
                     apertureRejected?PortalPredictPreflightAbortPayload.DESTINATION_APERTURE_NOT_FIT
                             :PortalPredictPreflightAbortPayload.EXIT_PLACEMENT_BLOCKED);
@@ -238,7 +353,7 @@ final class ClientPortalPredictionV3 {
         Vector3d collisionShift=new Vector3d(exit.get()).sub(mapped.current());
         long next=++sequence;
         var packet=new PortalPredictSweepPayload(next,track.link.id(),track.sideA,mc.level.dimension().location(),
-                candidate.sweep().previous().time(),tick+Math.min(.999999,alpha),
+                previousTime,currentTime,
                 candidate.sweep().previous().feet(),visual,current,xo,xOld,alpha,hit.get().local(),exit.get(),false);
         if(!SESSION.begin(packet,System.nanoTime()))return;
         writeState(p,exit.get(),new Vector3d(mapped.renderPrevious()).add(collisionShift),
@@ -267,7 +382,7 @@ final class ClientPortalPredictionV3 {
         } catch (RuntimeException ignored) {
             // 侧倾是纯表现层：任何异常都不该打断预测链路。
         }
-        PortalTerrainBridge.begin(mc,src,dst,exit.get());
+        PortalTerrainBridge.begin(mc, src, dst, exit.get(), track.link, track.destination(), sign);
         // Send on the same frame/Pre-tick before any exit movement packet. TCP keeps each direction ordered.
         AeroPortalsNetwork.sendSweep(packet);
         COOLDOWN.record(p.getUUID(),tick);COOLDOWN.recordExit(p.getUUID(),dst,sign,tick);
@@ -295,6 +410,7 @@ final class ClientPortalPredictionV3 {
     }
     static void result(PortalPredictionResultPayload result) {
         if(!bind()||!SESSION.complete(result))return;
+        if (result.status() != PortalPredictionResultPayload.Status.ACCEPTED) PortalVisibilityGrace.GLOBAL.clearExit();
         switch(result.status()) {
             case ACCEPTED -> {
                 Vector3d shift=result.correction();
@@ -312,6 +428,7 @@ final class ClientPortalPredictionV3 {
         tracks.clear();queued=null;
     }
     static void authoritativePosition(int teleportId) {
+        PortalVisibilityGrace.GLOBAL.clearExit();
         PortalTraversalDiagnostics.event("client.vanillaPosition",SESSION.pending().map(PortalPredictSweepPayload::sequence).orElse(0L),"teleportId",teleportId);
         SESSION.clear();tracks.clear();queued=null;
     }

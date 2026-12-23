@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * 远端区块的<b>单方块增量更新</b>链路：{@link RemoteChunkData#withBlockState}、
@@ -433,6 +434,41 @@ class RemoteBlockUpdateTest {
         // 另一维度也要推进同一个计数器。
         RemoteChunkStorage.putDecoded(NETHER, sampleChunk(0, 0));
         assertTrue(RemoteChunkStorage.revision() > afterOverwrite, "换维度写入同样要自增");
+    }
+
+    @Test
+    void snapshotIsReadOnlySharedAndInvalidatedOnlyInTheWrittenDimension() {
+        var first = sampleChunk(0, -2);
+        RemoteChunkStorage.putDecoded(OVERWORLD, first);
+        var view = RemoteChunkStorage.snapshot(OVERWORLD);
+        assertSame(view, RemoteChunkStorage.snapshot(OVERWORLD));
+        assertThrows(UnsupportedOperationException.class, view::clear);
+        RemoteChunkStorage.putDecoded(NETHER, sampleChunk(0, -2));
+        assertSame(view, RemoteChunkStorage.snapshot(OVERWORLD));
+        var replacement = sampleChunk(0, -2, "minecraft:diamond_block");
+        RemoteChunkStorage.putDecoded(OVERWORLD, replacement);
+        var key = RemoteChunkStorage.chunkKey(0, -2);
+        assertSame(first, view.get(key));
+        assertSame(replacement, RemoteChunkStorage.snapshot(OVERWORLD).get(key));
+    }
+
+    @Test
+    void snapshotsCannotResurrectRemovedChunksOrPreviousWorlds() {
+        RemoteChunkStorage.putDecoded(OVERWORLD, sampleChunk(2, 3));
+        RemoteChunkStorage.putDecoded(OVERWORLD, sampleChunk(3, 3));
+        var original = RemoteChunkStorage.snapshot(OVERWORLD);
+        assertEquals(0, RemoteChunkStorage.clearRegion(OVERWORLD, 8, 8, 0));
+        assertSame(original, RemoteChunkStorage.snapshot(OVERWORLD));
+        long kept = RemoteChunkStorage.chunkKey(2, 3);
+        assertEquals(1, RemoteChunkStorage.clearExcept(OVERWORLD, java.util.Set.of(kept)));
+        assertEquals(java.util.Set.of(kept), RemoteChunkStorage.snapshot(OVERWORLD).keySet());
+        assertEquals(1, RemoteChunkStorage.clearRegion(OVERWORLD, 2, 3, 0));
+        assertTrue(RemoteChunkStorage.snapshot(OVERWORLD).isEmpty());
+        assertEquals(2, original.size());
+        RemoteChunkStorage.putDecoded(OVERWORLD, sampleChunk(2, 3));
+        assertEquals(1, RemoteChunkStorage.snapshot(OVERWORLD).size());
+        RemoteChunkStorage.clear();
+        assertTrue(RemoteChunkStorage.snapshot(OVERWORLD).isEmpty());
     }
 
     // ------------------------------------------------------------------

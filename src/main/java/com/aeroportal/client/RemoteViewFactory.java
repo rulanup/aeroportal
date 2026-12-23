@@ -42,9 +42,8 @@ final class RemoteViewFactory {
     /**
      * 为 {@code dimension} 造一个只读方块视图。
      *
-     * <p>每次调用都会对远端缓存做一次 {@code snapshot}（一次 HashMap 浅拷贝）。调用频率是
-     * "每 tick 一次拾取 + 每帧一次轮廓形状查询"，拷贝量可忽略；用快照换掉缓存里的并发写，
-     * 是因为渲染线程不该被网络线程的区块写入挡住。
+     * <p>拾取、轮廓和绘制共享同一维度的只读区块快照。仅在该维度写入或卸载后，
+     * 第一次读取会重新生成快照。已发布的快照保持原样。
      */
     static RemoteBlockView create(ResourceKey<Level> dimension) {
         if (dimension == null) {

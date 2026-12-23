@@ -128,6 +128,11 @@ public final class PoseDiffVelocityTracker {
         }
     }
 
+    public void clear() {
+        samples.clear();
+        lastVelocity.clear();
+    }
+
     /**
      * 最近一次 {@link #observe} 算出的速度；从未采样过返回 {@link FrameVelocity#ZERO}。
      *

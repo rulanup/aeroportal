@@ -1,8 +1,8 @@
 package com.aeroportal.client;
 
+import com.aeroportal.compat.sodium.SodiumView;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +35,7 @@ final class RemoteChunkMesh {
 
     private final Map<Batch, float[]> groups;
     private final int quads;
+    private RemoteGpuMesh uploaded;
     /** 烘焙时减掉的锚点（世界坐标）。顶点存的是「相对锚点」的坐标，避免大世界坐标在 float 里抖。 */
     private final double anchorX;
     private final double anchorY;
@@ -61,6 +62,18 @@ final class RemoteChunkMesh {
 
     int quads() {
         return quads;
+    }
+
+    RemoteGpuMesh uploaded() {
+        if (uploaded == null) uploaded = RemoteGpuMesh.upload(this, groups, anchorX, anchorY, anchorZ);
+        return uploaded;
+    }
+
+    void release() {
+        if (uploaded != null) {
+            uploaded.close();
+            uploaded = null;
+        }
     }
 
     boolean isEmpty() {
@@ -196,7 +209,9 @@ final class RemoteChunkMesh {
                         // 叠在同一个锚点附近的同一个点上。
                         poseStack.pushPose();
                         poseStack.translate(pos.getX(), pos.getY(), pos.getZ());
-                        dispatcher.renderBatched(state, pos, view, poseStack, capture, false, random);
+                        // Use the model's own side-occlusion rules. In particular, a surface block in
+                        // a solid wall needs no internal faces. Unknown neighbours read as air.
+                        dispatcher.renderBatched(state, pos, view, poseStack, capture, true, random);
                         poseStack.popPose();
                     }
                 }
@@ -236,13 +251,27 @@ final class RemoteChunkMesh {
      * 若把世界绝对坐标直接交给只含旋转的 model-view，地形会被整体推开 {@code cameraPos} 那么远——
      * 远端门对就是"隔着大片超平坦"或干脆被视锥裁成空气。
      */
-    void draw(MultiBufferSource buffers, double cameraX, double cameraY, double cameraZ) {
-        // Keep each layer consecutive even though the mesh now retains section ownership.
+    static int drawRemaining(List<RemoteGpuMesh.Draw> draws, MultiBufferSource buffers, SodiumView view,
+                             double cameraX, double cameraY, double cameraZ) {
+        // An immediate buffer flushes on layer changes. Finish opaque geometry for ALL columns
+        // before sorting glass so it blends against the actual scenery, even on the CPU fallback.
+        if (draws.isEmpty()) return 0;
+        int drawn = 0;
         for (RenderType layer : RenderType.chunkBufferLayers()) {
-            if (groups.keySet().stream().anyMatch(batch -> batch.layer() == layer)) {
-                drawLayer(layer, sectionY -> true, buffers.getBuffer(layer), cameraX, cameraY, cameraZ);
+            VertexConsumer consumer = null;
+            for (var draw : draws) {
+                if (draw.mesh() != null && RemoteGpuMesh.opaque(layer)) continue;
+                var mesh = draw.source();
+                for (Batch batch : mesh.groups.keySet()) {
+                    if (batch.layer() != layer) continue;
+                    if (consumer == null) consumer = buffers.getBuffer(layer);
+                    drawn += mesh.drawLayer(layer, view == null ? sy -> true
+                            : sy -> !view.built(draw.cx(), sy, draw.cz()), consumer, cameraX, cameraY, cameraZ);
+                    break;
+                }
             }
         }
+        return drawn;
     }
 
     java.util.Set<Batch> batches() {
@@ -278,52 +307,49 @@ final class RemoteChunkMesh {
      * 连 {@code putBulkData} 的默认实现也是经由它们写出的，所以这里捕获到的就是最终顶点。
      */
     private static final class Capture implements VertexConsumer {
-        private final List<float[]> vertices = new ArrayList<>();
-        private float[] current;
+        // A dense array avoids one allocation per captured vertex during a remote rebuild.
+        private float[] data = new float[64 * FLOATS_PER_VERTEX];
+        private int base = -FLOATS_PER_VERTEX;
 
-        private float[] begin() {
-            current = new float[FLOATS_PER_VERTEX];
-            vertices.add(current);
-            return current;
+        private void begin() {
+            base += FLOATS_PER_VERTEX;
+            if (base + FLOATS_PER_VERTEX > data.length) data = java.util.Arrays.copyOf(data, data.length * 2);
         }
 
-        private float[] slot() {
-            if (current == null) {
-                return begin();
-            }
-            return current;
+        private void ensureVertex() {
+            if (base < 0) begin();
         }
 
         @Override
         public VertexConsumer addVertex(float x, float y, float z) {
-            float[] vertex = begin();
-            vertex[0] = x;
-            vertex[1] = y;
-            vertex[2] = z;
-            vertex[5] = 0.0F;
-            vertex[6] = 0.0F;
-            vertex[7] = 255.0F;
-            vertex[8] = 255.0F;
-            vertex[9] = 255.0F;
-            vertex[10] = 255.0F;
+            begin();
+            data[base] = x;
+            data[base + 1] = y;
+            data[base + 2] = z;
+            data[base + 5] = 0.0F;
+            data[base + 6] = 0.0F;
+            data[base + 7] = 255.0F;
+            data[base + 8] = 255.0F;
+            data[base + 9] = 255.0F;
+            data[base + 10] = 255.0F;
             return this;
         }
 
         @Override
         public VertexConsumer setColor(int red, int green, int blue, int alpha) {
-            float[] vertex = slot();
-            vertex[7] = red;
-            vertex[8] = green;
-            vertex[9] = blue;
-            vertex[10] = alpha;
+            ensureVertex();
+            data[base + 7] = red;
+            data[base + 8] = green;
+            data[base + 9] = blue;
+            data[base + 10] = alpha;
             return this;
         }
 
         @Override
         public VertexConsumer setUv(float u, float v) {
-            float[] vertex = slot();
-            vertex[3] = u;
-            vertex[4] = v;
+            ensureVertex();
+            data[base + 3] = u;
+            data[base + 4] = v;
             return this;
         }
 
@@ -334,27 +360,23 @@ final class RemoteChunkMesh {
 
         @Override
         public VertexConsumer setUv2(int u, int v) {
-            float[] vertex = slot();
-            vertex[5] = u;
-            vertex[6] = v;
+            ensureVertex();
+            data[base + 5] = u;
+            data[base + 6] = v;
             return this;
         }
 
         @Override
         public VertexConsumer setNormal(float normalX, float normalY, float normalZ) {
-            float[] vertex = slot();
-            vertex[11] = normalX;
-            vertex[12] = normalY;
-            vertex[13] = normalZ;
+            ensureVertex();
+            data[base + 11] = normalX;
+            data[base + 12] = normalY;
+            data[base + 13] = normalZ;
             return this;
         }
 
         private float[] toArray() {
-            float[] data = new float[vertices.size() * FLOATS_PER_VERTEX];
-            for (int i = 0; i < vertices.size(); i++) {
-                System.arraycopy(vertices.get(i), 0, data, i * FLOATS_PER_VERTEX, FLOATS_PER_VERTEX);
-            }
-            return data;
+            return java.util.Arrays.copyOf(data, base + FLOATS_PER_VERTEX);
         }
     }
 }

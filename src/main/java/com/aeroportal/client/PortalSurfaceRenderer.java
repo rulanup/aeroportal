@@ -157,10 +157,11 @@ public final class PortalSurfaceRenderer {
                 shader.PROJECTION_MATRIX.set(projection);
             }
             shader.apply();
-
-            emitApertureCells(geometry, cameraPos);
-
-            shader.clear();
+            try {
+                emitApertureCells(geometry, cameraPos);
+            } finally {
+                shader.clear();
+            }
         } finally {
             GL11.glDisable(GL32.GL_DEPTH_CLAMP);
             RenderSystem.enableBlend();
@@ -352,11 +353,12 @@ public final class PortalSurfaceRenderer {
                 shader.PROJECTION_MATRIX.set(projection);
             }
             shader.apply();
-
-            Vector3d[] corners = quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN, 0.0);
-            emitSolidQuad(corners, cameraPos, 0, 0, 0, 255);
-
-            shader.clear();
+            try {
+                Vector3d[] corners = quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN, 0.0);
+                emitSolidQuad(corners, cameraPos, 0, 0, 0, 255);
+            } finally {
+                shader.clear();
+            }
         } finally {
             GL11.glDisable(GL32.GL_DEPTH_CLAMP);
             RenderSystem.enableBlend();

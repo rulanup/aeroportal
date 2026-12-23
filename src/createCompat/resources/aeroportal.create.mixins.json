@@ -5,6 +5,11 @@
   "compatibilityLevel": "JAVA_21",
   "plugin": "com.aeroportal.compat.create.bridge.CreateMixinPlugin",
   "mixins": [
+    "CarriagePassengersAccessor",
+    "DimensionalCarriageMixin",
+    "TrackBlockPortalMixin",
+    "TrackBlockEntityPortalMixin",
+    "TrackPropagatorPortalMixin",
     "PulleyPortalMixin",
     "LiftActuatorMixin",
     "LiftEntityMixin",
@@ -16,6 +21,8 @@
     "RotationPropagatorMixin"
   ],
   "client": [
+    "LiftCameraMixin",
+    "LiftProjectionMixin",
     "LiftControlsRendererMixin",
     "LiftControlsMovementMixin",
     "LiftRopeOffsetMixin",

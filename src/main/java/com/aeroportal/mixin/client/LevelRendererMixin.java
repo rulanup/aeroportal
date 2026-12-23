@@ -6,6 +6,7 @@ import com.aeroportal.client.PortalRenderHook;
 import com.aeroportal.client.PortalSectionProbe;
 import com.aeroportal.client.SectionListLock;
 import com.aeroportal.client.PortalTerrainBridge;
+import com.aeroportal.compat.sodium.SodiumCompat;
 import com.mojang.blaze3d.vertex.PoseStack;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.util.ArrayList;
@@ -220,21 +221,14 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
         if (this.viewArea == null || this.viewArea.sections == null || this.viewArea.sections.length == 0) {
             return false;
         }
-        int minX = Integer.MAX_VALUE;
-        int maxX = Integer.MIN_VALUE;
-        int minZ = Integer.MAX_VALUE;
-        int maxZ = Integer.MIN_VALUE;
-        for (SectionRenderDispatcher.RenderSection section : this.viewArea.sections) {
-            if (section == null) {
-                continue;
-            }
-            BlockPos origin = section.getOrigin();
-            minX = Math.min(minX, origin.getX());
-            maxX = Math.max(maxX, origin.getX());
-            minZ = Math.min(minZ, origin.getZ());
-            maxZ = Math.max(maxZ, origin.getZ());
-        }
-        return x >= minX && x <= maxX + 16 && z >= minZ && z <= maxZ + 16;
+        if (SodiumCompat.installed() || !Double.isFinite(x) || !Double.isFinite(z)) return false;
+        // getRenderSectionAt wraps outside coordinates onto the ring. Check the actual origin,
+        // otherwise an exit hundreds of blocks away would steal terrain from the main camera.
+        var pos = BlockPos.containing(x, viewArea.getLevelHeightAccessor().getMinBuildHeight(), z);
+        var slot = ((ViewAreaAccess) viewArea).aeroportal$sectionAt(pos);
+        if (slot == null) return false;
+        BlockPos origin = slot.getOrigin();
+        return SectionListLock.containsColumn(origin.getX(), origin.getZ(), x, z);
     }
 
     /**
@@ -289,7 +283,7 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
     private void aeroportal$restoreVisibleSectionsAfterSetup(Camera camera, Frustum frustum,
                                                              boolean hasCapturedFrustum, boolean spectator,
                                                              CallbackInfo ci) {
-        if (!PortalRenderHook.isRenderingPortalView()) {
+        if (SodiumCompat.installed() || !PortalRenderHook.isRenderingPortalView()) {
             return;
         }
         int depth = PortalRenderHook.currentRenderDepth();
@@ -310,6 +304,7 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
     private void aeroportal$restoreVisibleSectionsBeforeDraw(RenderType type, double camX, double camY, double camZ,
                                                              Matrix4f frustumMatrix, Matrix4f projectionMatrix,
                                                              CallbackInfo ci) {
+        if (SodiumCompat.installed()) return;
         if (!PortalRenderHook.isRenderingPortalView()) {
             PortalTerrainBridge.beforeLayer(this, type, camX, camY, camZ, frustumMatrix, projectionMatrix);
             return;
@@ -320,14 +315,6 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
             return;
         }
         SectionListLock.restoreSnapshot(true, depth, this.visibleSections);
-    }
-
-    // Before dispatching AFTER_*_BLOCKS: translucent's event composes portals, so RETURN is too late.
-    @Inject(method = "renderSectionLayer", at = @At(value = "INVOKE", target =
-            "Lnet/neoforged/neoforge/client/ClientHooks;dispatchRenderStage(Lnet/minecraft/client/renderer/RenderType;Lnet/minecraft/client/renderer/LevelRenderer;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;ILnet/minecraft/client/Camera;Lnet/minecraft/client/renderer/culling/Frustum;)V"))
-    private void aeroportal$bridgeMainTerrainLayer(RenderType type, double camX, double camY, double camZ,
-                                                  Matrix4f frustumMatrix, Matrix4f projectionMatrix, CallbackInfo ci) {
-        PortalTerrainBridge.afterLayer(type, camX, camY, camZ, frustumMatrix, projectionMatrix);
     }
 
     /**
@@ -348,7 +335,7 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
     private void aeroportal$probeSectionLayerDraw(RenderType type, double camX, double camY, double camZ,
                                                   Matrix4f frustumMatrix, Matrix4f projectionMatrix,
                                                   CallbackInfo ci) {
-        if (!PortalRenderHook.isRenderingPortalView()) {
+        if (SodiumCompat.installed() || !PortalRenderHook.isRenderingPortalView()) {
             return;
         }
         if (type != RenderType.solid()) {
@@ -402,6 +389,18 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
         // 按递归深度隔离写入：每个离屏通道（含嵌套）各占一个槽位。
         // 这是"857 → 13"那对假读数的根治点——两个数从此不可能再来自不同通道。
         PortalSectionProbe.recordDraw(depth, this.visibleSections.size(), drawable, center);
+    }
+
+    @Inject(method = "renderLevel", at = @At(value = "INVOKE", shift = At.Shift.AFTER,
+            target = "Lorg/joml/Matrix4fStack;pushMatrix()Lorg/joml/Matrix4fStack;"))
+    private void aeroportal$worldMatrixEntered(CallbackInfo ci) {
+        PortalRenderHook.worldMatrixPushed(true);
+    }
+
+    @Inject(method = "renderLevel", at = @At(value = "INVOKE", shift = At.Shift.AFTER,
+            target = "Lorg/joml/Matrix4fStack;popMatrix()Lorg/joml/Matrix4fStack;"))
+    private void aeroportal$worldMatrixLeft(CallbackInfo ci) {
+        PortalRenderHook.worldMatrixPushed(false);
     }
 
     @Inject(method = "renderEntity", at = @At("RETURN"))

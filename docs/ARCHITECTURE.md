@@ -1,5 +1,7 @@
 # 架构说明
 
+> **版本提示**　下文保留早期高度场方案和演进记录。当前跨维视图由目的地区块快照、独立地形网格、远端实体与目标光照共同绘制。同维视图按客户端渲染后端选择区段列表。当前调用链、门面裁剪、资源释放和适配版本见 [Sodium 客户端渲染](SODIUM.md)。
+
 本文说明 Aero Portals 的三层结构、关键类职责，以及几个**看起来奇怪但其实有原因**的设计决策。
 "为什么"部分只写有证据的：要么有单测钉死，要么踩过坑之后才变成现在这样（对应 [PITFALLS.md](PITFALLS.md)）。
 
@@ -88,7 +90,7 @@ v' = R_dst→src⁻¹ ( v - v_src_frame(p) ) + v_dst_frame(p')
 | `compat/SableCompat` | Sable 子层级的**真实接入层**：编译期依赖官方 `sable-companion`，按 tick 缓存 `UUID → SubLevelAccess` 索引，提供姿态、速度、建门时的坐标换算（见 3.2） |
 | `block/PortalFrameBlock` | 门框方块：连接器右键采集两个对角角点 → 校验竖直矩形 → 建 `PortalLink`；选点状态读写自手持 `ItemStack` 的数据组件 |
 | `registry/ModBlocks`、`ModItems`、`ModDataComponents`、`ModCreativeTabs` | 门框方块、传送门连接器（`item/PortalConnectorItem`）、选点状态的数据组件、`aeroportal:main` 创造页。自注册走 `FMLConstructModEvent` 取 mod 总线（1.21.1 的 `DeferredRegister` 只有 `register(IEventBus)`） |
-| `AeroPortalsNetwork` | `RegisterPayloadHandlersEvent`（**MOD 总线**）注册 4 个 payload；处理订阅请求 |
+| `AeroPortalsNetwork` | `RegisterPayloadHandlersEvent`（**MOD 总线**）注册网络载荷，处理链接、订阅、同步和预测。静态门不发送运动姿态包 |
 
 传送分两条路径：
 

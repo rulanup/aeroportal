@@ -1,5 +1,6 @@
 package com.aeroportal.client;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -25,6 +26,8 @@ public final class RemoteChunkStorage {
     private static final Logger LOGGER = LoggerFactory.getLogger("aeroportal-remote");
 
     private static final Map<ResourceKey<Level>, Map<Long, RemoteChunkData>> CHUNKS = new ConcurrentHashMap<>();
+    // Shared by the environment, terrain, picking and sibling views until this dimension changes.
+    private static final Map<ResourceKey<Level>, Map<Long, RemoteChunkData>> SNAPSHOTS = new ConcurrentHashMap<>();
 
     /** 内容版本：任何一次写入/释放都会自增，渲染侧用它做缓存失效。 */
     private static volatile long revision;
@@ -51,9 +54,7 @@ public final class RemoteChunkStorage {
             LOGGER.warn("skipping undecodable remote chunk {} {}", chunkX, chunkZ, broken);
             return;
         }
-        CHUNKS.computeIfAbsent(dimension, ignored -> new ConcurrentHashMap<>())
-                .put(key(chunkX, chunkZ), decoded);
-        revision++;
+        putDecoded(dimension, decoded);
     }
 
     /**
@@ -66,17 +67,18 @@ public final class RemoteChunkStorage {
      * <p>为什么 revision 必须自增：它同时是渲染侧的粗粒度失效信号（地形桥、维度状态重算）；
      * 漏掉这一步会让某些依赖 revision 的路径看不到这次改动。
      */
-    public static void putDecoded(ResourceKey<Level> dimension, RemoteChunkData data) {
+    public static synchronized void putDecoded(ResourceKey<Level> dimension, RemoteChunkData data) {
         if (dimension == null || data == null) {
             return;
         }
         CHUNKS.computeIfAbsent(dimension, ignored -> new ConcurrentHashMap<>())
                 .put(key(data.chunkX(), data.chunkZ()), data);
+        SNAPSHOTS.remove(dimension);
         revision++;
     }
 
     /** 释放一片区域（服务端的卸载通知）：玩家离开门口或门解链时调用。 */
-    public static int clearRegion(ResourceKey<Level> dimension, int centerChunkX, int centerChunkZ, int radius) {
+    public static synchronized int clearRegion(ResourceKey<Level> dimension, int centerChunkX, int centerChunkZ, int radius) {
         Map<Long, RemoteChunkData> chunks = CHUNKS.get(dimension);
         if (chunks == null) {
             return 0;
@@ -91,6 +93,7 @@ public final class RemoteChunkStorage {
             }
         }
         if (removed > 0) {
+            SNAPSHOTS.remove(dimension);
             revision++;
         }
         if (chunks.isEmpty()) {
@@ -107,7 +110,7 @@ public final class RemoteChunkStorage {
      * 表现为"删了一扇门，旁边那扇门里出现一条虚空裂缝"。保留集合由
      * {@link PortalRemovalCleanup} 按<b>剩余门</b>重算，等价于一次引用计数回收。
      */
-    public static int clearExcept(ResourceKey<Level> dimension, Set<Long> keep) {
+    public static synchronized int clearExcept(ResourceKey<Level> dimension, Set<Long> keep) {
         Map<Long, RemoteChunkData> chunks = CHUNKS.get(dimension);
         if (chunks == null) {
             return 0;
@@ -122,6 +125,7 @@ public final class RemoteChunkStorage {
             }
         }
         if (removed > 0) {
+            SNAPSHOTS.remove(dimension);
             revision++;
         }
         if (chunks.isEmpty()) {
@@ -153,10 +157,18 @@ public final class RemoteChunkStorage {
         return revision;
     }
 
-    /** 渲染侧用的只读快照：一次帧内不再加锁。 */
+    /** Lock-free for repeated reads. Published maps are never edited in place. */
     public static Map<Long, RemoteChunkData> snapshot(ResourceKey<Level> dimension) {
+        var cached = SNAPSHOTS.get(dimension);
+        if (cached != null) return cached;
+        return CHUNKS.containsKey(dimension) ? publish(dimension) : Map.of();
+    }
+
+    // Mutations and the first copy share one lock. A slow reader cannot republish after unload.
+    private static synchronized Map<Long, RemoteChunkData> publish(ResourceKey<Level> dimension) {
         Map<Long, RemoteChunkData> chunks = CHUNKS.get(dimension);
-        return chunks == null ? Map.of() : new HashMap<>(chunks);
+        if (chunks == null) return Map.of();
+        return SNAPSHOTS.computeIfAbsent(dimension, ignored -> Collections.unmodifiableMap(new HashMap<>(chunks)));
     }
 
     public static RemoteChunkData get(ResourceKey<Level> dimension, int chunkX, int chunkZ) {
@@ -164,8 +176,9 @@ public final class RemoteChunkStorage {
         return chunks == null ? null : chunks.get(key(chunkX, chunkZ));
     }
 
-    public static void clear() {
+    public static synchronized void clear() {
         CHUNKS.clear();
+        SNAPSHOTS.clear();
         revision++;
     }
 }

@@ -213,6 +213,15 @@ public final class PortalTeleportService {
         return instance;
     }
 
+    /** Called after the owning server has stopped and its event handlers have been removed. */
+    public void detach() {
+        if (instance == this) instance = null;
+    }
+
+    public java.util.Optional<PortalPoseHistory.Sample> predictionSample(PortalLink link, boolean sideA, long tick) {
+        return poseHistory.publishedForClient(link, sideA, tick);
+    }
+
     @SubscribeEvent
     public void onServerTick(ServerTickEvent.Post event) {
         if (com.aeroportal.compat.IpCompat.pipelineDelegated()) {
@@ -231,6 +240,7 @@ public final class PortalTeleportService {
         }
         // 超远门对：玩家站到任一侧门口时预热对侧区块，穿门那一刻才不用同步生成地形。
         PortalChunkWarmer.tick(server, allLinks, links.frameProvider());
+        PortalPosePublisher.publish(server, allLinks, poseHistory);
         // 同一时刻把对侧区块流式推给该玩家：客户端视距外的区块原版不会下发，透视就只剩天空。
         PortalViewStreamer.tick(server, allLinks, links.frameProvider());
         // 先收集本 tick 所有合法候选，再按射线参数 t 取"最先碰到的那一扇门"。
@@ -340,7 +350,9 @@ public final class PortalTeleportService {
 
         long now = server.overworld().getGameTime();
         for (Entity entity : level.getEntitiesOfClass(Entity.class, search)) {
-            if (CreateCompat.isLiftOrPassenger(entity)) {
+            // Create manages both dimensional carriage instances and transfers their riders.
+            // A second changeDimension here can remount the player on a rejected UUID duplicate.
+            if (CreateCompat.skipPortalSweep(entity)) {
                 continue;
             }
             // 乘客跟着载具走，不单独处理。
@@ -1129,6 +1141,8 @@ public final class PortalTeleportService {
         if(!PortalTraversalDiagnostics.enabled())return;
         ServerGamePacketListenerAccessor a=(ServerGamePacketListenerAccessor)player.connection;
         PortalTraversalDiagnostics.event(phase,payload.sequence(),reason,payload.linkId(),player.level().dimension().location(),
+                "serverTick="+player.serverLevel().getGameTime(),
+                "sampleTimes="+payload.previousTime()+" -> "+payload.currentTime(),
                 "source="+payload.previousFeet()+" -> "+payload.currentFeet(),"hit="+payload.intersectionLocal(),
                 "mapping="+payload.mappingFeet(),"claim="+payload.claimedExit(),result,
                 "ownOld="+new Vec3(player.xo,player.yo,player.zo)+" / "+new Vec3(player.xOld,player.yOld,player.zOld),

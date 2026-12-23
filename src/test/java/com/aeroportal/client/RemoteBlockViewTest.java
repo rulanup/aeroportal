@@ -15,6 +15,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 class RemoteBlockViewTest {
 
     @Test
+    void negativeWorldAndClippedColumnExposeHeightRatherThanTheAbsoluteCeiling() {
+        var full = new RemoteBlockView(Map.of(), -64, 320);
+        assertEquals(384, full.getHeight());
+        assertEquals(320, full.getMaxBuildHeight());
+        var belowZero = new RemoteBlockView(Map.of(), -64, -9);
+        assertEquals(55, belowZero.getHeight());
+        assertEquals(-9, belowZero.getMaxBuildHeight());
+    }
+
+    @Test
     void missingSkyLightUsesTargetDimensionCapability() {
         ResourceKey<Level> nether = ResourceKey.create(Registries.DIMENSION,
                 ResourceLocation.withDefaultNamespace("the_nether"));

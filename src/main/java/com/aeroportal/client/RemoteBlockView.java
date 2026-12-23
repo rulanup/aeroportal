@@ -79,7 +79,12 @@ final class RemoteBlockView implements BlockAndTintGetter {
     }
 
     private boolean localLoaded(BlockPos pos) {
-        return local != null && local.hasChunkAt(pos);
+        return local != null && loaded(local, pos.getX() >> 4, pos.getZ() >> 4);
+    }
+
+    /** ClientLevel.hasChunk always returns true on 1.21.1, including the empty placeholder. */
+    static boolean loaded(net.minecraft.world.level.Level level, int cx, int cz) {
+        return level.getChunkSource().getChunkNow(cx, cz) != null;
     }
 
     private static long key(int chunkX, int chunkZ) {
@@ -122,7 +127,7 @@ final class RemoteBlockView implements BlockAndTintGetter {
 
     @Override
     public int getHeight() {
-        return maxY;
+        return maxY - minY;
     }
 
     @Override

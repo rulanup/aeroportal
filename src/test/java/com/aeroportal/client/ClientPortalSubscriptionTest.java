@@ -51,6 +51,7 @@ class ClientPortalSubscriptionTest {
     @AfterEach
     void clearLifecycleState() throws ReflectiveOperationException {
         RemoteChunkStorage.clear();
+        RemoteTerrainCache.clear();
         RemoteDimensionStateCache.clear();
         RemoteTerrainRenderer.reset();
         subscriptionField("previousIds").set(null, Set.of());
@@ -80,6 +81,7 @@ class ClientPortalSubscriptionTest {
         events.post(new LevelEvent.Unload(level(false)));
 
         assertEquals(2, RemoteChunkStorage.size());
+        assertEquals(2, RemoteTerrainCache.size());
         assertSame(oldChunk, RemoteChunkStorage.get(Level.NETHER, 0, 0));
         assertSame(oldState, RemoteDimensionStateCache.get(Level.NETHER));
         assertEquals(2, RemoteMeshCache.size());
@@ -131,6 +133,8 @@ class ClientPortalSubscriptionTest {
                     true, false, false, 0.0F, 10L, 10L, 0.0F, 0.0F));
             // 空气区块仍会生成真实 CPU 网格缓存项，不需要模型、Minecraft 实例或 GL 上下文。
             RemoteChunkStorage.put(dimension, 0, 0, new CompoundTag());
+            RemoteTerrainCache.put(new com.aeroportal.net.PortalTerrainPayload(
+                    dimension.location().toString(), 0, 0, 0, 1, new byte[]{1}));
             RemoteMeshCache.meshFor(dimension, RemoteChunkStorage.get(dimension, 0, 0),
                     null, 0, 16, null, 0, 0, 0);
         }
@@ -146,6 +150,7 @@ class ClientPortalSubscriptionTest {
 
     private static void assertRemoteCachesCleared(RemoteChunkMesh oldLocalMesh) {
         assertEquals(0, RemoteChunkStorage.size(), "world teardown must discard remote chunks");
+        assertEquals(0, RemoteTerrainCache.size(), "world teardown must discard legacy terrain too");
         assertNull(RemoteDimensionStateCache.get(Level.OVERWORLD));
         assertNull(RemoteDimensionStateCache.get(Level.NETHER));
         assertEquals(0, RemoteMeshCache.size(), "world teardown must discard streamed meshes");

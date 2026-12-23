@@ -1,0 +1,20 @@
+{
+  "required": true,
+  "package": "com.aeroportal.compat.sodium.mixin",
+  "plugin": "com.aeroportal.compat.sodium.SodiumMixinPlugin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "SodiumWorldRendererMixin",
+    "WorldRendererAccess",
+    "SectionManagerAccess",
+    "SectionJobsMixin",
+    "ModernJobAccess",
+    "SortedListsAccess",
+    "SliceAccess",
+    "BlockRendererMixin",
+    "EntityCullingViewMixin",
+    "ModernListAccess",
+    "ModernRegionMixin"
+  ],
+  "injectors": { "defaultRequire": 1 }
+}

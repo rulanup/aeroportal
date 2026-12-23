@@ -21,6 +21,34 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class SectionListLockTest {
 
+    @Test
+    void exactSlotRejectsRingAliasesAndUsesHalfOpenNegativeEdges() {
+        assertTrue(SectionListLock.containsColumn(-16, 16, -16, 16));
+        assertTrue(SectionListLock.containsColumn(-16, 16, -.001, 31.999));
+        assertFalse(SectionListLock.containsColumn(-16, 16, 0, 31));
+        assertFalse(SectionListLock.containsColumn(-16, 16, -16, 32));
+        assertFalse(SectionListLock.containsColumn(-16, 16, 192, 16));
+    }
+
+    @Test
+    void repeatedGraphUpdatesUseOnlyTheCurrentPassAndItsOwnDepth() {
+        SectionListLock.resetAll();
+        try {
+            var list = new ArrayList<>(List.of(2, 7));
+            SectionListLock.captureSnapshot(true, 1, list);
+            list.clear();
+            assertTrue(SectionListLock.reuseCollection(1, list));
+            assertEquals(List.of(2, 7), list);
+            SectionListLock.markForcedEmpty(2);
+            assertTrue(SectionListLock.reuseCollection(2, list));
+            assertTrue(list.isEmpty());
+            SectionListLock.clearDepth(1);
+            assertFalse(SectionListLock.reuseCollection(1, list));
+        } finally {
+            SectionListLock.resetAll();
+        }
+    }
+
     @BeforeEach
     void setUp() {
         SectionListLock.resetAll();

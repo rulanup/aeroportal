@@ -39,4 +39,52 @@ class PortalPoseHistoryTest {
         var f=history.at(l,false,100.5,100).orElseThrow();
         assertEquals(32,f.source().origin().x,1e-12);assertEquals(2,f.destination().origin().z,1e-12);
     }
+
+    @Test void integratedPredictionUsesThePublishedTickAndCannotMutateValidationHistory() {
+        var history = new PortalPoseHistory();
+        var link = link();
+        history.remember(link, 16, pose(4));
+        history.remember(link, 17, pose(6));
+        var first = history.predictionSample(link, true, 16).orElseThrow();
+        assertEquals(4, first.source().position().z);
+        first.source().position().z = 99;
+        assertEquals(4, history.at(link, true, 16, 17).orElseThrow().source().origin().z);
+        var latest = history.predictionSample(link, false, 18).orElseThrow();
+        assertEquals(17, latest.tick());
+        assertEquals(6, latest.destination().position().z);
+        assertTrue(history.predictionSample(link, false, 19).isEmpty());
+        assertTrue(history.predictionSample(link, true, 15).isEmpty());
+        history.retain(java.util.Set.of());
+        assertTrue(history.predictionSample(link, true, 17).isEmpty());
+    }
+
+    @Test void integratedCatchUpSelectsAnActualPublishedIntervalBeforeTestingGeometry() {
+        var history = new PortalPoseHistory();
+        var link = link();
+        history.remember(link, 158, pose(4));
+        history.remember(link, 159, pose(6));
+        var current = history.publishedForClient(link, true, 162).orElseThrow();
+        assertEquals(159, current.tick());
+        assertEquals(6, current.source().position().z);
+        var previous = history.publishedForClient(link, true, current.tick() - 1).orElseThrow();
+        assertEquals(158, previous.tick());
+        assertEquals(4, previous.source().position().z);
+        assertTrue(history.at(link, true, 162.99, 159).isEmpty());
+        assertTrue(history.publishedForClient(link, false, 200).isEmpty());
+        history.retain(java.util.Set.of());
+        assertTrue(history.publishedForClient(link, true, 159).isEmpty());
+    }
+
+    @Test void missingShipStopsNewPredictionsWithoutInvalidatingPreviousValidationPoses() {
+        var history = new PortalPoseHistory();
+        var link = link();
+        history.remember(link, 15, pose(10));
+        history.remember(link, 16, space -> Optional.empty());
+        assertTrue(history.publishedForClient(link, true, 17).isEmpty());
+        assertEquals(10, history.at(link, true, 15, 17).orElseThrow().source().origin().z);
+        history.remember(link, 17, pose(12));
+        assertTrue(history.publishedForClient(link, true, 16).isEmpty());
+        history.clear();
+        assertTrue(history.publishedForClient(link, true, 17).isEmpty());
+    }
 }
