@@ -110,6 +110,18 @@ public final class PortalSavedData extends SavedData {
         return removeByPairId(pairId);
     }
 
+    /** Called by the level-2 operator command. Never replace even one existing owner. */
+    public int assignUnowned(UUID linkId, UUID player) {
+        PortalLink selected = links.get(linkId);
+        if (selected == null || player == null) return 0;
+        var group = links.values().stream()
+                .filter(link -> selected.pairId().equals(link.pairId())).toList();
+        if (group.stream().anyMatch(link -> owners.containsKey(link.id()))) return 0;
+        for (var link : group) owners.put(link.id(), player);
+        setDirty();
+        return group.size();
+    }
+
     public void setOwner(UUID id, UUID owner) {
         if (!links.containsKey(id) || owner == null) return;
         owners.put(id, owner);

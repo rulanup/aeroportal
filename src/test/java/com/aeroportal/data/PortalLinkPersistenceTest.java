@@ -65,6 +65,30 @@ class PortalLinkPersistenceTest {
         return data.save(new CompoundTag(), NO_REGISTRIES);
     }
 
+    @Test
+    void legacyPairStaysLockedUntilExplicitAssignmentAndSurvivesReload() {
+        UUID first = UUID.randomUUID(), second = UUID.randomUUID(), pair = UUID.randomUUID();
+        UUID owner = UUID.randomUUID(), other = UUID.randomUUID();
+        var a = worldDoor(0, 64, 0, 3, 4);
+        var b = worldDoor(10, 30, 20, 3, 4);
+        var legacy = new PortalSavedData();
+        legacy.put(new PortalLink(first, pair, a, b, OVERWORLD, NETHER));
+        legacy.put(new PortalLink(second, pair, b, a, NETHER, OVERWORLD));
+        var data = PortalSavedData.load(saveToTag(legacy), NO_REGISTRIES);
+        assertFalse(data.editable(first, owner, false));
+        assertTrue(data.editable(first, owner, true));
+        assertEquals(0, data.assignUnowned(UUID.randomUUID(), owner));
+        assertEquals(2, data.assignUnowned(second, owner));
+        var restored = PortalSavedData.load(saveToTag(data), NO_REGISTRIES);
+        assertTrue(restored.editable(first, owner, false));
+        assertTrue(restored.editable(second, owner, false));
+        assertFalse(restored.editable(first, other, false));
+        assertEquals(0, restored.assignUnowned(first, other));
+        legacy.setOwner(second, owner);
+        assertEquals(0, legacy.assignUnowned(first, other));
+        assertFalse(legacy.editable(first, other, false));
+    }
+
     // ---- 1. 空表 ----
 
     @Test

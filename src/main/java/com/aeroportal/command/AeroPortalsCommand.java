@@ -20,6 +20,8 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.EntityArgument;
+import net.minecraft.commands.arguments.UuidArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.Registries;
@@ -317,6 +319,19 @@ public final class AeroPortalsCommand {
         return new Vector3d(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
     }
 
+    private static int assignLegacy(CommandSourceStack source, UUID id, ServerPlayer owner) {
+        var links = AeroPortals.links();
+        if (links == null || !source.hasPermission(2)) return 0;
+        int count = links.data().assignUnowned(id, owner.getUUID());
+        if (count == 0) {
+            source.sendFailure(Component.literal("Unknown link or an owner already exists. Use the full link UUID."));
+            return 0;
+        }
+        source.sendSuccess(() -> Component.literal("Assigned " + count + " link(s) for " + id
+                + " to " + owner.getGameProfile().getName()), true);
+        return count;
+    }
+
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(Commands.literal("aeroportal")
                 .requires(source -> source.hasPermission(2))
@@ -324,6 +339,13 @@ public final class AeroPortalsCommand {
                         .then(Commands.argument("coords", StringArgumentType.greedyString())
                                 .executes(AeroPortalsCommand::create)))
                 .then(Commands.literal("list").executes(AeroPortalsCommand::list))
+                .then(Commands.literal("assignlegacy")
+                        .requires(source -> source.hasPermission(2))
+                        .then(Commands.argument("link", UuidArgument.uuid())
+                                .then(Commands.argument("owner", EntityArgument.player())
+                                        .executes(ctx -> assignLegacy(ctx.getSource(),
+                                                UuidArgument.getUuid(ctx, "link"),
+                                                EntityArgument.getPlayer(ctx, "owner"))))))
                 // remove 三种用法：
                 //   remove             → 拆准星指向（其次脚下最近）的那扇门，只解绑，对侧留作单向通道
                 //   remove cascade     → 同上，但把对侧那条记录一起删掉
