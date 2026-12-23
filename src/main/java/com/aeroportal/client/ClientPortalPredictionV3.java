@@ -239,7 +239,7 @@ final class ClientPortalPredictionV3 {
         Minecraft mc=Minecraft.getInstance();LocalPlayer p=owner;Track track=candidate.track();
         // Create can move a standing player across the exit plane again after the cabin's
         // handoff. Match the server's ownership check before issuing an independent sweep.
-        if (com.aeroportal.compat.create.CreateCompat.isLiftOrPassenger(p)) {
+        if (com.aeroportal.compat.create.CreateCompat.isTrainOrPassenger(p)) {
             PortalTraversalDiagnostics.event("client.v3_candidate_cleared", 0L,
                     "reason", "lift_contact", "link", track.link.id());
             tracks.clear();

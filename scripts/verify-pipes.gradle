@@ -1,0 +1,37 @@
+// gradlew.bat --offline -I scripts/verify-pipes.gradle -PpipesOnly runGameTestServer
+import java.nio.file.Files
+
+allprojects { p ->
+    p.plugins.withId('net.neoforged.moddev') {
+        def mods = ['create-1.21.1-6.0.10.jar', 'Mekanism-1.21.1-10.7.19.85.jar'].collect { p.file("libs/$it") }
+        mods.each { if (!it.isFile()) throw new GradleException("Missing $it") }
+        def base = p.file(p.findProperty('pipeTestDir') ?: 'build/pipe-verify')
+        def server = new File(base, 'server')
+        p.afterEvaluate {
+            p.sourceSets.main.java.srcDir 'src/pipeTest/java'
+            if (p.hasProperty('pipesOnly')) {
+                p.sourceSets.main.java.exclude('com/aeroportal/gametest/*GameTest.java',
+                        'com/aeroportal/compat/create/gametest/*GameTest.java')
+            }
+        }
+        p.neoForge.runs.configureEach { run ->
+            if (run.name == 'gameTestServer') {
+                run.gameDirectory = server
+                run.systemProperty 'neoforge.enabledGameTestNamespaces', 'aeroportal'
+                run.jvmArguments.addAll('-Xms128m', '-Xmx2600m', '-XX:ActiveProcessorCount=4')
+                run.programArguments.addAll('--world', 'pipes-' + UUID.randomUUID())
+            }
+        }
+        p.tasks.matching { it.name == 'runGameTestServer' }.configureEach {
+            doFirst {
+                def dir = new File(server, 'mods').toPath()
+                Files.createDirectories(dir)
+                mods.each { mod ->
+                    def dest = dir.resolve(mod.name)
+                    if (!Files.exists(dest)) Files.copy(mod.toPath(), dest)
+                    if (Files.mismatch(mod.toPath(), dest) != -1L) throw new GradleException("Wrong mod in $dest")
+                }
+            }
+        }
+    }
+}

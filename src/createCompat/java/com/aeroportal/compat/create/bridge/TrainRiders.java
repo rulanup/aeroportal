@@ -22,12 +22,19 @@ public final class TrainRiders {
                 && level.getEntity(car.getUUID()) == car;
     }
 
+    /** Physical dimension and the logical rear slot can both be live in one world. */
+    public static boolean ownsSlot(CarriageContraptionEntity car) {
+        var carriage = car.getCarriage();
+        if (carriage == null) return false;
+        var main = carriage.getDimensionalIfPresent(car.level().dimension());
+        if (main != null && main.entity.get() == car) return true;
+        var rear = carriage.getDimensionalIfPresent(CarriageSlots.REAR);
+        return rear != null && rear.entity.get() == car && CarriageSlots.split(carriage);
+    }
+
     private static boolean valid(ServerPlayer player, CarriageContraptionEntity car) {
         if (!registered(player.serverLevel(), car) || !car.hasPassenger(player)) return false;
-        var carriage = car.getCarriage();
-        if (carriage == null || car.getContraption() == null) return false;
-        var side = carriage.getDimensionalIfPresent(player.level().dimension());
-        if (side == null || side.entity.get() != car) return false;
+        if (!ownsSlot(car) || car.getContraption() == null) return false;
         Integer seat = car.getContraption().getSeatMapping().get(player.getUUID());
         return seat != null && seat >= 0 && seat < car.getContraption().getSeats().size();
     }
@@ -53,7 +60,10 @@ public final class TrainRiders {
                 continue;
             }
             // Allow Create to finish the handoff and the client to acknowledge its dimension change.
-            if (now - previous.since < (player.isChangingDimension() ? 60 : 15)) continue;
+            boolean handingOff = registered(player.serverLevel(), car) && ownsSlot(car)
+                    && CreateRailPortals.INSTANCE.isArriving(id);
+            if (now - previous.since < (handingOff ? CreateRailPortals.HANDOFF_TIMEOUT_TICKS
+                    : player.isChangingDimension() ? 60 : 15)) continue;
             suspects.remove(id);
             var level = player.serverLevel();
             var feet = player.position();

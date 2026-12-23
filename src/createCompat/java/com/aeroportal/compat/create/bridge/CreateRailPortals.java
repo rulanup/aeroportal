@@ -7,10 +7,15 @@ import com.aeroportal.compat.create.PortalRailLayout.Crossing;
 import com.aeroportal.compat.create.PortalRailLayout.Mouth;
 import com.aeroportal.compat.create.PortalRailLayout.RailPosition;
 import com.aeroportal.portal.PortalLink;
+import com.aeroportal.registry.ModBlocks;
 import com.simibubi.create.api.contraption.train.PortalTrackProvider;
+import com.simibubi.create.content.trains.entity.Carriage;
+import com.simibubi.create.content.trains.entity.CarriageContraptionEntity;
+import com.simibubi.create.content.trains.entity.Train;
 import com.simibubi.create.content.trains.graph.TrackNodeLocation.DiscoveredLocation;
 import com.simibubi.create.content.trains.track.TrackBlock;
 import com.simibubi.create.content.trains.track.TrackBlockEntity;
+import com.simibubi.create.content.trains.track.TrackPropagator;
 import com.simibubi.create.content.trains.track.TrackShape;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -29,6 +34,7 @@ import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
@@ -36,6 +42,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.level.ChunkEvent;
 import org.jetbrains.annotations.Nullable;
@@ -44,11 +51,15 @@ import org.jetbrains.annotations.Nullable;
 public final class CreateRailPortals implements PortalTrackProvider {
     public static final CreateRailPortals INSTANCE = new CreateRailPortals();
     /** Safety limit for a client that never finishes loading the destination dimension. */
+    public static final int HANDOFF_TIMEOUT_TICKS = 300;
+
     private static final String BINDING = "AeroPortalTrackBinding";
     private static final ThreadLocal<Attempt> CONNECTING = new ThreadLocal<>();
     private static final ThreadLocal<Restore> RESTORING = new ThreadLocal<>();
 
     private volatile MinecraftServer server;
+    private StandingTrainRiders standingRiders;
+    private TrainSeatTransfers seatedRiders;
     private boolean registered;
     private Map<RailPosition, Crossing> crossings = Map.of();
     private Map<RailChunk, List<RailPosition>> mouthsByChunk = Map.of();
@@ -75,24 +86,35 @@ public final class CreateRailPortals implements PortalTrackProvider {
     private CreateRailPortals() {
     }
 
-    private void start(MinecraftServer newServer) {
+    public void start(MinecraftServer newServer) {
         if (!registered) {
+            PortalTrackProvider.REGISTRY.register(ModBlocks.PORTAL_FRAME.get(), this);
             NeoForge.EVENT_BUS.addListener(this::onChunkLoad);
             registered = true;
         }
         server = newServer;
+        standingRiders = new StandingTrainRiders();
+        seatedRiders = new TrainSeatTransfers();
+        linksChanged(newServer);
     }
 
-    void stop() {
-        server = null;
-        crossings = Map.of();
-        mouthsByChunk = Map.of();
-        pending.clear();
+    public void stop(MinecraftServer stopping) {
+        if (server == stopping) {
+            CurvePortals.INSTANCE.clear();
+            server = null;
+            standingRiders = null;
+            seatedRiders = null;
+            crossings = Map.of();
+            mouthsByChunk = Map.of();
+            pending.clear();
+        }
     }
 
-    void linksChanged(MinecraftServer changedServer) {
-        if (AeroPortals.links() == null) return;
-        if (server != changedServer) start(changedServer);
+    public void linksChanged(MinecraftServer changedServer) {
+        if (server != changedServer || AeroPortals.links() == null) {
+            return;
+        }
+        CurvePortals.INSTANCE.linksChanged(server, IpCompat.pipelineDelegated() ? List.of() : AeroPortals.links().all());
         Map<RailPosition, Crossing> previous = crossings;
         crossings = IpCompat.pipelineDelegated() ? Map.of() : index(AeroPortals.links().all());
         Map<RailChunk, List<RailPosition>> chunks = new HashMap<>();
@@ -108,10 +130,12 @@ public final class CreateRailPortals implements PortalTrackProvider {
         }
         mouthsByChunk = chunks;
 
-        // Loaded mouths are reconciled on the next server tick. Unloaded mouths
-        // are discovered from their own persisted binding tag on ChunkEvent.Load.
-        for (RailPosition old : previous.keySet()) {
-            if (!crossings.containsKey(old)) pending.add(old);
+        for (RailPortalSavedData.Binding bound : RailPortalSavedData.get(server).bindings()) {
+            Crossing crossing = crossings.get(bound.first());
+            if (crossing == null || !crossing.pairId().equals(bound.pairId())
+                    || !crossing.other(bound.first()).rail().equals(bound.second())) {
+                disconnect(bound.first(), bound.second(), bound.pairId());
+            }
         }
         for (var entry : crossings.entrySet()) {
             if (!entry.getValue().equals(previous.get(entry.getKey()))) {
@@ -167,16 +191,68 @@ public final class CreateRailPortals implements PortalTrackProvider {
         }
         pending.addAll(mouthsByChunk.getOrDefault(new RailChunk(level.dimension(), chunk.getPos().toLong()), List.of()));
         for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
+            if (blockEntity instanceof TrackBlockEntity track) {
+                CurvePortals.INSTANCE.observe(track);
+            }
             if (blockEntity instanceof TrackBlockEntity track && isManaged(track)) {
                 pending.add(new RailPosition(level.dimension(), track.getBlockPos()));
             }
         }
     }
 
-    void tick(MinecraftServer tickingServer) {
-        // AeroPortals creates its link manager after the bridge's server-start callback.
-        if (server != tickingServer) linksChanged(tickingServer);
-        if (server != tickingServer || IpCompat.pipelineDelegated()) return;
+    boolean isArriving(UUID player) {
+        return server != null && (standingRiders.isArriving(player) || seatedRiders.isArriving(player));
+    }
+
+    public boolean beginSeatTransfer(ServerLevel level, ServerPlayer player, CarriageContraptionEntity source, int index) {
+        return server == level.getServer() && hasCrossings() && seatedRiders.begin(level, player, source, index);
+    }
+
+    @Nullable
+    PortalLink directedLink(Mouth entry) {
+        Crossing crossing = crossingAt(entry.rail());
+        if (crossing == null) {
+            return null;
+        }
+        return AeroPortals.links().all().stream()
+                .filter(link -> link.pairId().equals(crossing.pairId())
+                        && link.dimA().equals(entry.rail().dimension())
+                        && (CurvePortals.INSTANCE.isDirection(link, entry)
+                        || PortalRailLayout.between(link).stream().anyMatch(c -> c.first().equals(entry)
+                                && c.second().equals(crossing.other(entry.rail())))))
+                .findFirst().orElse(null);
+    }
+
+    public void registrationFailed(ServerLevel level, Carriage carriage, Carriage.DimensionalCarriageEntity side) {
+        if (server == level.getServer() && seatedRiders != null) seatedRiders.rejected(level, carriage, side);
+    }
+
+    public void confirmArrival(ServerPlayer player, UUID transfer) {
+        if (server != null && server == player.getServer()) {
+            standingRiders.confirm(player, transfer);
+            seatedRiders.confirm(player, transfer);
+        }
+    }
+
+    public boolean waitingForRider(Train train) {
+        return server != null && (standingRiders.waitingFor(train) || seatedRiders.waitingFor(train));
+    }
+
+    public boolean waitForPortal(Train train, Level level) {
+        if (server == null || server != level.getServer() || !hasCrossings()) {
+            return false;
+        }
+        return TrainPortalChunks.waitForExit(server, train)
+                || standingRiders.waitingFor(train) || seatedRiders.waitingFor(train);
+    }
+
+    public void tick(MinecraftServer tickingServer) {
+        if (server != tickingServer) {
+            return;
+        }
+        CurvePortals.INSTANCE.tick();
+        seatedRiders.tick();
+        standingRiders.tick(server);
         if (pending.isEmpty()) {
             return;
         }
@@ -192,10 +268,11 @@ public final class CreateRailPortals implements PortalTrackProvider {
                 Pair<ResourceKey<Level>, BlockPos> binding = track.boundLocation;
                 UUID pairId = bindingData(track).getUUID("pair");
                 RailPosition peer = binding == null ? rail : new RailPosition(binding.getFirst(), binding.getSecond());
-                // Leave legacy same-level bindings outside the scope of this adapter.
-                if (binding != null && rail.dimension().equals(peer.dimension())) continue;
                 if (crossing != null && crossing.pairId().equals(pairId) && crossing.other(rail).rail().equals(peer)
                         && stillFacesMouth(track, crossing.at(rail))) {
+                    if (!PortalMouthTracks.repairInteriorBranch(level, crossing.at(rail))) {
+                        pending.add(rail);
+                    }
                     ServerLevel otherLevel = server.getLevel(peer.dimension());
                     // Reading back a healthy, previously bound rail should not wake an unloaded peer.
                     if (otherLevel != null && !otherLevel.hasChunkAt(peer.pos())) {
@@ -203,6 +280,7 @@ public final class CreateRailPortals implements PortalTrackProvider {
                     }
                     TrackBlockEntity otherTrack = ownedTrack(peer, rail, pairId);
                     if (otherTrack != null && stillFacesMouth(otherTrack, crossing.other(rail))) {
+                        RailPortalSavedData.get(server).add(new RailPortalSavedData.Binding(pairId, rail, peer));
                         continue;
                     }
                 }
@@ -253,6 +331,9 @@ public final class CreateRailPortals implements PortalTrackProvider {
     @Nullable
     public Exit findExit(ServerLevel source, BlockFace entry) {
         Attempt attempt = CONNECTING.get();
+        if (attempt == null) {
+            attempt = prepare(source, entry.getPos(), source.getBlockState(entry.getPos()));
+        }
         return attempt != null && attempt.source() == source && attempt.entry().rail().pos().equals(entry.getPos())
                 && attempt.entry().towardPortal() == entry.getFace() ? attempt.exit() : null;
     }
@@ -271,7 +352,7 @@ public final class CreateRailPortals implements PortalTrackProvider {
         Mouth entry = crossing.at(rail);
         for (Direction direction : List.of(entry.towardPortal(), entry.towardPortal().getOpposite())) {
             BlockState adjacent = source.getBlockState(pos.relative(direction));
-            if (PortalTrackProvider.isSupportedPortal(adjacent)) {
+            if (!isProviderBlock(adjacent) && PortalTrackProvider.isSupportedPortal(adjacent)) {
                 return null;
             }
         }
@@ -309,6 +390,86 @@ public final class CreateRailPortals implements PortalTrackProvider {
         }
     }
 
+    @Nullable
+    public Direction pivotDirection(Carriage.DimensionalCarriageEntity side) {
+        if (side.pivot == null) {
+            return null;
+        }
+        Vec3 pivot = side.pivot.getLocation();
+        if (server != null && server.isSameThread()) {
+            ServerLevel level = server.getLevel(side.pivot.dimension);
+            Mouth mouth = level == null ? null : boundMouth(level, pivot);
+            return mouth == null ? null : mouth.towardPortal();
+        }
+        var entity = side.entity.get();
+        if (entity == null || !entity.level().isClientSide()) {
+            return null;
+        }
+        for (PortalLink link : com.aeroportal.client.ClientPortalCache.links()) {
+            if (!link.dimA().equals(side.pivot.dimension)) {
+                continue;
+            }
+            for (Crossing crossing : PortalRailLayout.between(link)) {
+                Mouth mouth = crossing.first();
+                BlockPos pos = mouth.rail().pos();
+                var inward = mouth.towardPortal();
+                if (Vec3.atBottomCenterOf(pos).add(Vec3.atLowerCornerOf(inward.getNormal()).scale(0.5))
+                        .distanceToSqr(pivot) < 1.0e-8 && entity.level().getBlockState(pos)
+                        .getOptionalValue(TrackBlock.SHAPE).orElse(null) == TrackShape.asPortal(inward)) {
+                    return inward;
+                }
+            }
+        }
+        return null;
+    }
+
+    boolean hasCrossings() {
+        return !crossings.isEmpty() || CurvePortals.INSTANCE.active();
+    }
+
+    public boolean linksPivots(com.simibubi.create.content.trains.graph.TrackNodeLocation a,
+                               com.simibubi.create.content.trains.graph.TrackNodeLocation b) {
+        if (CurvePortals.INSTANCE.joins(a, b)) {
+            return true;
+        }
+        if (server == null || !server.isSameThread() || crossings.isEmpty() || a.dimension == null
+                || !a.dimension.equals(b.dimension)) {
+            return false;
+        }
+        ServerLevel level = server.getLevel(a.dimension);
+        Mouth first = level == null ? null : boundMouth(level, a.getLocation());
+        return first != null && crossingAt(first.rail()).other(first.rail()).equals(boundMouth(level, b.getLocation()));
+    }
+
+    @Nullable
+    Mouth boundMouth(ServerLevel level, Vec3 pivot) {
+        if (level.getServer() != server) {
+            return null;
+        }
+        Mouth curve = CurvePortals.INSTANCE.mouth(level, pivot);
+        if (curve != null) {
+            return curve;
+        }
+        for (Direction inward : Direction.Plane.HORIZONTAL) {
+            Vec3 normal = Vec3.atLowerCornerOf(inward.getNormal());
+            BlockPos pos = BlockPos.containing(pivot.subtract(normal.scale(0.5)));
+            RailPosition rail = new RailPosition(level.dimension(), pos);
+            Crossing crossing = crossings.get(rail);
+            if (crossing != null && crossing.at(rail).towardPortal() == inward && level.hasChunkAt(pos)
+                    && Vec3.atBottomCenterOf(pos).add(normal.scale(0.5)).distanceToSqr(pivot) < 1.0e-8
+                    && ownedTrack(rail, crossing.other(rail).rail(), crossing.pairId()) != null) {
+                return crossing.at(rail);
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    Crossing crossingAt(RailPosition position) {
+        Crossing curve = CurvePortals.INSTANCE.crossing(position);
+        return curve == null ? crossings.get(position) : curve;
+    }
+
     boolean isKnownMouth(ServerLevel level, BlockPos pos, Direction towardPortal) {
         if (level.getServer() != server) {
             return false;
@@ -316,6 +477,10 @@ public final class CreateRailPortals implements PortalTrackProvider {
         RailPosition rail = new RailPosition(level.dimension(), pos);
         Crossing crossing = crossings.get(rail);
         return crossing != null && crossing.at(rail).towardPortal() == towardPortal;
+    }
+
+    public static boolean isProviderBlock(BlockState state) {
+        return state.is(ModBlocks.PORTAL_FRAME.get());
     }
 
     @Nullable
@@ -330,6 +495,7 @@ public final class CreateRailPortals implements PortalTrackProvider {
         boolean a = mark(first, second, pairId, attempt.beforeEntry());
         boolean b = mark(second, first, pairId, attempt.beforeExit());
         if (a && b) {
+            RailPortalSavedData.get(server).add(new RailPortalSavedData.Binding(pairId, first, second));
             pending.add(first);
             pending.add(second);
         } else if (a || b) {
@@ -366,6 +532,7 @@ public final class CreateRailPortals implements PortalTrackProvider {
                 clear(track);
                 restore(restore);
             }
+            RailPortalSavedData.get(server).remove(pairId, a);
             return;
         }
         TrackBlockEntity first = ownedTrack(a, b, pairId);
@@ -384,6 +551,7 @@ public final class CreateRailPortals implements PortalTrackProvider {
         if (restoreB != null) {
             restore(restoreB);
         }
+        RailPortalSavedData.get(server).remove(pairId, a);
     }
 
     private static Restore capture(TrackBlockEntity track) {

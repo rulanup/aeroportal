@@ -358,7 +358,7 @@ public final class ClientPortalTeleportPrediction {
 
     private static boolean tryCross(LocalPlayer player, PortalLink link, PortalFrameProvider frames,
                                     Vector3d feet, PortalCrossingDetector.Crossing crossing) {
-        if (com.aeroportal.compat.create.CreateCompat.isLiftOrPassenger(player)) return false;
+        if (com.aeroportal.compat.create.CreateCompat.isTrainOrPassenger(player)) return false;
         PortalEndpoint endpoint = link.a();
         PortalGeometry src = endpoint.resolve(frames);
         if (shouldBlockByExitHysteresis(src, feet, lastExitPortal, lastExitSign, tickCounter - lastExitTick)) {

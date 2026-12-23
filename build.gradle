@@ -27,7 +27,11 @@ repositories {
 // CI 没有它时源码目录整体缺席，主 mod 照常构建，CreateCompat 门面全部退化为空操作。
 // 版本 6.0.10 对应玩家实际安装的 create-1.21.1-6.0.x（1.21.1 + NeoForge 21.1.x）。
 def createJar = file('libs/create-1.21.1-6.0.10.jar')
-def hasCreateJar = createJar.exists()
+def hasCreateJar = createJar.isFile()
+def mekJar = file('libs/Mekanism-1.21.1-10.7.19.85.jar')
+def hasMekJar = mekJar.isFile()
+if (hasMekJar) sourceSets.main.java.srcDir 'src/mekCompat/java'
+ext.mek_mixin_entry = hasMekJar ? '[[mixins]]\nconfig="aeroportal.mek.mixins.json"' : ''
 // neoforge.mods.toml 里的 mixin 声明也是条件展开的：没有 jar 就不能留下指向不存在配置的条目
 // 配置名必须带 mod 前缀：Create 自己也有一份 create.mixins.json，同名会在启动时报
 // "Decoration with key 'fabric-modId' already exists on config create.mixins.json"
@@ -63,6 +67,7 @@ dependencies {
     } else {
         sodiumApi 'maven.modrinth:sodium:Pb3OXVqC'
     }
+    if (hasMekJar) compileOnly files(mekJar)
     compileOnly files(configurations.sodiumApi)
     compileOnly files(layout.buildDirectory.file('sodium-api/renderer-api.jar')).builtBy(rendererApi)
     // MC 自带 JOML，但 moddev 不把它传到 test 源集，显式声明一次（版本与 1.21.1 一致）
@@ -221,6 +226,9 @@ sourceSets.main.resources { srcDir 'src/generated/resources' }
 // 当作表达式求值——资源文件里出现非占位符的该类写法会让构建以模板解析失败报错。
 processResources {
     inputs.property('mod_version', project.mod_version)
+    inputs.property('create_mixin_entry', project.create_mixin_entry)
+    inputs.property('mek_mixin_entry', project.mek_mixin_entry)
+    if (hasMekJar) from('src/mekCompat/resources')
     filesMatching('META-INF/neoforge.mods.toml') {
         expand project.properties
     }
@@ -235,6 +243,7 @@ jar {
     // 没装 Create 的客户端上，GameTest 注册阶段的反射式类加载会直接 ClassNotFoundException。
     // dev 的 runGameTestServer 走 classes 目录，不受影响。
     exclude('com/aeroportal/compat/create/gametest/**')
+    exclude('com/aeroportal/compat/pipe/gametest/**')
     manifest {
         attributes([
                 "Specification-Title"     : mod_id,

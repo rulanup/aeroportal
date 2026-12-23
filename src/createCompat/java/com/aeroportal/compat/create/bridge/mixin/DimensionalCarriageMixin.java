@@ -1,6 +1,7 @@
 package com.aeroportal.compat.create.bridge.mixin;
 
 import com.aeroportal.compat.create.bridge.TrainRiders;
+import com.aeroportal.compat.create.bridge.CreateRailPortals;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.simibubi.create.content.trains.entity.Carriage;
@@ -42,10 +43,13 @@ abstract class DimensionalCarriageMixin {
         // The same UUID on the opposite side is normal. Never adopt a different carriage
         // or a copy made by Entity.changeDimension (it has no server-side Carriage).
         if (existing instanceof CarriageContraptionEntity live && live.getCarriage() != null
-                && live.getCarriage() == car.getCarriage() && TrainRiders.registered(level, live)) {
+                && live.getCarriage() == car.getCarriage() && TrainRiders.registered(level, live)
+                && !TrainRiders.ownsSlot(live)) {
             entity = new WeakReference<>(live);
         } else {
             entity.clear();
+            CreateRailPortals.INSTANCE.registrationFailed(level, car.getCarriage(),
+                    (Carriage.DimensionalCarriageEntity) (Object) this);
             aeroportal$retryAt = level.getGameTime() + 20;
             // Leave non-player NBT intact for Create's retry. A player who already arrived
             // must be free to walk away without being pulled back into a later retry.
@@ -53,7 +57,7 @@ abstract class DimensionalCarriageMixin {
             pending.values().removeIf(tag -> {
                 if (!tag.hasUUID("PlayerPassenger")) return false;
                 ServerPlayer player = level.getServer().getPlayerList().getPlayer(tag.getUUID("PlayerPassenger"));
-                return player != null && player.level() == level;
+                return player != null && player.level() == level && !player.isPassenger();
             });
         }
         return added;

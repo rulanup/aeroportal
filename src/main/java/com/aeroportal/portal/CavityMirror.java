@@ -75,6 +75,7 @@ public final class CavityMirror {
         if (!level.isLoaded(partner)) {
             return;
         }
+        if (CreateCompat.protectsRail(level, pos) || CreateCompat.protectsRail(level, partner)) return;
         BlockState current = level.getBlockState(partner);
 
         if (newState.isAir()) {
@@ -124,7 +125,7 @@ public final class CavityMirror {
             if (!level.isLoaded(pos)) {
                 continue;
             }
-            if (!level.getBlockState(pos).isAir()) {
+            if (!CreateCompat.protectsRail(level, pos) && !level.getBlockState(pos).isAir()) {
                 setSilently(level, pos, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
             }
         }

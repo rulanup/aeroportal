@@ -4,6 +4,7 @@ import com.aeroportal.compat.create.CreateCompat;
 import com.aeroportal.compat.create.PortalKineticIndex;
 import com.simibubi.create.content.kinetics.base.IRotate;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
+import com.simibubi.create.content.trains.entity.CarriageContraptionEntity;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -15,8 +16,10 @@ import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
+import net.neoforged.neoforge.network.registration.PayloadRegistrar;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -28,20 +31,25 @@ import org.jetbrains.annotations.Nullable;
  * 本类只回答「这两格是不是一对门」。
  */
 final class CreateBridge implements CreateCompat.Bridge {
+
+    private final Map<ResourceKey<Level>, Set<BlockPos>> pendingCavityRefresh = new HashMap<>();
+
     @Override
-    public void registerLiftPackets(net.neoforged.neoforge.network.registration.PayloadRegistrar registrar) {
+    public void registerTrainPackets(PayloadRegistrar registrar) {
+        TrainHandoff.register(registrar);
         LiftPose.register(registrar);
         LiftArrival.register(registrar);
     }
 
     @Override
-    public void startLifts() {
+    public void serverStarted(MinecraftServer server) {
+        CreateRailPortals.INSTANCE.start(server);
         LiftRiders.start();
     }
 
     @Override
-    public void stopLifts() {
-        CreateRailPortals.INSTANCE.stop();
+    public void serverStopping(MinecraftServer server) {
+        CreateRailPortals.INSTANCE.stop(server);
         TrainRiders.clear();
         LiftRiders.stop();
         LiftFloors.clear();
@@ -50,17 +58,30 @@ final class CreateBridge implements CreateCompat.Bridge {
     }
 
     @Override
-    public boolean handlesLift(net.minecraft.world.entity.Entity entity) {
+    public boolean protectsRail(ServerLevel level, BlockPos pos) {
+        return level.getBlockState(pos).getBlock() instanceof com.simibubi.create.content.trains.track.ITrackBlock
+                || CurvePortals.INSTANCE.owns(level, pos);
+    }
+
+    @Override
+    public boolean handlesLift(Entity entity) {
         return LiftRiders.handles(entity);
     }
 
     @Override
-    public boolean isTrainCarriage(net.minecraft.world.entity.Entity entity) {
-        return entity instanceof com.simibubi.create.content.trains.entity.CarriageContraptionEntity;
+    public boolean handlesTrainTeleport(Entity entity) {
+        if (entity instanceof CarriageContraptionEntity || LiftRiders.handles(entity)) {
+            return true;
+        }
+        if (!(entity instanceof net.minecraft.world.entity.player.Player player)) {
+            return false;
+        }
+        if (entity.level().isClientSide()) {
+            return StandingTrainRiders.onSplitDeck(player);
+        }
+        return CreateRailPortals.INSTANCE.isArriving(entity.getUUID())
+                || CreateRailPortals.INSTANCE.hasCrossings() && StandingTrainRiders.onSplitDeck(player);
     }
-
-
-    private final Map<ResourceKey<Level>, Set<BlockPos>> pendingCavityRefresh = new HashMap<>();
 
     @Override
     @Nullable
@@ -107,8 +128,8 @@ final class CreateBridge implements CreateCompat.Bridge {
      */
     @Override
     public void onLinksChanged(MinecraftServer server, Map<ResourceKey<Level>, Set<BlockPos>> stale) {
-        CreateRailPortals.INSTANCE.linksChanged(server);
         LiftDrive.changed();
+        CreateRailPortals.INSTANCE.linksChanged(server);
         Set<ResourceKey<Level>> dimensions = new HashSet<>(stale.keySet());
         dimensions.addAll(PortalKineticIndex.dimensionsInUse());
         for (ResourceKey<Level> dimension : dimensions) {

@@ -352,7 +352,7 @@ public final class PortalTeleportService {
         for (Entity entity : level.getEntitiesOfClass(Entity.class, search)) {
             // Create manages both dimensional carriage instances and transfers their riders.
             // A second changeDimension here can remount the player on a rejected UUID duplicate.
-            if (CreateCompat.skipPortalSweep(entity)) {
+            if (CreateCompat.isTrainOrPassenger(entity)) {
                 continue;
             }
             // 乘客跟着载具走，不单独处理。
@@ -635,7 +635,7 @@ public final class PortalTeleportService {
         ServerGamePacketListenerAccessor access=(ServerGamePacketListenerAccessor)player.connection;
         consumedWitnesses.put(id,new ConsumedWitness(player,witness.connection(),candidate.link().id(),candidate.sideA(),now,false));
         if(player.isRemoved() || player.isDeadOrDying() || player.isSleeping() || player.isPassenger()
-                || CreateCompat.isLiftOrPassenger(player)
+                || CreateCompat.isTrainOrPassenger(player)
                 || player.connection!=witness.connection() || player.isChangingDimension()
                 || player.level()!=candidate.level() || access.aeroportal$getAwaitingTeleport()!=witness.epoch()
                 || access.aeroportal$getAwaitingPositionFromClient()!=null
@@ -906,7 +906,7 @@ public final class PortalTeleportService {
         }
         traceSweep("server.received",player,payload,Reason.NONE,null);
         if(player.isRemoved() || player.isDeadOrDying() || player.isSleeping() || player.isPassenger()
-                || CreateCompat.isLiftOrPassenger(player)
+                || CreateCompat.isTrainOrPassenger(player)
                 || player.isChangingDimension() || !player.connection.hasChannel(PortalPredictSweepPayload.TYPE))
             return rejectSweep(player,payload,session,Reason.INVALID,now,false);
         if(payload.sequence()<=0 || !payload.dimension().equals(player.level().dimension().location())
@@ -1154,7 +1154,7 @@ public final class PortalTeleportService {
     public void handleClientPrediction(ServerPlayer player, long sequence, UUID linkId, boolean sideA,
                                        Vector3d feetBefore, Vector3d claimedExit) {
         if (player.isRemoved() || player.isDeadOrDying() || player.isSleeping() || player.isPassenger()
-                || CreateCompat.isLiftOrPassenger(player)
+                || CreateCompat.isTrainOrPassenger(player)
                 || !isPredictionEligible(player.connection != null
                         && player.connection.hasChannel(PortalPredictTeleportPayload.TYPE),
                         player.isPassenger(), player.isSleeping(), player.isDeadOrDying())

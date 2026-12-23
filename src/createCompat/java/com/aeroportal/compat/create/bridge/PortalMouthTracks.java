@@ -1,5 +1,10 @@
 package com.aeroportal.compat.create.bridge;
 
+import com.aeroportal.compat.create.PortalRailLayout.Mouth;
+import com.simibubi.create.Create;
+import com.simibubi.create.content.trains.graph.TrackEdge;
+import com.simibubi.create.content.trains.graph.TrackGraph;
+import com.simibubi.create.content.trains.graph.TrackNode;
 import com.simibubi.create.content.trains.graph.TrackNodeLocation;
 import com.simibubi.create.content.trains.graph.TrackNodeLocation.DiscoveredLocation;
 import com.simibubi.create.content.trains.track.TrackBlock;
@@ -63,5 +68,46 @@ public final class PortalMouthTracks {
         TrackBlock block = (TrackBlock) state.getBlock();
         Vec3 center = Vec3.atBottomCenterOf(pos).add(0, block.getElevationAtCenter(level, pos, state), 0);
         return new DiscoveredLocation(level, center.add(Vec3.atLowerCornerOf(facing.getNormal()).scale(0.5)));
+    }
+
+    /** Repairs a saved one-block dead end without rebuilding the shared portal node. */
+    static boolean repairInteriorBranch(ServerLevel level, Mouth mouth) {
+        Direction inward = mouth.towardPortal();
+        BlockPos inside = mouth.rail().pos().relative(inward);
+        if (!level.hasChunkAt(inside)) {
+            return true;
+        }
+        BlockState state = level.getBlockState(inside);
+        TrackShape straight = inward.getAxis() == Direction.Axis.X ? TrackShape.XO : TrackShape.ZO;
+        if (!(state.getBlock() instanceof TrackBlock)
+                || state.getOptionalValue(TrackBlock.SHAPE).orElse(null) != straight) {
+            return true;
+        }
+
+        DiscoveredLocation sharedFace = face(level, inside, state, inward.getOpposite());
+        DiscoveredLocation farFace = face(level, inside, state, inward);
+        for (TrackGraph graph : Create.RAILWAYS.getGraphs(level, sharedFace)) {
+            TrackNode mouthNode = graph.locateNode(sharedFace);
+            TrackNode deadEnd = graph.locateNode(farFace);
+            if (mouthNode == null || deadEnd == null) {
+                continue;
+            }
+            var connections = graph.getConnectionsFrom(deadEnd);
+            TrackEdge spur = connections.get(mouthNode);
+            if (spur == null || spur.isTurn() || connections.size() != 1) {
+                continue;
+            }
+            if (Create.RAILWAYS.trains.values().stream()
+                    .anyMatch(train -> train.graph == graph && train.isTravellingOn(deadEnd))) {
+                return false;
+            }
+
+            // Removing the far node deletes the spur in both directions while preserving the
+            // approach and cross-dimensional edges that trains can still be travelling on.
+            graph.removeNode(level, farFace);
+            Create.RAILWAYS.sync.nodeRemoved(graph, deadEnd);
+            Create.RAILWAYS.markTracksDirty();
+        }
+        return true;
     }
 }

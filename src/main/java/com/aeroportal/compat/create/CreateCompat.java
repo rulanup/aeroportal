@@ -6,7 +6,9 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
+import net.neoforged.neoforge.network.registration.PayloadRegistrar;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -31,12 +33,20 @@ public final class CreateCompat {
 
     /** 由 bridge 包实现；参数与返回值刻意只用 MC/aeroportal 类型。 */
     public interface Bridge {
-        void registerLiftPackets(net.neoforged.neoforge.network.registration.PayloadRegistrar registrar);
-        void startLifts();
-        void stopLifts();
-        boolean handlesLift(net.minecraft.world.entity.Entity entity);
-        boolean isTrainCarriage(net.minecraft.world.entity.Entity entity);
 
+        void registerTrainPackets(PayloadRegistrar registrar);
+
+        void serverStarted(MinecraftServer server);
+
+        void serverStopping(MinecraftServer server);
+
+        boolean handlesTrainTeleport(Entity entity);
+
+        boolean handlesLift(Entity entity);
+
+        default boolean protectsRail(ServerLevel level, BlockPos pos) {
+            return false;
+        }
 
         /** 该格子的跨门对端；没有配对或对端未加载时返回 {@code null}。 */
         @Nullable
@@ -57,38 +67,23 @@ public final class CreateCompat {
 
     private static volatile Bridge bridge;
 
-    public static void registerLiftPackets(net.neoforged.neoforge.network.registration.PayloadRegistrar registrar) {
-        if (bridge != null) bridge.registerLiftPackets(registrar);
-    }
-
-    public static void stopLifts() {
-        if (bridge != null) bridge.stopLifts();
-    }
-
-    public static boolean isLiftOrPassenger(net.minecraft.world.entity.Entity entity) {
-        return managedByCreate(entity, false);
-    }
-
-    /** A carriage can have one live entity per dimension. Only Create may move its seat tree. */
-    public static boolean skipPortalSweep(net.minecraft.world.entity.Entity entity) {
-        return managedByCreate(entity, true);
-    }
-
-    private static boolean managedByCreate(net.minecraft.world.entity.Entity entity, boolean includeTrains) {
-        Bridge current = bridge;
-        if (current == null) return false;
-        for (var rider = entity; rider != null; rider = rider.getVehicle()) {
-            if ((includeTrains && current.isTrainCarriage(rider)) || current.handlesLift(rider)) return true;
-        }
-        return false;
-    }
-
     private CreateCompat() {
     }
 
     /** 由 {@code CreateMixinPlugin#onLoad} 调用；Create 不在场时永远不会被调用。 */
     public static void install(Bridge installed) {
         bridge = installed;
+    }
+
+    public static void registerTrainPackets(PayloadRegistrar registrar) {
+        Bridge current = bridge;
+        if (current != null) {
+            current.registerTrainPackets(registrar);
+        }
+    }
+
+    public static boolean protectsRail(ServerLevel level, BlockPos pos) {
+        return bridge != null && bridge.protectsRail(level, pos);
     }
 
     public static boolean present() {
@@ -121,6 +116,7 @@ public final class CreateCompat {
      * 只按新索引刷新会把「刚断开的那一侧」漏掉，留下幽灵转速。
      */
     public static void onLinksChanged(MinecraftServer server) {
+        com.aeroportal.compat.pipe.PipeLinks.invalidate();
         Map<ResourceKey<Level>, Set<BlockPos>> stale = PortalKineticIndex.snapshotCached();
         PortalKineticIndex.invalidate();
         Bridge current = bridge;
@@ -146,8 +142,41 @@ public final class CreateCompat {
     }
 
     /** 服务器启动时清一次缓存：上一个世界的 link 集合已经换掉了。 */
-    public static void onServerStarted() {
-        if (bridge != null) bridge.startLifts();
+    public static void onServerStarted(MinecraftServer server) {
         PortalKineticIndex.invalidate();
+        Bridge current = bridge;
+        if (current != null) {
+            current.serverStarted(server);
+        }
+    }
+
+    public static void onServerStopping(MinecraftServer server) {
+        Bridge current = bridge;
+        if (current != null) {
+            current.serverStopping(server);
+        }
+    }
+
+    /** Let Create move the riding tree and finish any standing-player handoff before generic scanning. */
+    public static boolean isLiftOrPassenger(Entity entity) {
+        Bridge current = bridge;
+        if (current == null) return false;
+        for (Entity e = entity; e != null; e = e.getVehicle()) {
+            if (current.handlesLift(e)) return true;
+        }
+        return false;
+    }
+
+    public static boolean isTrainOrPassenger(Entity entity) {
+        Bridge current = bridge;
+        if (current == null) {
+            return false;
+        }
+        for (Entity rider = entity; rider != null; rider = rider.getVehicle()) {
+            if (current.handlesTrainTeleport(rider)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

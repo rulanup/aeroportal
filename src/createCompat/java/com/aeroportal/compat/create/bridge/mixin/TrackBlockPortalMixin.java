@@ -1,7 +1,9 @@
 package com.aeroportal.compat.create.bridge.mixin;
 
 import com.aeroportal.compat.create.bridge.CreateRailPortals;
+import com.aeroportal.compat.create.bridge.CurvePortals;
 import com.aeroportal.compat.create.bridge.PortalMouthTracks;
+import com.aeroportal.registry.ModBlocks;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -37,6 +39,21 @@ abstract class TrackBlockPortalMixin {
             return List.of();
         }
         Collection<DiscoveredLocation> discovered = original.call(level, pos, state, linear, connectedTo);
+        if (!linear && level instanceof ServerLevel server) {
+            CurvePortals.INSTANCE.filter(server, pos, connectedTo, discovered);
+        }
+        // ITrackBlock only forces a graph node for different dimensions. Preserve both
+        // pivots even when two collinear approaches would otherwise be merged.
+        if (level instanceof ServerLevel server && state.getValue(TrackBlock.HAS_BE)
+                && server.getBlockEntity(pos) instanceof TrackBlockEntity track
+                && CreateRailPortals.isManaged(track) && track.boundLocation != null
+                && server.dimension().equals(track.boundLocation.getFirst())) {
+            for (DiscoveredLocation end : discovered) {
+                if (connectedTo == null || CreateRailPortals.INSTANCE.linksPivots(connectedTo, end)) {
+                    end.forceNode();
+                }
+            }
+        }
         if (blocked.isEmpty()) {
             return discovered;
         }
@@ -64,14 +81,15 @@ abstract class TrackBlockPortalMixin {
                 && attempt.entry().towardPortal() == direction) {
             return true;
         }
-        return original.call(neighbor);
+        return !CreateRailPortals.isProviderBlock(neighbor) && original.call(neighbor);
     }
 
     @WrapOperation(method = "connectToPortal", remap = false, at = @At(value = "INVOKE",
             target = "Lcom/simibubi/create/api/contraption/train/PortalTrackProvider;getOtherSide(Lnet/minecraft/server/level/ServerLevel;Lnet/createmod/catnip/math/BlockFace;)Lcom/simibubi/create/api/contraption/train/PortalTrackProvider$Exit;"))
     private PortalTrackProvider.Exit aeroportal$findExit(ServerLevel level, BlockFace source,
                                                         Operation<PortalTrackProvider.Exit> original) {
-        PortalTrackProvider.Exit exit = CreateRailPortals.INSTANCE.findExit(level, source);
+        PortalTrackProvider provider = PortalTrackProvider.REGISTRY.get(ModBlocks.PORTAL_FRAME.get());
+        PortalTrackProvider.Exit exit = provider == null ? null : provider.findExit(level, source);
         return exit != null ? exit : original.call(level, source);
     }
 
@@ -109,6 +127,6 @@ abstract class TrackBlockPortalMixin {
         if (level.getBlockEntity(pos) instanceof TrackBlockEntity track && CreateRailPortals.isManaged(track)) {
             return true;
         }
-        return original.call(neighbor);
+        return !CreateRailPortals.isProviderBlock(neighbor) && original.call(neighbor);
     }
 }

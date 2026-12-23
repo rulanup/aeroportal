@@ -17,6 +17,7 @@ config="aeroportal.mixins.json"
 [[mixins]]
 config="aeroportal.sodium.mixins.json"
 ${create_mixin_entry}
+${mek_mixin_entry}
 
 [[dependencies.${mod_id}]]
 modId="neoforge"

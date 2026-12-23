@@ -38,9 +38,7 @@ public final class PortalRailLayout {
     }
 
     public static List<Crossing> between(PortalLink link) {
-        // Same-level virtual edges need separate train and graph semantics.
-        // Only use Create's native inter-dimensional edges here.
-        if (link.dimA().equals(link.dimB())
+        if ((link.dimA().equals(link.dimB()) && link.a().equals(link.b()))
                 || !(link.a().space() instanceof FrameSpace.World)
                 || !(link.b().space() instanceof FrameSpace.World)) {
             return List.of();
@@ -73,7 +71,8 @@ public final class PortalRailLayout {
                             source, target, vector(out.getOpposite())));
                     BlockPos a = outside(point, out);
                     BlockPos b = outside(mapped, targetOut);
-                    if (!centeredTangentially(point, a, out) || !centeredTangentially(mapped, b, targetOut)) {
+                    if ((link.dimA().equals(link.dimB()) && a.equals(b))
+                            || !centeredTangentially(point, a, out) || !centeredTangentially(mapped, b, targetOut)) {
                         continue;
                     }
                     Mouth first = new Mouth(new RailPosition(link.dimA(), a), out.getOpposite());
