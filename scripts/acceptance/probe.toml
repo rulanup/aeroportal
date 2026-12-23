@@ -1,0 +1,7 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="All rights reserved"
+[[mods]]
+modId="trainprobe"
+version="1.0"
+displayName="AeroPortal automated driving acceptance"

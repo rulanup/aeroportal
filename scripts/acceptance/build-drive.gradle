@@ -1,0 +1,25 @@
+// Run with -I scripts/acceptance/build-drive.gradle driveProbeJar.
+// Compiles only the disposable test mod. Nothing here enters the release source set.
+allprojects { p ->
+    p.plugins.withId('net.neoforged.moddev') {
+        def outDir = p.layout.buildDirectory.dir('acceptance/driver/classes')
+        def suite = p.tasks.register('compileDriveProbe', JavaCompile) {
+            source = p.fileTree('scripts/acceptance') { include 'DriveProbe.java' }
+            classpath = p.sourceSets.main.compileClasspath + p.sourceSets.main.output
+            destinationDirectory.set(outDir)
+            options.encoding = 'UTF-8'
+            options.compilerArgs.add('-proc:none')
+            dependsOn p.tasks.named('classes')
+        }
+        p.tasks.register('driveProbeJar', Jar) {
+            dependsOn suite
+            from(outDir)
+            from(p.file('scripts/acceptance/probe.toml')) {
+                into 'META-INF'
+                rename { 'neoforge.mods.toml' }
+            }
+            archiveFileName.set('trainprobe.jar')
+            destinationDirectory.set(p.layout.buildDirectory.dir('acceptance/driver'))
+        }
+    }
+}
