@@ -23,7 +23,7 @@ public final class PortalCameraMath {
         }
         Vector3d position = PortalTransform.mapPosition(src, dst, camera.position());
         Quaterniond rotation = PortalTransform.rotationBetween(src, dst)
-                .mul(new Quaterniond(camera.rotation()), new Quaterniond());
+                .mul(camera.rotation(), new Quaterniond());
         return new Pose(position, rotation);
     }
 }

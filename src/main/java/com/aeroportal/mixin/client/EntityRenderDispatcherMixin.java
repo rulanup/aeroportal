@@ -1,6 +1,7 @@
 package com.aeroportal.mixin.client;
 
 import com.aeroportal.client.PortalRenderContext;
+import com.aeroportal.client.PortalRenderDebugLogger;
 import com.aeroportal.client.PortalRenderHook;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.culling.Frustum;
@@ -36,8 +37,9 @@ public abstract class EntityRenderDispatcherMixin {
         }
         Minecraft minecraft = Minecraft.getInstance();
         if (entity == minecraft.player) {
-            PortalRenderContext.LocalPlayerDecision decision = PortalRenderContext.evaluateCurrentLocalPlayer(entity);
-            if (PortalRenderHook.currentRenderDepth() == 1 && decision != null) {
+            PortalRenderContext.LocalPlayerDecision decision = PortalRenderContext.evaluateCurrentLocalPlayerCached(entity);
+            if (PortalRenderHook.currentRenderDepth() == 1 && decision != null
+                    && PortalRenderDebugLogger.wantsSnapshot()) {
                 boolean sectionCompiled = minecraft.level != null
                         && (minecraft.level.isOutsideBuildHeight(entity.blockPosition().getY())
                                 || minecraft.levelRenderer.isSectionCompiled(entity.blockPosition()));

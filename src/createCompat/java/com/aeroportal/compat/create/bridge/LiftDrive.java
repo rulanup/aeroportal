@@ -27,6 +27,14 @@ public final class LiftDrive {
     private static int generation;
     private int revision = -1;
     private int retry;
+    // 客户端 PortalLiftRoute.find 是纯函数（只依赖 links 快照引用、维度、motor 与 maxLength）。
+    // ClientPortalCache.links() 内容不变时返回同一 volatile 引用，因此稳态 --retry 到期只复用已算结果，
+    // 不再每 10 tick 重搜；links 快照引用一旦变化立即重新计算（比原 10 tick 轮询发现新门更快）。
+    private List<PortalLink> cachedLookupLinks;
+    private int cachedLookupLimit = Integer.MIN_VALUE;
+    private BlockPos cachedLookupMotor;
+    private PortalLiftRoute cachedLookupFound;
+    private boolean cachedLookupValid;
     private PortalLiftRoute path;
     private ControlledContraptionEntity body;
     private LiftFloors floors;
@@ -87,7 +95,22 @@ public final class LiftDrive {
             revision = generation;
             retry = 10;
             int limit = AllConfigs.server().kinetics.maxRopeLength.get();
-            var found = PortalLiftRoute.find(links(level), level.dimension(), pulley.getBlockPos(), limit).orElse(null);
+            Collection<PortalLink> linkView = links(level);
+            List<PortalLink> currentLinks = linkView instanceof List<PortalLink> list ? list : List.copyOf(linkView);
+            PortalLiftRoute found;
+            if (level.isClientSide() && cachedLookupValid && cachedLookupLinks == currentLinks
+                    && cachedLookupLimit == limit && pulley.getBlockPos().equals(cachedLookupMotor)) {
+                found = cachedLookupFound;
+            } else {
+                found = PortalLiftRoute.find(currentLinks, level.dimension(), pulley.getBlockPos(), limit).orElse(null);
+                if (level.isClientSide()) {
+                    cachedLookupLinks = currentLinks;
+                    cachedLookupLimit = limit;
+                    cachedLookupMotor = pulley.getBlockPos().immutable();
+                    cachedLookupFound = found;
+                    cachedLookupValid = true;
+                }
+            }
             var blocks = body.getContraption().getBlocks().keySet();
             if (found != null) {
                 if (entity.getContraption() instanceof ElevatorContraption) found = found.fitting(blocks);

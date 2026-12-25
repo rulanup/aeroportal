@@ -77,23 +77,58 @@ public final class PortalApertureClipMath {
     }
 
     /** Immutable lookup data for one render-frame snapshot. */
-    public record BuildResult(Map<BlockPos, Plane> planes, Set<BlockPos> ambiguousPositions) {
+    public static final class BuildResult {
+        private final Map<BlockPos, Plane> planes;
+        private final Set<BlockPos> ambiguousPositions;
 
-        public BuildResult {
+        public BuildResult(Map<BlockPos, Plane> planes, Set<BlockPos> ambiguousPositions) {
             Map<BlockPos, Plane> copiedPlanes = new HashMap<>();
             planes.forEach((position, plane) -> copiedPlanes.put(copyPosition(position), plane));
-            planes = Map.copyOf(copiedPlanes);
+            this.planes = java.util.Collections.unmodifiableMap(copiedPlanes);
 
             Set<BlockPos> copiedAmbiguousPositions = new HashSet<>();
             for (BlockPos position : ambiguousPositions) {
                 copiedAmbiguousPositions.add(copyPosition(position));
             }
-            ambiguousPositions = Set.copyOf(copiedAmbiguousPositions);
+            this.ambiguousPositions = java.util.Collections.unmodifiableSet(copiedAmbiguousPositions);
+        }
+
+        private BuildResult(Map<BlockPos, Plane> planes, Set<BlockPos> ambiguousPositions, boolean trustedFresh) {
+            this.planes = java.util.Collections.unmodifiableMap(planes);
+            this.ambiguousPositions = java.util.Collections.unmodifiableSet(ambiguousPositions);
+        }
+
+        public Map<BlockPos, Plane> planes() { return planes; }
+        public Set<BlockPos> ambiguousPositions() { return ambiguousPositions; }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) return true;
+            if (!(obj instanceof BuildResult other)) return false;
+            return planes.equals(other.planes) && ambiguousPositions.equals(other.ambiguousPositions);
+        }
+
+        @Override
+        public int hashCode() {
+            int h = planes.hashCode();
+            h = 31 * h + ambiguousPositions.hashCode();
+            return h;
+        }
+
+        @Override
+        public String toString() {
+            return "BuildResult[planes=" + planes + ", ambiguousPositions=" + ambiguousPositions + "]";
+        }
+
+        /** 仅供 build() 内部使用：键全由本类刚建的不可变 BlockPos 组成且不再改动，免二次拷贝。 */
+        static BuildResult ofFresh(Map<BlockPos, Plane> planes, Set<BlockPos> ambiguousPositions) {
+            return new BuildResult(planes, ambiguousPositions, true);
         }
 
         /** Returns null for cells without a unique, compatible clipping plane. */
         public Plane planeAt(BlockPos position) {
-            return ambiguousPositions.contains(position) ? null : planes.get(position);
+            Plane p = planes.get(position);
+            return (p != null && ambiguousPositions.contains(position)) ? null : p;
         }
 
     }
@@ -104,7 +139,7 @@ public final class PortalApertureClipMath {
      */
     public static BuildResult build(Collection<PortalLink> links, ResourceKey<Level> dimension,
                                     PortalFrameProvider frames) {
-        Map<BlockPos, Plane> planes = new HashMap<>();
+        Map<BlockPos, Plane> planes = new HashMap<>(1024);
         Set<BlockPos> ambiguousPositions = new HashSet<>();
 
         for (PortalLink link : links) {
@@ -115,7 +150,7 @@ public final class PortalApertureClipMath {
             addEndpoint(link.b(), frames, planes, ambiguousPositions);
         }
 
-        return new BuildResult(planes, ambiguousPositions);
+        return BuildResult.ofFresh(planes, ambiguousPositions);
     }
 
     /** Clips a polygon to the positive half-space, retaining vertices on the plane. */
@@ -212,9 +247,32 @@ public final class PortalApertureClipMath {
     public static boolean isApertureCell(PortalGeometry geometry, BlockPos position) {
         int width = (int) Math.round(geometry.width());
         int height = (int) Math.round(geometry.height());
+        if (width <= 0 || height <= 0) {
+            return false;
+        }
+        double depth = PortalApertureCells.isCenteredOnBlockLayer(geometry) ? 0.0 : -0.5;
+        // 紧包围盒预筛必须沿采样深度平移（非居中面 depth=-0.5，格心位于 d=depth 平面而非 d=0 平面）：
+        // 每个 blockAt 格心 = origin + (u+0.5)*W + (v+0.5)*H + depth*N，均在 p0..p3 矩形内，
+        // 故其 floor 坐标必落在四角 floor(min/max) 范围内；范围外的 position 100% 不可能匹配。
+        Vector3d o = geometry.origin(), w = geometry.axisW(), h = geometry.axisH(), n = geometry.normal();
+        double p0x = o.x + depth * n.x, p0y = o.y + depth * n.y, p0z = o.z + depth * n.z;
+        double p1x = p0x + w.x * geometry.width(), p1y = p0y + w.y * geometry.width(), p1z = p0z + w.z * geometry.width();
+        double p2x = p0x + h.x * geometry.height(), p2y = p0y + h.y * geometry.height(), p2z = p0z + h.z * geometry.height();
+        double p3x = p1x + (p2x - p0x), p3y = p1y + (p2y - p0y), p3z = p1z + (p2z - p0z);
+        double minX = Math.floor(Math.min(p0x, Math.min(p1x, Math.min(p2x, p3x))));
+        double maxX = Math.floor(Math.max(p0x, Math.max(p1x, Math.max(p2x, p3x))));
+        double minY = Math.floor(Math.min(p0y, Math.min(p1y, Math.min(p2y, p3y))));
+        double maxY = Math.floor(Math.max(p0y, Math.max(p1y, Math.max(p2y, p3y))));
+        double minZ = Math.floor(Math.min(p0z, Math.min(p1z, Math.min(p2z, p3z))));
+        double maxZ = Math.floor(Math.max(p0z, Math.max(p1z, Math.max(p2z, p3z))));
+        if (position.getX() < minX || position.getX() > maxX
+                || position.getY() < minY || position.getY() > maxY
+                || position.getZ() < minZ || position.getZ() > maxZ) {
+            return false;
+        }
         for (int u = 0; u < width; u++) {
             for (int v = 0; v < height; v++) {
-                if (position.equals(PortalApertureCells.blockAt(geometry, u, v))) {
+                if (position.equals(PortalApertureCells.blockAt(geometry, u, v, depth))) {
                     return true;
                 }
             }
@@ -232,9 +290,11 @@ public final class PortalApertureClipMath {
         Plane plane = Plane.from(geometry);
         int width = (int) Math.round(geometry.width());
         int height = (int) Math.round(geometry.height());
+        // 走到这里已通过 isCenteredOnBlockLayer 守卫，depth 恒为 0.0，循环内直接复用。
+        final double depth = 0.0;
         for (int u = 0; u < width; u++) {
             for (int v = 0; v < height; v++) {
-                BlockPos position = PortalApertureCells.blockAt(geometry, u, v);
+                BlockPos position = PortalApertureCells.blockAt(geometry, u, v, depth);
                 if (ambiguousPositions.contains(position)) {
                     continue;
                 }

@@ -185,12 +185,91 @@ public final class CrossPortalRay {
             return null;
         }
         try {
+            // 热路径 World 端点在确认 provider 给的是 Pose.IDENTITY 单例时（WorldFrameProvider 恒如此），
+            // 直接用端点本地坐标做零分配包围球预筛，省去远端未命中门每次 source.resolve 的 PortalGeometry/向量分配；
+            // 若自定义 provider 对 World 返回非单例姿态或 empty，则回退到 resolve 后再做同样的预筛，语义不变。
+            if (source.space() instanceof FrameSpace.World
+                    && isIdentityWorldFrame(frames, source.space())
+                    && !rayEndpointHitsApertureSphere(source, eye, look, maxReach)) {
+                return null;
+            }
+            // 保留原 resolve 调用语义（含姿态缺失时的恒等降级与异常吞没边界），只调整未命中候选的解析顺序。
             PortalGeometry src = source.resolve(frames);
+            if (!raySegmentHitsApertureSphere(src, eye, look, maxReach)) {
+                return null;
+            }
+            // 先用与 find 内部完全相同的 rayHitDistance 判源面命中；未命中时不再解析目标侧 dst。
+            double t = PortalTargeting.rayHitDistance(src, eye, look, maxReach);
+            if (!(t > MIN_HIT_DISTANCE) || t > maxReach) {
+                return null;
+            }
             PortalGeometry dst = target.resolve(frames);
             return find(link, fromSideA, src, dst, eye, look, maxReach).orElse(null);
         } catch (RuntimeException broken) {
             return null;
         }
+    }
+
+    /** 仅当 provider 对 World 空间返回 {@link Pose#IDENTITY} 单例本身时返回 true（不抛异常由外层 try 兜底）。 */
+    private static boolean isIdentityWorldFrame(PortalFrameProvider frames, FrameSpace space) {
+        if (frames == null) {
+            return false; // 不做本地预筛，落到后续 source.resolve(null) 走原 NPE→catch→null 路径
+        }
+        Optional<Pose> pose = frames.poseOf(space);
+        return pose != null && pose.isPresent() && pose.get() == Pose.IDENTITY;
+    }
+
+    private static boolean rayEndpointHitsApertureSphere(PortalEndpoint ep, Vector3d eye, Vector3d look,
+                                                         double maxReach) {
+        Vector3d o = ep.localOrigin(), w = ep.axisW(), h = ep.axisH();
+        return segmentNearAperture(o.x, o.y, o.z, w.x, w.y, w.z, h.x, h.y, h.z,
+                ep.width(), ep.height(), eye, look, maxReach);
+    }
+
+    /**
+     * 零分配包围球-视线段粗筛：判断 {@code eye} 起、长度 {@code maxReach} 的视线段是否可能碰到门面矩形。
+     * 非有限或退化输入一律返回 {@code true} 交回原求交逻辑处理，保证退化行为逐位不变。
+     */
+    private static boolean raySegmentHitsApertureSphere(PortalGeometry src, Vector3d eye, Vector3d look,
+                                                        double maxReach) {
+        Vector3d o = src.origin(), w = src.axisW(), h = src.axisH();
+        return segmentNearAperture(o.x, o.y, o.z, w.x, w.y, w.z, h.x, h.y, h.z,
+                src.width(), src.height(), eye, look, maxReach);
+    }
+
+    private static boolean segmentNearAperture(double ox, double oy, double oz,
+                                               double wx, double wy, double wz,
+                                               double hx, double hy, double hz,
+                                               double width, double height,
+                                               Vector3d eye, Vector3d look, double maxReach) {
+        double lenSq = look.lengthSquared();
+        if (!(lenSq > 1.0e-12) || !Double.isFinite(lenSq) || !Double.isFinite(maxReach) || maxReach <= 0.0
+                || !Double.isFinite(eye.x) || !Double.isFinite(eye.y) || !Double.isFinite(eye.z)) {
+            return true;
+        }
+        double halfW = width * 0.5;
+        double halfH = height * 0.5;
+        double cx = ox + halfW * wx + halfH * hx;
+        double cy = oy + halfW * wy + halfH * hy;
+        double cz = oz + halfW * wz + halfH * hz;
+        // 半对角线 + 1e-5 相对余量 + 1e-3 绝对余量：严格大于矩形最远角点到中心的距离
+        // （额外覆盖 PortalGeometry 允许的 1e-6 基底非正交容差、BOUNDS_EPSILON 与浮点舍入差）。
+        double radius = 0.5 * Math.hypot(width, height) * 1.00001 + 1.0e-3;
+        if (!Double.isFinite(cx) || !Double.isFinite(cy) || !Double.isFinite(cz) || !Double.isFinite(radius)) {
+            return true;
+        }
+        double invLen = 1.0 / Math.sqrt(lenSq);
+        double lx = look.x * invLen, ly = look.y * invLen, lz = look.z * invLen;
+        double dx = cx - eye.x, dy = cy - eye.y, dz = cz - eye.z;
+        double tClosest = dx * lx + dy * ly + dz * lz;
+        if (tClosest < 0.0) {
+            tClosest = 0.0;
+        } else if (tClosest > maxReach) {
+            tClosest = maxReach;
+        }
+        double rx = dx - tClosest * lx, ry = dy - tClosest * ly, rz = dz - tClosest * lz;
+        double distSq = rx * rx + ry * ry + rz * rz;
+        return distSq <= radius * radius;
     }
 
     /** 保留距离更小的候选；距离相等时保留先到的那条（集合顺序即优先级，结果可复现）。 */

@@ -110,6 +110,16 @@ public final class AeroPortalsConfig {
     private static volatile boolean legacyDepthWarned;
     private static volatile boolean legacyFpsWarned;
 
+    /**
+     * 迁移写回 {@code ConfigValue.set} 连续失败次数保护（最多 3 次，成功后或读到正常值即清零）。
+     * 防止极端情况下 {@code set} 持续抛异常时每次渲染调用都重复构造异常栈；写回失败不影响返回值仍走 {@code get()} + 纯函数迁移。
+     */
+    private static volatile int legacyDepthSetFailures;
+    private static volatile int legacyFpsSetFailures;
+
+    /** 连续失败重试上限（非配置缓存，仅计数保护）。 */
+    private static final int MAX_LEGACY_SET_FAILURES = 3;
+
     private AeroPortalsConfig() {
     }
 
@@ -161,10 +171,17 @@ public final class AeroPortalsConfig {
                             "Legacy aeroportal-common.toml nestedRenderDepth={} detected; overriding runtime depth to {}",
                             configured, migrated);
                 }
-                try {
-                    NESTED_RENDER_DEPTH.set(migrated);
-                } catch (RuntimeException ignored) {
+                // 每次仍从 ConfigValue.get() 读取真实配置（不缓存 get 值），仅限制失败 .set 的无限重试风暴。
+                if (legacyDepthSetFailures < MAX_LEGACY_SET_FAILURES) {
+                    try {
+                        NESTED_RENDER_DEPTH.set(migrated);
+                        legacyDepthSetFailures = 0;
+                    } catch (RuntimeException ignored) {
+                        legacyDepthSetFailures++;
+                    }
                 }
+            } else {
+                legacyDepthSetFailures = 0;
             }
             return migrated;
         } catch (IllegalStateException notLoadedYet) {
@@ -184,10 +201,16 @@ public final class AeroPortalsConfig {
                             "Legacy aeroportal-common.toml adaptiveRecursionMinFps={} detected; overriding runtime minFps to {}",
                             configured, migrated);
                 }
-                try {
-                    ADAPTIVE_RECURSION_MIN_FPS.set(migrated);
-                } catch (RuntimeException ignored) {
+                if (legacyFpsSetFailures < MAX_LEGACY_SET_FAILURES) {
+                    try {
+                        ADAPTIVE_RECURSION_MIN_FPS.set(migrated);
+                        legacyFpsSetFailures = 0;
+                    } catch (RuntimeException ignored) {
+                        legacyFpsSetFailures++;
+                    }
                 }
+            } else {
+                legacyFpsSetFailures = 0;
             }
             return migrated;
         } catch (IllegalStateException notLoadedYet) {

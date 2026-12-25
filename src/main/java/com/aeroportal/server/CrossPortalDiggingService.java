@@ -522,39 +522,8 @@ public final class CrossPortalDiggingService {
             return null;
         }
         BlockPos pos = payload.pos();
-        // **先请求加载，再判驻留。** {@code Level#isLoaded(BlockPos)} 只回答「这一格所在区块此刻
-        // 是否驻留在内存里」，它**不触发加载**。跨维度时目标区块能不能驻留，全看
-        // {@code PortalChunkWarmer} 的票据（激活半径 24、票据半径 2、60 tick 超时）；
-        // 票据一旦空窗——玩家刚转身进门的那几 tick、刚打开的门、票据刚过期——一次完全合法的挖掘
-        // 就会在这里被判成 chunk-not-loaded 而整段作废，客户端看到的是「准星有框、按下去没反应」。
-        // {@code Level#getChunk(int,int)} 会走原版 FULL 状态加载/生成，让这次挖掘把区块自己要回来。
-        try {
-            target.getChunk(pos.getX() >> 4, pos.getZ() >> 4);
-        } catch (RuntimeException failure) {
-            // 加载/生成抛异常时，后面的 getBlockState 同样不可信：宁可拒绝这一次（会话保留、
-            // 客户端 4 tick 后重发会再试），也不要把异常抛回网络处理线程。
-            debug("{} cross-portal validate rejected: chunk-load-failed player={} pos={} dim={} error={}",
-                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location(), failure.toString());
-            return null;
-        }
-        if (!target.isLoaded(pos)) {
-            debug("{} cross-portal validate rejected: chunk-not-loaded player={} pos={} dim={}",
-                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location());
-            return null;
-        }
-        BlockState state = target.getBlockState(pos);
-        if (state.isAir()) {
-            debug("{} cross-portal validate rejected: already-air player={} pos={} dim={}",
-                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location());
-            return null;
-        }
-        // 硬度为负 = 原版认定不可破坏（基岩/屏障/传送门方块），连会话都不该开
-        float destroySpeed = state.getDestroySpeed(target, pos);
-        if (!(destroySpeed >= 0.0F)) {
-            debug("{} cross-portal validate rejected: indestructible player={} pos={} dim={} speed={}",
-                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location(), destroySpeed);
-            return null;
-        }
+        // 先跑纯几何校验（穿门射线 + 两段触及预算，均不读世界区块）：只有射线真穿过门洞且触及预算内
+        // 的合法目标才进入区块同步加载/生成；伪造远端坐标在此直接拒绝，不再产生远端区块生成副作用。
         PortalGeometry srcGeometry;
         PortalGeometry dstGeometry;
         try {
@@ -592,6 +561,34 @@ public final class CrossPortalDiggingService {
         if (!budget.ok()) {
             debug("{} cross-portal validate rejected: reach-exceeded player={} pos={} reach={}",
                     AeroPortals.MODID, player.getUUID(), pos, reach);
+            return null;
+        }
+        // 通过触及校验后保留原有 FULL 区块加载/驻留/空气/硬度检查与出口侧原版方块射线复核。
+        try {
+            target.getChunk(pos.getX() >> 4, pos.getZ() >> 4);
+        } catch (RuntimeException failure) {
+            // 加载/生成抛异常时，后面的 getBlockState 同样不可信：宁可拒绝这一次（会话保留、
+            // 客户端 4 tick 后重发会再试），也不要把异常抛回网络处理线程。
+            debug("{} cross-portal validate rejected: chunk-load-failed player={} pos={} dim={} error={}",
+                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location(), failure.toString());
+            return null;
+        }
+        if (!target.isLoaded(pos)) {
+            debug("{} cross-portal validate rejected: chunk-not-loaded player={} pos={} dim={}",
+                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location());
+            return null;
+        }
+        BlockState state = target.getBlockState(pos);
+        if (state.isAir()) {
+            debug("{} cross-portal validate rejected: already-air player={} pos={} dim={}",
+                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location());
+            return null;
+        }
+        // 硬度为负 = 原版认定不可破坏（基岩/屏障/传送门方块），连会话都不该开
+        float destroySpeed = state.getDestroySpeed(target, pos);
+        if (!(destroySpeed >= 0.0F)) {
+            debug("{} cross-portal validate rejected: indestructible player={} pos={} dim={} speed={}",
+                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location(), destroySpeed);
             return null;
         }
         // 出口侧再用一次原版方块射线：上报的坐标必须正好是这条射线打中的那一格。

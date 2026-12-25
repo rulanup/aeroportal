@@ -4,10 +4,13 @@ import com.aeroportal.frame.InterestRanges;
 import com.aeroportal.frame.PoseDiffVelocityTracker;
 import com.aeroportal.frame.SableVelocityUnits;
 import com.aeroportal.frame.SubLevelRefreshPolicy;
+import com.aeroportal.portal.CrossPortalCollisionSources;
 import com.aeroportal.portal.FrameSpace;
 import com.aeroportal.portal.FrameVelocity;
 import com.aeroportal.portal.PortalEndpoint;
+import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.Pose;
+import dev.ryanhcode.sable.companion.ClientSubLevelAccess;
 import dev.ryanhcode.sable.companion.SableCompanion;
 import dev.ryanhcode.sable.companion.SubLevelAccess;
 import dev.ryanhcode.sable.companion.math.BoundingBox3d;
@@ -52,7 +55,7 @@ import org.joml.Vector3d;
  *       无脑调用即可，合并与去重由 {@link InterestRanges} 负责。</li>
  *   <li><b>决策</b>：{@link SubLevelRefreshPolicy} 决定这一 tick 是"只查声明的范围"、
  *       "全量回扫一次"、还是"什么都不做"（同 tick 去重、周期回扫、miss 触发的强制回扫）。</li>
- *   <li><b>索引</b>：{@link #CACHE} 只保留"UUID → access"的<b>成员关系</b>。
+ *   <li><b>索引</b>：服务端/客户端各自的索引表只保留"UUID → access"的<b>成员关系</b>。
  *       姿态是每次现取的（{@code logicalPose()}），<b>不是缓存值</b>——这一点很关键：
  *       它意味着索引过期不会让门的位置变旧，只会让<b>新出现</b>的子层级在一小段时间内查不到。</li>
  * </ol>
@@ -126,23 +129,34 @@ public final class SableCompat {
      * <p>为什么记"代次"而不是调用方的 tick：两侧的 tick 计数器不同源（见类注释），
      * 混用会让一侧的条目被另一侧误判过期。
      */
-    private record Indexed(SubLevelAccess access, long generation, Side owner) {
+    private record Indexed(SubLevelAccess access, long generation) {
     }
 
     /**
      * 索引与速度缓存必须线程安全。
      *
-     * <p>两个刷新点分别跑在**服务端线程**（{@code AeroPortals#onServerTick}）与
-     * **渲染线程**（{@code PortalRenderHook#onRenderLevel}）；单机集成服务器上两者同时存在，
-     * 会并发读写同一份状态。用 ConcurrentHashMap 而不是在调用点加锁：
-     * 这里是纯查询热点，锁会把渲染帧和服务端 tick 串起来。
+     * <p>服务端与客户端的索引条目<b>分表存放</b>，不再共用一张按 UUID 互相覆盖的 map：
+     * 原实现在单机集成服务器上客户端扫描会把服务端条目改写为自己的 access，随后
+     * {@code releaseWorlds(true)} 按最后的 owner 删除共享条目，把服务端仍在使用的船一并删掉。
+     * 分表后每一侧只写、只清自己的表，跨侧查询只读对方表，绝不删除对方条目。
      */
-    private static final ConcurrentMap<UUID, Indexed> CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentMap<UUID, Indexed> SERVER_INDEX = new ConcurrentHashMap<>();
+    private static final ConcurrentMap<UUID, Indexed> CLIENT_INDEX = new ConcurrentHashMap<>();
+
+    /** 客户端渲染姿态查询用的 UUID → ClientSubLevelAccess 表，仅客户端扫描/查询写入。 */
+    private static final ConcurrentMap<UUID, ClientSubLevelAccess> CLIENT_RENDER_ACCESS =
+            new ConcurrentHashMap<>();
+
+    /** 上一次客户端渲染姿态按 UUID 全表发现扫描的 gameTime（渲染线程独占写，每 game tick 至多一次）。 */
+    private static volatile long lastClientRenderLookupTick = Long.MIN_VALUE;
+
+    private static volatile long lastClientEvictGeneration;
+    private static volatile long lastServerEvictGeneration;
 
     /**
      * 服务端侧的「UUID → (access, level)」，专供直供速度查询使用。
      *
-     * <p><b>为什么不复用 {@link #CACHE}：</b>{@code CACHE} 是两侧共用的，单机集成服务器上
+     * <p><b>为什么不只存一份：</b>原索引表在单机集成服务器上被两侧共用覆盖，
      * 客户端扫描与服务端扫描会互相覆盖同一条 UUID——谁最后扫描谁留下。而
      * {@code SableCompanion#getVelocity} 的分支取决于 access 的真实类型
      * （{@code ServerSubLevel} 走物理句柄，否则走姿态差分），也取决于传入的 {@code Level}
@@ -157,7 +171,7 @@ public final class SableCompat {
      */
     private static final ConcurrentMap<UUID, ServerAccess> SERVER_ACCESS = new ConcurrentHashMap<>();
 
-    /** 一条服务端索引：access 本身由 {@link #CACHE} 强引用，这里不重复持有 Level 的强引用。 */
+    /** 一条服务端索引：access 本身由服务端索引表强引用，这里不重复持有 Level 的强引用。 */
     private record ServerAccess(SubLevelAccess access, WeakReference<Level> level) {
     }
 
@@ -166,7 +180,7 @@ public final class SableCompat {
      *
      * <p><b>为什么需要单独一份：</b>{@link #refresh} 只枚举调用方传进来的那个 {@link Level}
      * （服务端目前恒为主世界）。一扇重绑到<b>下界/末地</b>子层级的门，其 access 只会在重绑那一刻
-     * 被 {@link #remember} 塞进 {@link #CACHE}；之后没有任何扫描会再"看见"它，
+     * 被 {@link #remember} 塞进索引表；之后没有任何扫描会再"看见"它，
      * 于是 {@link #evictStale} 会在 {@link #INDEX_TTL_GENERATIONS} 代之后把它回收。
      * 一旦回收，{@code poseOfSubLevel} 返回 empty，{@code resolve()} 退回恒等姿态——
      * 门会从旧世界坐标<b>瞬移到 plot 网格的局部坐标</b>（几百万格之外），比不重绑还糟。
@@ -180,7 +194,7 @@ public final class SableCompat {
     private record Pinned(SubLevelAccess access, WeakReference<Level> level) {
     }
 
-    /** 每次真正执行的扫描递增一次；索引条目的"最近见到"时间以它为准。 */
+    /** 每次真正执行的刷新扫描轮次只递增一次（不是每个 box 递增一次）；索引条目的 TTL 以轮次计。 */
     private static final AtomicLong GENERATION = new AtomicLong();
 
     /**
@@ -199,15 +213,26 @@ public final class SableCompat {
             "server", new InterestRanges(), new SubLevelRefreshPolicy(), new PoseDiffVelocityTracker());
 
     /**
-     * "有人查了一个索引里没有的 UUID"。
-     *
-     * <p>这是"声明的范围漏了这艘船"的唯一信号。置位后由下一次
-     * {@link SubLevelRefreshPolicy} 决策消费成一次强制全量回扫。
+     * "有人查了一个索引里没有的 UUID" —— 服务端与客户端各自持有独立标志位。
+     * 任一侧执行全量回扫只清自己的标志，不会把另一侧刚置位的 miss 一并抹掉。
      */
-    private static volatile boolean missPending;
+    private static final java.util.concurrent.atomic.AtomicBoolean SERVER_MISS_PENDING =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private static final java.util.concurrent.atomic.AtomicBoolean CLIENT_MISS_PENDING =
+            new java.util.concurrent.atomic.AtomicBoolean();
 
     /** companion 失效的 WARN 只打一次：这条路径每 tick 都会失败，不限流会刷爆日志。 */
     private static volatile boolean companionFailureLogged;
+
+    /** Sable mod 是否在加载列表中（启动完成后不变）；ModList 尚未就绪时不缓存结果。 */
+    private static volatile Boolean availabilityCache;
+
+    /** Sable 主 jar 的 EntityStickExtension.setPlotPosition 反射句柄缓存（只解析一次，含负缓存）。 */
+    private static volatile boolean plotPosSetterResolved;
+    private static volatile java.lang.reflect.Method plotPosSetter;
+
+    /** MISS_HINTS 是否非空的快速标志，稳态无 miss 时索引命中路径不必进入任何 synchronized。 */
+    private static volatile boolean hasMissHints;
 
     private static final org.slf4j.Logger LOGGER =
             org.slf4j.LoggerFactory.getLogger("aeroportal-sable");
@@ -259,8 +284,19 @@ public final class SableCompat {
      * 真正要看的是 Sable 本体有没有装。
      */
     public static boolean isAvailable() {
+        // 只缓存确定的 true（ModList 一旦包含 Sable 本进程内不会移除）；
+        // false 不缓存，避免在 ModList 尚未完全就绪的启动极早期调用把 false 永久锁死。
+        if (Boolean.TRUE.equals(availabilityCache)) {
+            return true;
+        }
         try {
-            return net.neoforged.fml.ModList.get().isLoaded("sable");
+            net.neoforged.fml.ModList modList = net.neoforged.fml.ModList.get();
+            if (modList == null) {
+                return false;
+            }
+            boolean loaded = modList.isLoaded("sable");
+            if (loaded) availabilityCache = Boolean.TRUE;
+            return loaded;
         } catch (Throwable t) {
             return false;
         }
@@ -372,7 +408,8 @@ public final class SableCompat {
      * 与 miss 触发的回扫共用同一个防抖窗口，所以不会因为被每帧调用而变成每帧回扫。
      */
     public static void requestFullRescan() {
-        missPending = true;
+        SERVER_MISS_PENDING.set(true);
+        CLIENT_MISS_PENDING.set(true);
     }
 
     // ------------------------------------------------------------------
@@ -394,10 +431,15 @@ public final class SableCompat {
      * <p>调用点不需要改：仍然放在已经拿得到 {@link Level} 的地方（客户端渲染帧、服务端 tick）。
      */
     public static void refresh(Level level, long gameTime) {
-        if (level == null || retiredClient.get() == level) {
+        if (level == null || retiredClient.get() == level || !isAvailable()) {
+            // Sable 不在场或世界已退休：在任何 ranges 锁、map 清理与扫描之前直接零锁早退。
             return;
         }
         Side side = sideOf(level);
+        boolean client = level.isClientSide();
+        java.util.concurrent.ConcurrentMap<UUID, Indexed> index = client ? CLIENT_INDEX : SERVER_INDEX;
+        java.util.concurrent.atomic.AtomicBoolean missFlag =
+                client ? CLIENT_MISS_PENDING : SERVER_MISS_PENDING;
 
         // 注意顺序：先问"有没有声明"再决策，但只在真的要按范围查时才 drain。
         // 反过来（先 drain 再决策）会在"这一 tick 已经刷新过"时把调用方的声明丢掉，
@@ -405,36 +447,30 @@ public final class SableCompat {
         // "渲染帧比 tick 快"或"服务端两个 handler 顺序颠倒"时才出现。
         boolean hasRanges = side.ranges().pendingCount() > 0;
         SubLevelRefreshPolicy.Mode mode = side.policy().decide(
-                gameTime, hasRanges, missPending, CACHE.isEmpty());
+                gameTime, hasRanges, missFlag.get(), index.isEmpty());
         if (mode == SubLevelRefreshPolicy.Mode.NONE) {
             return;
         }
-        if (!isAvailable()) {
-            // Sable 被移除/加载失败：索引已经没有意义，清掉让上层按恒等姿态降级
-            CACHE.clear();
-            SERVER_ACCESS.clear();
-            PINNED.clear();
-            MISS_HINTS.clear();
-            CLIENT.ranges().clear();
-            SERVER.ranges().clear();
-            missPending = false;
-            return;
-        }
+        // 每一轮刷新只递增一次扫描代次：同一次刷新的多个兴趣盒共享同一个代次，
+        // 不再按盒子数加速其它条目的 TTL 倒计时。
+        long generation = GENERATION.incrementAndGet();
+        boolean scannedOk = false;
         try {
             if (mode == SubLevelRefreshPolicy.Mode.RANGED) {
                 List<InterestRanges.Box> boxes = side.ranges().drain();
                 int hits = 0;
                 for (InterestRanges.Box box : boxes) {
-                    hits += scan(level, box, gameTime, side);
+                    hits += scan(level, box, generation, side);
                 }
                 lastScanHits = hits;
+                scannedOk = true;
             } else {
-                missPending = false;
-                lastScanHits = scan(level, null, gameTime, side);
+                lastScanHits = scan(level, null, generation, side);
                 // 全量回扫时顺手把"玩家所在的船"直接索引一遍。
                 // 这是 O(玩家数) 的精确发现，不需要包围盒，也不依赖任何声明——
                 // 它覆盖了最常见的一类：玩家站在船上，那艘船上有一扇门。
-                indexTrackedShips(level, gameTime, side);
+                indexTrackedShips(level, gameTime, side, generation);
+                scannedOk = true;
             }
         } catch (Throwable t) {
             // 枚举失败<b>不再清空索引</b>。改动前是 clear()，那会让一次偶发异常把所有门
@@ -442,8 +478,17 @@ public final class SableCompat {
             // 保持旧索引 + 下一 tick 重试，是更安全的降级。
             warnCompanionOnce(t);
         }
+        if (mode == SubLevelRefreshPolicy.Mode.FULL && scannedOk) {
+            // 只消费本侧的 miss 标志；RANGED 或失败时不抹掉等待中的 miss。
+            missFlag.set(false);
+        }
         refreshPinned(side);
-        evictStale();
+        long lastEvict = client ? lastClientEvictGeneration : lastServerEvictGeneration;
+        if (mode == SubLevelRefreshPolicy.Mode.FULL || generation - lastEvict >= 40) {
+            if (client) lastClientEvictGeneration = generation;
+            else lastServerEvictGeneration = generation;
+            evictStale();
+        }
     }
 
     /**
@@ -456,57 +501,66 @@ public final class SableCompat {
         if (PINNED.isEmpty()) {
             return;
         }
+        boolean client = side == CLIENT;
+        ConcurrentMap<UUID, Indexed> index = client ? CLIENT_INDEX : SERVER_INDEX;
         long generation = GENERATION.get();
         for (Map.Entry<UUID, Pinned> entry : PINNED.entrySet()) {
             Pinned pinned = entry.getValue();
             if (pinned == null || pinned.access() == null) {
-                PINNED.remove(entry.getKey());
+                PINNED.remove(entry.getKey(), pinned);
                 continue;
             }
-            try {
-                if (pinned.access().logicalPose() == null) {
-                    PINNED.remove(entry.getKey());
-                    continue;
-                }
-            } catch (Throwable t) {
-                // 子层级已销毁：撤销 pin，让正常淘汰把它收走
-                PINNED.remove(entry.getKey());
-                continue;
-            }
+            // 先取 Level 做侧别过滤：服务端刷新绝不触碰客户端条目的 logicalPose，反之亦然。
             Level level = pinned.level().get();
             if (level == null) {
                 PINNED.remove(entry.getKey(), pinned);
                 continue;
             }
-            if (sideOf(level) != side || retiredClient.get() == level) continue;
-            CACHE.put(entry.getKey(), new Indexed(pinned.access(), generation, side));
-            if (!level.isClientSide()) {
+            if (level.isClientSide() != client || retiredClient.get() == level) continue;
+            try {
+                if (pinned.access().logicalPose() == null) {
+                    PINNED.remove(entry.getKey(), pinned);
+                    continue;
+                }
+            } catch (Throwable t) {
+                // 子层级已销毁：撤销 pin，让正常淘汰把它收走
+                PINNED.remove(entry.getKey(), pinned);
+                continue;
+            }
+            index.put(entry.getKey(), new Indexed(pinned.access(), generation));
+            if (!client) {
                 SERVER_ACCESS.put(entry.getKey(), new ServerAccess(pinned.access(), pinned.level()));
             }
         }
     }
 
     /**
-     * 枚举一个范围（{@code box == null} 表示全量回扫），把结果并入索引。
+     * 枚举一个范围（{@code box == null} 表示全量回扫），把结果并入对应侧索引。
      *
      * @return 本次枚举到的子层级数量（性能证据）
      */
-    private static int scan(Level level, InterestRanges.Box box, long tick, Side side) {
+    private static int scan(Level level, InterestRanges.Box box, long generation, Side side) {
         BoundingBox3d query = box == null
                 ? FULL_SCAN_BOX
                 : new BoundingBox3d(box.minX(), box.minY(), box.minZ(), box.maxX(), box.maxY(), box.maxZ());
-        long generation = GENERATION.incrementAndGet();
         int hits = 0;
         for (SubLevelAccess access : SableCompanion.INSTANCE.getAllIntersecting(level, query)) {
-            if (index(level, access, tick, generation, side)) {
+            if (index(level, access, generation, side)) {
                 hits++;
             }
         }
         return hits;
     }
 
-    /** 把一条枚举结果并入索引，并采样一次姿态供速度差分使用。 */
-    private static boolean index(Level level, SubLevelAccess access, long tick, long generation, Side side) {
+    /**
+     * 把一条枚举结果并入对应侧索引。
+     *
+     * <p>不再为速度差分采样 {@code logicalPose()}：{@code velocityAt}/{@code velocityOfSubLevel}
+     * 当前在生产代码中没有调用方（传送速度使用相对映射），原实现对每艘扫描到的船都做一次
+     * 约 10 个对象的姿态换算和四元数差分，是纯死计算。索引只负责 UUID → access 成员关系，
+     * 姿态在查询时现取，因此本来也不依赖这里的差分采样。
+     */
+    private static boolean index(Level level, SubLevelAccess access, long generation, Side side) {
         if (access == null) {
             return false;
         }
@@ -514,17 +568,25 @@ public final class SableCompat {
         if (id == null) {
             return false;
         }
-        CACHE.put(id, new Indexed(access, generation, side));
-        // 服务端单独记一份：直供速度查询需要「服务端的 access + 能 cast 成 ServerLevel 的 Level」，
-        // 而 CACHE 是两侧共用、会被客户端扫描覆盖的（见 SERVER_ACCESS 的注释）。
-        if (level != null && !level.isClientSide()) {
-            SERVER_ACCESS.put(id, new ServerAccess(access, new WeakReference<>(level)));
+        boolean client = level != null && level.isClientSide();
+        if (client) {
+            CLIENT_INDEX.put(id, new Indexed(access, generation));
+            if (access instanceof ClientSubLevelAccess clientAccess) {
+                CLIENT_RENDER_ACCESS.put(id, clientAccess);
+            }
+        } else {
+            SERVER_INDEX.put(id, new Indexed(access, generation));
+            if (level != null) {
+                SERVER_ACCESS.put(id, new ServerAccess(access, new WeakReference<>(level)));
+            }
         }
-        // 找到了就从负缓存里移除：下次它再 miss 时应当重新触发回扫
-        MISS_HINTS.remove(id);
-        // 同一 tick 只采样一次：PoseDiffVelocityTracker 对 dt<=0 返回零速度且不覆盖基准，
-        // 但重复采样也是白算（一次四元数归一化 + 两次向量分配）
-        side.velocity().observe(id, toPose(access.logicalPose()), tick);
+        // 找到了就从负缓存里移除：下次它再 miss 时应当重新触发回扫（稳态无 miss 时零锁跳过）
+        if (hasMissHints) {
+            synchronized (MISS_HINTS) {
+                MISS_HINTS.remove(id);
+                hasMissHints = !MISS_HINTS.isEmpty();
+            }
+        }
         return true;
     }
 
@@ -537,12 +599,11 @@ public final class SableCompat {
      *
      * <p>只做<b>增量</b>：查不到就跳过，绝不移除已有索引——它是发现路径，不是权威列表。
      */
-    private static void indexTrackedShips(Level level, long tick, Side side) {
-        long generation = GENERATION.incrementAndGet();
+    private static void indexTrackedShips(Level level, long tick, Side side, long generation) {
         for (Player player : level.players()) {
             try {
                 index(level, SableCompanion.INSTANCE.getTrackingOrVehicleSubLevel(player),
-                        tick, generation, side);
+                        generation, side);
             } catch (Throwable ignored) {
                 // 单个实体查询失败不该影响整次刷新（实体刚跨维度、Sable 内部状态未就绪都会走到这里）
             }
@@ -550,29 +611,68 @@ public final class SableCompat {
     }
 
     /**
-     * 回收长时间没被枚举到的索引条目。
+     * 计算当前仍被任一门（服务端存档或客户端同步缓存）引用的 SubLevel UUID 集合。
+     * 每轮淘汰计算一次局部集合，绝不在逐条索引循环里重复计算。
+     */
+    private static java.util.Set<UUID> referencedSubLevelIds() {
+        java.util.Set<UUID> ids = new java.util.HashSet<>(PINNED.keySet());
+        collectSubLevelIds(CrossPortalCollisionSources.linkView(false), ids);
+        collectSubLevelIds(CrossPortalCollisionSources.linkView(true), ids);
+        return ids;
+    }
+
+    static void collectSubLevelIds(Iterable<PortalLink> links, java.util.Set<UUID> out) {
+        if (links == null) return;
+        try {
+            for (PortalLink link : links) {
+                if (link == null) continue;
+                if (link.a() != null && link.a().space() instanceof FrameSpace.SubLevel a) {
+                    if (a.id() != null) out.add(a.id());
+                }
+                if (link.b() != null && link.b().space() instanceof FrameSpace.SubLevel b) {
+                    if (b.id() != null) out.add(b.id());
+                }
+            }
+        } catch (Throwable ignored) {
+            // 列表并发变更时保留已收集的保护集，其余由下一轮淘汰兜底。
+        }
+    }
+
+    /**
+     * 回收长时间没被枚举到的非引用索引条目。仍被门端点引用的 UUID（以及 PINNED 中的 UUID）
+     * 永不按 TTL 驱逐：它们的姿态每次查询现取 {@code logicalPose()}，不依赖扫描刷新，
+     * 驱逐只会制造"每 25 tick 跳回恒等/原点再回扫"的闪跳。
      *
      * <p>用 {@code remove(key, value)} 而不是 {@code remove(key)}：并发下如果另一个线程
      * 刚好刷新了同一条（value 变了），无条件删除会把新条目一起删掉，表现为"船突然不动了"。
+     * 每一侧只清理自己的表，绝不触碰另一侧条目。
      */
     private static void evictStale() {
-        if (CACHE.isEmpty()) {
-            return;
-        }
+        java.util.Set<UUID> protectedIds = referencedSubLevelIds();
         long now = GENERATION.get();
-        for (Map.Entry<UUID, Indexed> entry : CACHE.entrySet()) {
-            Indexed indexed = entry.getValue();
-            if (indexed == null) {
-                continue;
+        evictMap(SERVER_INDEX, now, protectedIds, true);
+        evictMap(CLIENT_INDEX, now, protectedIds, false);
+        for (UUID key : CLIENT_RENDER_ACCESS.keySet()) {
+            if (!CLIENT_INDEX.containsKey(key) && !protectedIds.contains(key)) {
+                CLIENT_RENDER_ACCESS.remove(key);
             }
-            if (now - indexed.generation() > INDEX_TTL_GENERATIONS) {
-                if (CACHE.remove(entry.getKey(), indexed)) {
-                    // 两份跟踪器都要清：同一条船可能被两侧都采样过
-                    CLIENT.velocity().forget(entry.getKey());
-                    SERVER.velocity().forget(entry.getKey());
-                    // 直供索引跟着一起回收，否则被拆掉的船会留一条永远查得到、速度却停在
-                    // 最后一刻的条目（门会跟着一个不存在的船"漂"）。
-                    SERVER_ACCESS.remove(entry.getKey());
+        }
+    }
+
+    private static void evictMap(ConcurrentMap<UUID, Indexed> map, long now,
+                                 java.util.Set<UUID> protectedIds, boolean server) {
+        if (map.isEmpty()) return;
+        for (Map.Entry<UUID, Indexed> entry : map.entrySet()) {
+            UUID id = entry.getKey();
+            Indexed indexed = entry.getValue();
+            if (indexed == null || protectedIds.contains(id)) continue;
+            if (now - indexed.generation() > INDEX_TTL_GENERATIONS && map.remove(id, indexed)) {
+                if (server) {
+                    SERVER.velocity().forget(id);
+                    SERVER_ACCESS.remove(id);
+                } else {
+                    CLIENT.velocity().forget(id);
+                    CLIENT_RENDER_ACCESS.remove(id);
                 }
             }
         }
@@ -596,24 +696,23 @@ public final class SableCompat {
      * @return 索引里没有该 UUID、或 Sable 不在场时返回 empty（上层按恒等姿态处理）
      */
     public static Optional<Pose> poseOfSubLevel(UUID subLevelId) {
-        // ConcurrentHashMap 不接受 null 键（HashMap 接受），这里必须显式挡一下：
-        // 端点 id 可能来自损坏的存档，渲染/传送路径不该因此抛异常。
-        if (subLevelId == null) {
+        // ConcurrentHashMap 不接受 null 键，且未装 Sable 时必须在任何 map 查询与 synchronized 锁之前早退。
+        if (subLevelId == null || !isAvailable()) {
             return Optional.empty();
         }
-        // 服务端优先 SERVER_ACCESS：单机集成服务器里 CACHE 会被客户端扫描覆盖，
-        // 而且重绑路径只保证 SERVER_ACCESS 里有服务端 access。只查 CACHE 会在
-        // 索引被覆盖/淘汰时返回 empty，PortalEndpoint.resolve 随即退回 IDENTITY，
-        // 把子层级 plot 坐标当成世界坐标——实机表现为传送落点 27848/-24139/-25623。
+        // 服务端优先 SERVER_ACCESS：保证服务端逻辑线程拿到服务端 access，而不是客户端渲染侧条目。
         ServerAccess server = SERVER_ACCESS.get(subLevelId);
         if (server != null && server.access() != null) {
             try {
                 return Optional.of(toPose(server.access().logicalPose()));
             } catch (Throwable ignored) {
-                // 服务端条目失效时继续尝试 CACHE，而不是直接放弃。
+                // 服务端条目失效时继续尝试索引表，而不是直接放弃。
             }
         }
-        Indexed indexed = CACHE.get(subLevelId);
+        Indexed indexed = SERVER_INDEX.get(subLevelId);
+        if (indexed == null) {
+            indexed = CLIENT_INDEX.get(subLevelId);
+        }
         if (indexed == null) {
             noteMiss(subLevelId);
             return Optional.empty();
@@ -625,17 +724,86 @@ public final class SableCompat {
         }
     }
 
-    /** 记录一次 miss；同一个 id 只触发一次强制回扫，避免陈旧门链把回扫变成常态。 */
+    /**
+     * 记录一次 miss（两侧 miss 标志独立，全量回扫只消费本侧标志）。
+     *
+     * <p>节流：只要已有一个 miss 标志在等待回扫，后续重复 miss 走无锁 fast-path 直接返回，
+     * 不再反复进入 {@code MISS_HINTS} 的 synchronized 块或分配节点。
+     */
     private static void noteMiss(UUID subLevelId) {
-        if (MISS_HINTS.contains(subLevelId)) {
+        if (subLevelId == null || !isAvailable()) {
             return;
         }
-        if (MISS_HINTS.size() >= MAX_MISS_HINTS) {
-            // 提示集合无界增长比"多一次回扫"危险得多，满了就整体清空
-            MISS_HINTS.clear();
+        if (SERVER_MISS_PENDING.get() && CLIENT_MISS_PENDING.get()) {
+            return;
         }
-        MISS_HINTS.add(subLevelId);
-        missPending = true;
+        boolean knownMiss;
+        synchronized (MISS_HINTS) {
+            knownMiss = MISS_HINTS.contains(subLevelId);
+            if (!knownMiss && MISS_HINTS.size() < MAX_MISS_HINTS) {
+                MISS_HINTS.add(subLevelId);
+                hasMissHints = true;
+            }
+        }
+        if (knownMiss && SERVER_MISS_PENDING.get() == false && CLIENT_MISS_PENDING.get() == false) {
+            // 已知的陈旧 miss id 且两侧当前都不在等回扫：不打断当前工作，由周期回扫兜底。
+            return;
+        }
+        SERVER_MISS_PENDING.set(true);
+        CLIENT_MISS_PENDING.set(true);
+    }
+
+    /**
+     * 客户端渲染线程专用的插值渲染姿态查询（冻结接口，供 {@code PortalRenderHook} 调用）。
+     *
+     * <p>按 UUID 在客户端子层级索引中查找实现 {@link ClientSubLevelAccess} 的子层级，
+     * 取 {@code ClientSubLevelAccess.renderPose()}（Sable 内部已按 partialTick 缓存），
+     * 不再拿船体局部坐标去 {@code getContainingClient} 错查 plot chunk。缓存未收录时
+     * 每个 game tick 最多遍历一次 companion 客户端子层级列表做精确 UUID 匹配。
+     * 纯只读查询：不写逻辑姿态历史、不做速度差分、不置 miss/全量回扫标志。
+     */
+    public static Optional<Pose> renderPoseOfSubLevel(UUID subLevelId) {
+        if (subLevelId == null || !isAvailable()) {
+            return Optional.empty();
+        }
+        try {
+            if (net.neoforged.fml.loading.FMLLoader.getDist() != net.neoforged.api.distmarker.Dist.CLIENT) {
+                return Optional.empty();
+            }
+            ClientSubLevelAccess access = CLIENT_RENDER_ACCESS.get(subLevelId);
+            if (access == null) {
+                net.minecraft.world.level.Level clientLevel = SableCompanion.INSTANCE.getClientLevel();
+                if (clientLevel == null || !clientLevel.isClientSide()) {
+                    return Optional.empty();
+                }
+                long gameTime = clientLevel.getGameTime();
+                if (gameTime != lastClientRenderLookupTick) {
+                    lastClientRenderLookupTick = gameTime;
+                    long generation = GENERATION.get();
+                    for (SubLevelAccess candidate :
+                            SableCompanion.INSTANCE.getAllIntersecting(clientLevel, FULL_SCAN_BOX)) {
+                        if (candidate instanceof ClientSubLevelAccess clientCandidate
+                                && clientCandidate.getUniqueId() != null) {
+                            UUID id = clientCandidate.getUniqueId();
+                            CLIENT_RENDER_ACCESS.put(id, clientCandidate);
+                            CLIENT_INDEX.putIfAbsent(id, new Indexed(candidate, generation));
+                        }
+                    }
+                    access = CLIENT_RENDER_ACCESS.get(subLevelId);
+                }
+            }
+            if (access == null || !subLevelId.equals(access.getUniqueId())) {
+                return Optional.empty();
+            }
+            dev.ryanhcode.sable.companion.math.Pose3dc render = access.renderPose();
+            if (render == null) {
+                return Optional.empty();
+            }
+            return Optional.of(toPose(render));
+        } catch (Throwable t) {
+            // 兼容层降级：Sable 版本/客户端上下文不可用时安静返回 empty，由调用方走既有回退。
+            return Optional.empty();
+        }
     }
 
     /**
@@ -695,7 +863,13 @@ public final class SableCompat {
      * 就会变成"局部坐标是几百万"的荒谬值，传送和渲染都会当场崩。
      */
     public static java.util.Optional<Vector3d> toSubLevelLocal(UUID subLevelId, Vector3d worldPos) {
-        Indexed indexed = subLevelId == null ? null : CACHE.get(subLevelId);
+        if (!isAvailable()) {
+            return java.util.Optional.empty();
+        }
+        Indexed indexed = subLevelId == null ? null : SERVER_INDEX.get(subLevelId);
+        if (indexed == null && subLevelId != null) {
+            indexed = CLIENT_INDEX.get(subLevelId);
+        }
         if (indexed == null || worldPos == null) {
             if (subLevelId != null && worldPos != null) {
                 // 这也是"漏了一艘船"的信号：建门时算不出局部坐标会让门落到世界原点附近
@@ -867,14 +1041,28 @@ public final class SableCompat {
         if (id == null) {
             return;
         }
-        CACHE.put(id, new Indexed(access, GENERATION.incrementAndGet(), sideOf(level)));
-        if (level != null && !level.isClientSide()) {
-            SERVER_ACCESS.put(id, new ServerAccess(access, new WeakReference<>(level)));
+        boolean client = level != null && level.isClientSide();
+        long generation = GENERATION.get();
+        if (client) {
+            CLIENT_INDEX.put(id, new Indexed(access, generation));
+            if (access instanceof ClientSubLevelAccess clientAccess) {
+                CLIENT_RENDER_ACCESS.put(id, clientAccess);
+            }
+        } else {
+            SERVER_INDEX.put(id, new Indexed(access, generation));
+            if (level != null) {
+                SERVER_ACCESS.put(id, new ServerAccess(access, new WeakReference<>(level)));
+            }
         }
         // 记进 PINNED：常规 refresh 只枚举主世界，非主世界/未被声明范围的子层级不会被
-        // 再次枚举到，不 pin 的话 400 代后会被淘汰，门随即瞬移到 plot 坐标。
+        // 再次枚举到；pin 住并纳入不驱逐保护集，门不会因 TTL 瞬移到 plot 坐标。
         PINNED.put(id, new Pinned(access, new WeakReference<>(level)));
-        MISS_HINTS.remove(id);
+        if (hasMissHints) {
+            synchronized (MISS_HINTS) {
+                MISS_HINTS.remove(id);
+                hasMissHints = !MISS_HINTS.isEmpty();
+            }
+        }
     }
 
     /**
@@ -962,9 +1150,9 @@ public final class SableCompat {
     /**
      * 按调用方所在的一侧挑一份 access。
      *
-     * <p>服务端优先用 {@link #SERVER_ACCESS}：{@code CACHE} 是两侧共用的，单机上会被客户端扫描覆盖，
+     * <p>服务端优先用 {@link #SERVER_ACCESS}：避免单机集成服务器上服务端线程碰到客户端 access，
      * 拿着 {@code ClientSubLevel} 去跑服务端查询会走错 {@code getVelocity} 分支。
-     * 客户端则只能用 {@code CACHE}（客户端扫描不会写 {@code SERVER_ACCESS}）。
+     * 客户端则用客户端索引表（客户端扫描不会写 {@code SERVER_ACCESS}）。
      */
     private static SubLevelAccess accessFor(Level level, UUID subLevelId) {
         if (!level.isClientSide()) {
@@ -973,7 +1161,8 @@ public final class SableCompat {
                 return server.access();
             }
         }
-        Indexed indexed = CACHE.get(subLevelId);
+        Indexed indexed = level.isClientSide()
+                ? CLIENT_INDEX.get(subLevelId) : SERVER_INDEX.get(subLevelId);
         return indexed == null ? null : indexed.access();
     }
 
@@ -1016,7 +1205,7 @@ public final class SableCompat {
             return java.util.Optional.empty();
         }
         ServerAccess server = SERVER_ACCESS.get(subLevelId);
-        if (server == null && !CACHE.containsKey(subLevelId)) {
+        if (server == null && !SERVER_INDEX.containsKey(subLevelId) && !CLIENT_INDEX.containsKey(subLevelId)) {
             return java.util.Optional.empty();
         }
         if (server != null) {
@@ -1040,7 +1229,7 @@ public final class SableCompat {
 
     /** 当前索引里的子层级数量（调试与性能证据用）。 */
     public static int indexedCount() {
-        return CACHE.size();
+        return SERVER_INDEX.size() + CLIENT_INDEX.size();
     }
 
     /** 某一侧尚未被消费的声明数量（调试与测试用）。 */
@@ -1075,17 +1264,36 @@ public final class SableCompat {
         if (entity == null || !isAvailable()) {
             return;
         }
+        java.lang.reflect.Method setter = plotPosSetterResolved ? plotPosSetter : resolvePlotPosSetter();
+        if (setter == null) {
+            return;
+        }
         try {
-            Class<?> extension = Class.forName(
-                    "dev.ryanhcode.sable.mixinterface.entity.entities_stick_sublevels.EntityStickExtension");
-            if (!extension.isInstance(entity)) {
+            if (!setter.getDeclaringClass().isInstance(entity)) {
                 return;
             }
-            extension.getMethod("sable$setPlotPosition", net.minecraft.world.phys.Vec3.class)
-                    .invoke(entity, new Object[]{null});
+            setter.invoke(entity, (Object) null);
         } catch (Throwable ignored) {
-            // 方法名/包名随 Sable 版本变；拿不到就退化成"不清"，比抛异常好
+            // 调用失败时退化成"不清"，不阻断传送本身。
         }
+    }
+
+    /** 一次性解析并缓存 Sable 主 jar 的 plot 清理方法（含失败负缓存），避免每次传送重复 Class.forName/getMethod。 */
+    private static synchronized java.lang.reflect.Method resolvePlotPosSetter() {
+        if (plotPosSetterResolved) {
+            return plotPosSetter;
+        }
+        plotPosSetterResolved = true;
+        try {
+            Class<?> extension = Class.forName(
+                    "dev.ryanhcode.sable.mixinterface.entity.entities_stick_sublevels.EntityStickExtension",
+                    false, SableCompat.class.getClassLoader());
+            plotPosSetter = extension.getMethod("sable$setPlotPosition", net.minecraft.world.phys.Vec3.class);
+        } catch (Throwable t) {
+            plotPosSetter = null;
+            LOGGER.debug("Sable EntityStickExtension.sable$setPlotPosition unavailable", t);
+        }
+        return plotPosSetter;
     }
 
     /** 只报一次：Sable 装了但 companion 调不通，是最难自查的一类失效。 */
@@ -1104,7 +1312,7 @@ public final class SableCompat {
             return "absent";
         }
         try {
-            return "sable=present companion=" + companionProbe() + " indexed=" + CACHE.size()
+            return "sable=present companion=" + companionProbe() + " indexed=" + indexedCount()
                     + " lastHits=" + lastScanHits
                     + " full=" + (SERVER.policy().fullScanCount() + CLIENT.policy().fullScanCount())
                     + " ranged=" + (SERVER.policy().rangedScanCount() + CLIENT.policy().rangedScanCount())
@@ -1129,17 +1337,28 @@ public final class SableCompat {
 
     public static void releaseWorlds(boolean clientSide) {
         Side side = clientSide ? CLIENT : SERVER;
-        CACHE.values().removeIf(index -> index.owner() == side);
+        // 两侧索引分表：释放客户端世界只清客户端表，绝不误删服务端仍在使用的索引与 SERVER_ACCESS。
+        if (clientSide) {
+            CLIENT_INDEX.clear();
+            CLIENT_RENDER_ACCESS.clear();
+            lastClientRenderLookupTick = Long.MIN_VALUE;
+            CLIENT_MISS_PENDING.set(false);
+        } else {
+            SERVER_INDEX.clear();
+            SERVER_ACCESS.clear();
+            SERVER_MISS_PENDING.set(false);
+            synchronized (MISS_HINTS) {
+                MISS_HINTS.clear();
+                hasMissHints = false;
+            }
+        }
         PINNED.values().removeIf(pin -> {
             Level level = pin.level().get();
             return level == null || level.isClientSide() == clientSide;
         });
-        if (!clientSide) SERVER_ACCESS.clear();
         side.policy().reset();
         side.ranges().clear();
         side.velocity().clear();
-        MISS_HINTS.clear();
-        missPending = false;
     }
 
     private static Side sideOf(Level level) {

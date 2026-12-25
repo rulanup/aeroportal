@@ -645,6 +645,8 @@ public final class CrossPortalDigging {
             return;
         }
         try {
+            var connection = Minecraft.getInstance().getConnection();
+            if (connection == null || !connection.hasChannel(CrossPortalDigPayload.TYPE)) return;
             AeroPortalsNetwork.sendCrossPortalDig(
                     new CrossPortalDigPayload(portalId, fromSideA, pos, face, phase, ++sequence));
         } catch (RuntimeException ignored) {

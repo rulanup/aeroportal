@@ -14,6 +14,7 @@ public final class PortalApertureVertexConsumer implements VertexConsumer {
 
     private final VertexConsumer delegate;
     private final PortalApertureClipMath.Plane plane;
+    private final PortalApertureClipMath.Plane flippedPlane;
     private final Vector3d coordinateOrigin;
     private final boolean seamOnly;
     private final List<VertexData> quad = new ArrayList<>(4);
@@ -39,6 +40,7 @@ public final class PortalApertureVertexConsumer implements VertexConsumer {
                                         boolean seamOnly) {
         this.delegate = delegate;
         this.plane = plane;
+        this.flippedPlane = seamOnly ? plane.flipped() : null;
         this.coordinateOrigin = new Vector3d(coordinateOrigin);
         this.seamOnly = seamOnly;
     }
@@ -84,13 +86,23 @@ public final class PortalApertureVertexConsumer implements VertexConsumer {
 
     @Override
     public VertexConsumer misc(VertexFormatElement element, int... values) {
-        requireCurrent().misc.put(element, values.clone());
+        VertexData vertex = requireCurrent();
+        if (vertex.misc == null) {
+            vertex.misc = new HashMap<>();
+        }
+        vertex.misc.put(element, values.clone());
         return this;
     }
 
     /** Completes the final vertex after the model emitter has sent all of its attributes. */
     public void finish() {
         finishCurrentVertex();
+    }
+
+    /** Drops buffered partial vertices without emitting anything (exception / stale frame recovery). */
+    public void discard() {
+        quad.clear();
+        current = null;
     }
 
     private VertexData requireCurrent() {
@@ -115,7 +127,7 @@ public final class PortalApertureVertexConsumer implements VertexConsumer {
     private void clipAndEmitQuad() {
         List<VertexData> clipped = clipToPlane(quad, plane);
         if (seamOnly) {
-            clipped = clipToPlane(clipped, plane.flipped());
+            clipped = clipToPlane(clipped, flippedPlane);
         }
         if (clipped.size() < 3) {
             return;
@@ -133,13 +145,20 @@ public final class PortalApertureVertexConsumer implements VertexConsumer {
 
     private List<VertexData> clipToPlane(List<VertexData> vertices,
                                          PortalApertureClipMath.Plane clipPlane) {
-        List<Vector3d> positions = vertices.stream().map(vertex -> vertex.worldPosition).toList();
+        List<Vector3d> positions = new ArrayList<>(vertices.size());
+        for (int i = 0; i < vertices.size(); i++) {
+            positions.add(vertices.get(i).worldPosition);
+        }
         List<PortalApertureClipMath.ClipVertex> clipped =
                 PortalApertureClipMath.clipPolygon(clipPlane, positions);
         if (clipped.size() < 3) {
             return List.of();
         }
-        return clipped.stream().map(vertex -> interpolate(vertices, vertex)).toList();
+        List<VertexData> result = new ArrayList<>(clipped.size());
+        for (int i = 0; i < clipped.size(); i++) {
+            result.add(interpolate(vertices, clipped.get(i)));
+        }
+        return result;
     }
 
     private static VertexData interpolate(List<VertexData> vertices,
@@ -168,7 +187,9 @@ public final class PortalApertureVertexConsumer implements VertexConsumer {
                 .setUv1(vertex.overlayU, vertex.overlayV)
                 .setUv2(vertex.lightU, vertex.lightV)
                 .setNormal(vertex.normalX, vertex.normalY, vertex.normalZ);
-        vertex.misc.forEach(delegate::misc);
+        if (vertex.misc != null) {
+            vertex.misc.forEach(delegate::misc);
+        }
     }
 
     private static final class VertexData {
@@ -186,11 +207,16 @@ public final class PortalApertureVertexConsumer implements VertexConsumer {
         private float normalX;
         private float normalY;
         private float normalZ;
-        private final Map<VertexFormatElement, int[]> misc = new HashMap<>();
+        private Map<VertexFormatElement, int[]> misc;
 
         private VertexData(float x, float y, float z, Vector3d coordinateOrigin) {
             worldPosition = new Vector3d(x + coordinateOrigin.x,
                     y + coordinateOrigin.y, z + coordinateOrigin.z);
+        }
+
+        /** 插值交点已在外部换算为世界坐标：直接复用，不再经构造器多 new 一次 Vector3d。 */
+        private VertexData(Vector3d worldPosition) {
+            this.worldPosition = worldPosition;
         }
 
         private void setColor(int red, int green, int blue, int alpha) {
@@ -215,11 +241,11 @@ public final class PortalApertureVertexConsumer implements VertexConsumer {
         }
 
         private static VertexData interpolate(VertexData start, VertexData end, double amount) {
-            VertexData result = new VertexData(
-                    (float) (start.worldPosition.x + (end.worldPosition.x - start.worldPosition.x) * amount),
-                    (float) (start.worldPosition.y + (end.worldPosition.y - start.worldPosition.y) * amount),
-                    (float) (start.worldPosition.z + (end.worldPosition.z - start.worldPosition.z) * amount),
-                    new Vector3d());
+            // 与原实现逐位一致：先按 float 截断再 + 0.0 构造世界坐标，不重复偏移 coordinateOrigin。
+            VertexData result = new VertexData(new Vector3d(
+                    (float) (start.worldPosition.x + (end.worldPosition.x - start.worldPosition.x) * amount) + 0.0,
+                    (float) (start.worldPosition.y + (end.worldPosition.y - start.worldPosition.y) * amount) + 0.0,
+                    (float) (start.worldPosition.z + (end.worldPosition.z - start.worldPosition.z) * amount) + 0.0));
             result.red = interpolate(start.red, end.red, amount);
             result.green = interpolate(start.green, end.green, amount);
             result.blue = interpolate(start.blue, end.blue, amount);
@@ -233,18 +259,22 @@ public final class PortalApertureVertexConsumer implements VertexConsumer {
             result.setNormal(interpolate(start.normalX, end.normalX, amount),
                     interpolate(start.normalY, end.normalY, amount),
                     interpolate(start.normalZ, end.normalZ, amount));
-            start.misc.forEach((element, values) -> {
-                int[] endValues = end.misc.get(element);
-                if (endValues == null || endValues.length != values.length) {
-                    result.misc.put(element, values.clone());
-                    return;
-                }
-                int[] mixed = new int[values.length];
-                for (int i = 0; i < values.length; i++) {
-                    mixed[i] = interpolate(values[i], endValues[i], amount);
-                }
-                result.misc.put(element, mixed);
-            });
+            if (start.misc != null) {
+                start.misc.forEach((element, values) -> {
+                    int[] endValues = end.misc == null ? null : end.misc.get(element);
+                    Map<VertexFormatElement, int[]> target =
+                            result.misc == null ? result.misc = new HashMap<>() : result.misc;
+                    if (endValues == null || endValues.length != values.length) {
+                        target.put(element, values.clone());
+                        return;
+                    }
+                    int[] mixed = new int[values.length];
+                    for (int i = 0; i < values.length; i++) {
+                        mixed[i] = interpolate(values[i], endValues[i], amount);
+                    }
+                    target.put(element, mixed);
+                });
+            }
             return result;
         }
 

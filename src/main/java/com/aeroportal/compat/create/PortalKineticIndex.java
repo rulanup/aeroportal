@@ -139,6 +139,11 @@ public final class PortalKineticIndex {
     }
 
     private static Map<BlockPos, Coupling> mapFor(ResourceKey<Level> dimension) {
+        // 热路径优先普通 get（ConcurrentHashMap.get 无锁），只有该维度尚未建表时才走 computeIfAbsent。
+        Map<BlockPos, Coupling> existing = CACHE.get(dimension);
+        if (existing != null) {
+            return existing;
+        }
         return CACHE.computeIfAbsent(dimension, PortalKineticIndex::build);
     }
 

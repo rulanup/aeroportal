@@ -56,6 +56,7 @@ public final class ClientPortalSubscription {
 
     /** 上一次 tick 看到的门 id。用来算出"这一帧新增了哪些门"。 */
     private static Set<UUID> previousIds = Set.of();
+    private static List<PortalLink> lastObservedLinks = List.of();
 
     /**
      * 已经发过订阅的门。防止同一扇门每 tick 重复发包。
@@ -92,9 +93,24 @@ public final class ClientPortalSubscription {
             return;
         }
 
+        // 稳态零分配快路径：门列表元素引用与上次观测完全一致（PortalLink 为不可变 record，同步替换实例）时直接返回，
+        // 不再每个客户端 tick 为纯记录/日志目的构造两份 LinkedHashSet 集合差集。
+        if (links.size() == lastObservedLinks.size()) {
+            boolean unchanged = true;
+            for (int i = 0; i < links.size(); i++) {
+                if (links.get(i) != lastObservedLinks.get(i)) {
+                    unchanged = false;
+                    break;
+                }
+            }
+            if (unchanged) {
+                return;
+            }
+        }
         Set<UUID> current = ids(links);
         List<UUID> fresh = newIds(previousIds, current);
         previousIds = current;
+        lastObservedLinks = List.copyOf(links);
         if (fresh.isEmpty()) {
             return;
         }
@@ -218,6 +234,7 @@ public final class ClientPortalSubscription {
     private static void reset() {
         previousIds = Set.of();
         subscribedIds.clear();
+        lastObservedLinks = List.of();
     }
 
     /** 门列表 → id 集合。保留顺序，方便测试和日志稳定。 */

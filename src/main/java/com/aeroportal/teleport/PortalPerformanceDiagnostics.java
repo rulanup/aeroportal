@@ -37,6 +37,9 @@ public final class PortalPerformanceDiagnostics {
     private static final int MAX_REPORTS = 12;
     private static final long REPORT_INTERVAL_NANOS = 5_000_000_000L;
     private static final boolean ENV_ENABLED = "1".equals(System.getenv("AEROPORTAL_TRAVERSAL"));
+    private static final String TRAVERSAL_PROPERTY = "aeroportal.traversalDiagnostics";
+    /** 仅缓存与当前系统属性 String 实例引用配对的解析结果；每次 enabled() 仍读取属性。 */
+    private static volatile CachedProperty cachedProperty = new CachedProperty(null, false);
     private static final List<String> PHASES = List.of(
             CLIENT_FRAME, CLIENT_RENDER, CLIENT_SET_POS, SERVER_TICK, SERVER_SET_POS,
             TARGET_GET_CHUNK, VISIBLE_COLLECT, VISIBLE_SORT, SECTION_COMPILE_SYNC,
@@ -52,10 +55,26 @@ public final class PortalPerformanceDiagnostics {
     private PortalPerformanceDiagnostics() {
     }
 
-    /** Same launch switches as PortalTraversalDiagnostics. Disabled calls do not access ThreadLocal or clocks. */
+    /**
+     * Same launch switches as PortalTraversalDiagnostics. Disabled calls do not access ThreadLocal or clocks.
+     *
+     * <p>保留每次动态读取 {@code System.getProperty}（运行时 {@code setProperty}/{@code clearProperty}
+     * 立即生效，兼容测试）；仅在属性值返回同一 String 实例时跳过重复的忽略大小写解析。缓存记录与
+     * 解析结果打包为单个不可变引用原子替换，避免并发写属性时两个字段短暂错配后长期粘住旧结果。
+     */
     public static boolean enabled() {
-        return ENV_ENABLED || Boolean.getBoolean("aeroportal.traversalDiagnostics");
+        if (ENV_ENABLED) return true;
+        String value = System.getProperty(TRAVERSAL_PROPERTY);
+        CachedProperty cached = cachedProperty;
+        if (value == cached.ref()) {
+            return cached.parsed();
+        }
+        CachedProperty next = new CachedProperty(value, Boolean.parseBoolean(value));
+        cachedProperty = next;
+        return next.parsed();
     }
+
+    private record CachedProperty(String ref, boolean parsed) {}
 
     /** Returns an opaque same-thread token, or zero when disabled or the bounded stack is full. */
     public static long begin() {

@@ -32,6 +32,9 @@ final class ClientPortalPredictionV3 {
     }
     private record Candidate(Track track,PortalPredictionSampler.Sweep sweep,Frames frames) { }
     private static final Map<Key,Track> tracks=new HashMap<>();
+    // Reused non-escaping scratch collections: observe() is client-thread-only (tickPre/tickPost/render) and non-reentrant.
+    private static final Map<UUID,Integer> OBS_PAIR_COUNTS=new HashMap<>();
+    private static final Set<Key> OBS_ACTIVE=new HashSet<>();
     private static final PortalFrameProvider FRAMES=new WorldFrameProvider();
     private static final PortalPredictionClientSession SESSION=new PortalPredictionClientSession();
     private static final TeleportCooldown COOLDOWN=new TeleportCooldown(ClientPortalTeleportPrediction.COOLDOWN_TICKS);
@@ -174,9 +177,12 @@ final class ClientPortalPredictionV3 {
     private static void observe(boolean render,double alpha) {
         Minecraft mc=Minecraft.getInstance();LocalPlayer p=owner;
         SableCompat.refresh(mc.level,mc.level.getGameTime());
-        var all=ClientPortalCache.links();Map<UUID,Integer> pairCounts=new HashMap<>();
+        var all=ClientPortalCache.links();
+        OBS_PAIR_COUNTS.clear();
+        OBS_ACTIVE.clear();
+        Map<UUID,Integer> pairCounts=OBS_PAIR_COUNTS;
         for(var link:all)pairCounts.merge(link.pairId(),1,Integer::sum);
-        Set<Key> active=new HashSet<>();
+        Set<Key> active=OBS_ACTIVE;
         for(var link:all) {
             if(!link.dimA().equals(link.dimB())||!link.dimA().equals(mc.level.dimension()))continue;
             for(int side=0;side<(pairCounts.getOrDefault(link.pairId(),1)==1?2:1);side++) {
@@ -188,24 +194,27 @@ final class ClientPortalPredictionV3 {
                 // A client can process multiple motion samples against the same
                 // published pose. Keep their local simulation intervals distinct.
                 long tick=mc.level.getGameTime();track.poses.put(tick,f);
+                // Single transient TreeMap view (C2 escape-analysis elided); pollFirstEntry() would allocate N Map.Entry objects.
                 track.poses.headMap(tick-3,false).clear();
                 while(track.poses.size()>4)track.poses.pollFirstEntry();
                 Vector3d feet=render?visualFeet(p,alpha):position(p);
                 PortalGeometry source=geometry(track.source(),f.source());
-                PortalGeometry target=geometry(track.destination(),f.destination());
-                COOLDOWN.observePosition(p.getUUID(),position(p),tick);
+                boolean horizontal=PortalCrossingDetector.isHorizontalDoor(source);
+                boolean diag=horizontal&&PortalTraversalDiagnostics.enabled();
+                PortalGeometry target=diag?geometry(track.destination(),f.destination()):null;
+                Vector3d pos=position(p);
+                COOLDOWN.observePosition(p.getUUID(),pos,tick);
                 boolean pending=!SESSION.pending().isEmpty();
                 boolean eligible=ClientPortalTeleportPrediction.isPredictionEligible(p.isPassenger(),p.isSleeping(),p.isDeadOrDying());
                 boolean onCooldown=COOLDOWN.isOnCooldown(p.getUUID(),tick);
-                boolean exitHysteresis=COOLDOWN.isBlockedByExitHysteresis(p.getUUID(),source,position(p),tick);
+                boolean exitHysteresis=COOLDOWN.isBlockedByExitHysteresis(p.getUUID(),source,pos,tick);
                 boolean enabled=!pending&&eligible&&!onCooldown&&!exitHysteresis;
                 double time = render ? visualTime(track, tick, alpha) : tick;
                 var sample=new PortalPredictionSampler.Sample(feet,f.source(),time);
                 PortalPredictionSampler sampler=render?track.render:track.tick;
-                var previousSample=sampler.previousSample();
+                var previousSample=diag?sampler.previousSample():java.util.Optional.<PortalPredictionSampler.Sample>empty();
                 var hit=sampler.observe(track.source(),sample,p.getBbWidth(),p.getBbHeight(),p.getEyeHeight(),enabled);
-                boolean horizontal=PortalCrossingDetector.isHorizontalDoor(source);
-                if(horizontal&&PortalTraversalDiagnostics.enabled()&&(hit.isPresent()||!enabled||Math.abs(source.signedDistance(feet))<=1.0)) {
+                if(diag&&(hit.isPresent()||!enabled||Math.abs(source.signedDistance(feet))<=1.0)) {
                     PortalTraversalDiagnostics.event("client.v3_sample",0L,"link",link.id(),"sideA",sideA,
                             "phase",render?"render":"tick","previousTime",previousSample.map(PortalPredictionSampler.Sample::time).orElse(Double.NaN),
                             "currentTime",time,"previousFeet",previousSample.map(PortalPredictionSampler.Sample::feet).orElse(null),
@@ -216,7 +225,7 @@ final class ClientPortalPredictionV3 {
                 }
                 if(hit.isPresent()) {
                     Candidate incoming=new Candidate(track,hit.get(),f);
-                    if(horizontal) PortalTraversalDiagnostics.event("client.v3_crossing",0L,"link",link.id(),"sideA",sideA,
+                    if(diag) PortalTraversalDiagnostics.event("client.v3_crossing",0L,"link",link.id(),"sideA",sideA,
                             "previousFeet",hit.get().previous().feet(),"currentFeet",hit.get().current().feet(),
                             "intersection",hit.get().crossing().local(),"t",hit.get().crossing().t(),
                             "sourceEndpoint",track.source(),"targetEndpoint",track.destination(),"source",source,"target",target);

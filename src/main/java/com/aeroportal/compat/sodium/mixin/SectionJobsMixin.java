@@ -1,10 +1,11 @@
 package com.aeroportal.compat.sodium.mixin;
 
 import com.aeroportal.compat.sodium.PortalSectionJobs;
+import com.aeroportal.compat.sodium.SodiumCompat;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.sugar.Local;
-import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import java.util.ArrayDeque;
+import java.util.HashMap;
 import java.util.Map;
 import net.caffeinemc.mods.sodium.client.render.chunk.RenderSection;
 import net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager;
@@ -23,8 +24,16 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(value = RenderSectionManager.class, remap = false)
 public abstract class SectionJobsMixin implements PortalSectionJobs {
+    private static final int HINT_QUEUE_CAPACITY = 256;
+    private static final int HINTS_PER_FRAME = 16;
+    // Generous safety rail only (Sodium's own TaskQueueType/ChunkUpdateType budgets govern submission).
+    // Unlike the old 128 hard cap, hitting the rail requeues the hint for a later frame instead of dropping it.
+    private static final int SODIUM_QUEUE_SAFETY_RAIL = 2048;
+
     @Shadow private Map<?, ArrayDeque<RenderSection>> taskLists;
-    @Unique private final LongLinkedOpenHashSet aeroportal$requests = new LongLinkedOpenHashSet();
+    @Unique private final SodiumCompat.HintQueue aeroportal$hints =
+            new SodiumCompat.HintQueue(HINT_QUEUE_CAPACITY, HINTS_PER_FRAME);
+    @Unique private Map<String, ArrayDeque<RenderSection>> aeroportal$queuesByName;
 
     /**
      * The first job snapshots the column before isBuilt() becomes true. A later block packet
@@ -41,36 +50,40 @@ public abstract class SectionJobsMixin implements PortalSectionJobs {
 
     @Override
     public void aeroportal$request(RenderSection section) {
-        if (aeroportal$requests.size() < 128) {
-            aeroportal$requests.add(SectionPos.asLong(section.getChunkX(), section.getChunkY(), section.getChunkZ()));
-        }
+        if (section == null || section.isDisposed()) return;
+        aeroportal$hints.offer(SectionPos.asLong(section.getChunkX(), section.getChunkY(), section.getChunkZ()));
     }
 
     @Inject(method = "updateChunks", at = @At("HEAD"))
     private void aeroportal$buildVisibleExits(boolean immediate, CallbackInfo ci) {
-        if (aeroportal$requests.isEmpty()) return;
+        var hints = aeroportal$hints;
+        if (hints.isEmpty()) return;
+        if (aeroportal$queuesByName == null) {
+            // Resolve enum keys once by name: works on both 0.6.13 (ChunkUpdateType) and 0.8.12 (TaskQueueType)
+            // without referencing either enum class directly. Values are the stable ArrayDeque instances.
+            Map<String, ArrayDeque<RenderSection>> byName = new HashMap<>();
+            for (var entry : taskLists.entrySet()) {
+                if (entry.getKey() instanceof Enum<?> type) byName.put(type.name(), entry.getValue());
+            }
+            aeroportal$queuesByName = byName;
+        }
         var sections = ((SectionManagerAccess) this).aeroportal$sections();
-        var keys = aeroportal$requests.iterator();
-        int added = 0;
-        while (keys.hasNext() && added < 16) {
-            RenderSection section = sections.get(keys.nextLong());
+        int steps = hints.perFrameLimit();
+        for (int i = 0; i < steps && !hints.isEmpty(); i++) {
+            long key = hints.poll();
+            RenderSection section = sections.get(key);
+            // Section gone or already scheduled by Sodium itself: hint is obsolete and safely consumed.
             if (section == null || section.isDisposed()) continue;
             String target = PortalSectionJobs.queue(section);
             if (target == null) continue;
-            ArrayDeque<RenderSection> queue = null;
-            boolean queued = false;
-            for (var e : taskLists.entrySet()) {
-                if (e.getValue().contains(section)) {
-                    queued = true;
-                    break;
-                }
-                if (e.getKey() instanceof Enum<?> type && type.name().equals(target)) queue = e.getValue();
+            ArrayDeque<RenderSection> queue = aeroportal$queuesByName.get(target);
+            if (queue == null || queue.size() >= SODIUM_QUEUE_SAFETY_RAIL) {
+                // Queue temporarily congested or unmapped: keep the hint for a later frame instead of losing it.
+                hints.requeue(key);
+                continue;
             }
-            if (!queued && queue != null && queue.size() < 128) {
-                queue.addLast(section);
-                added++;
-            }
+            // Only ONE target queue is checked for membership, bounded to <= perFrameLimit candidates per frame.
+            if (!queue.contains(section)) queue.addLast(section);
         }
-        aeroportal$requests.clear();
     }
 }

@@ -24,9 +24,12 @@ public final class PortalTraversalDiagnostics {
     private static final Map<String,Long> counts=new LinkedHashMap<>(),latest=new LinkedHashMap<>();
     private static int emitted;
     private static boolean exhaustedReported;
+    /** 环境变量在进程内不可变，缓存一次避免每次 enabled() 的 System.getenv key 包装分配。 */
+    private static final boolean ENV_TRAVERSAL = "1".equals(System.getenv("AEROPORTAL_TRAVERSAL"));
     private PortalTraversalDiagnostics() { }
     public static boolean enabled() {
-        return Boolean.getBoolean("aeroportal.traversalDiagnostics") || "1".equals(System.getenv("AEROPORTAL_TRAVERSAL"));
+        // system property 保留动态读取；关闭时 event() 第一行就返回，不做格式化或装箱。
+        return Boolean.getBoolean("aeroportal.traversalDiagnostics") || ENV_TRAVERSAL;
     }
     public static synchronized void event(String phase,long sequence,Object... detail) {
         if(!enabled())return;

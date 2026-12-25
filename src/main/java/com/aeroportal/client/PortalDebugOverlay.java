@@ -19,10 +19,15 @@ public final class PortalDebugOverlay {
 
     @SubscribeEvent
     public static void onDebugText(CustomizeGuiOverlayEvent.DebugText event) {
+        // 先判 F3 开关再算任何字符串：非调试叠加层状态下一行都不拼接、不调用 SableCompat.describe()。
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.getDebugOverlay() == null || !mc.getDebugOverlay().showDebugScreen()) {
+            return;
+        }
         refreshLines();
         var left = event.getLeft();
         var right = event.getRight();
-        var font = Minecraft.getInstance().font;
+        var font = mc.font;
         int width = event.getGuiGraphics().guiWidth() - 8;
         for (String line : LINES) {
             int row = left.size();

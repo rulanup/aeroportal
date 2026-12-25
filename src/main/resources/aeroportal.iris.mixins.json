@@ -1,0 +1,21 @@
+{
+  "required": true,
+  "package": "com.aeroportal.compat.iris.mixin",
+  "plugin": "com.aeroportal.compat.iris.IrisMixinPlugin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "PipelineLifecycleMixin",
+    "ClipShaderMixin",
+    "ChunkClipMixin",
+    "EntityClipMixin",
+    "WorldTimeMixin",
+    "CelestialMixin",
+    "CommonUniformsMixin",
+    "ShadowViewMixin",
+    "CameraHistoryMixin",
+    "MatrixHistoryMixin",
+    "BrightnessHistoryMixin",
+    "ExpressionHistoryMixin"
+  ],
+  "injectors": { "defaultRequire": 1 }
+}

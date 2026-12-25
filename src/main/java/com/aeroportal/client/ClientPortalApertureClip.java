@@ -75,6 +75,11 @@ public final class ClientPortalApertureClip {
         PortalApertureClipMath.BuildResult nextGeometry = PortalApertureClipMath.build(
                 ClientPortalCache.links(), level.dimension(), frames);
         Snapshot previous = snapshot;
+        // 快照内容未变化（99% 的 client tick）：直接复用旧 snapshot，不做 diff 集合分配也不触发任何 section 重建。
+        if (Objects.equals(previous.dimension(), level.dimension())
+                && previous.geometry().equals(nextGeometry)) {
+            return;
+        }
         Snapshot next = new Snapshot(level.dimension(), nextGeometry);
         Set<BlockPos> changed = changedPositions(previous.geometry(), nextGeometry);
         snapshot = next;
@@ -119,6 +124,10 @@ public final class ClientPortalApertureClip {
     /** Cells whose baked geometry may differ between two immutable snapshots. */
     public static Set<BlockPos> changedPositions(PortalApertureClipMath.BuildResult previous,
                                                  PortalApertureClipMath.BuildResult next) {
+        if (previous == next || (previous.planes().equals(next.planes())
+                && previous.ambiguousPositions().equals(next.ambiguousPositions()))) {
+            return Set.of();
+        }
         Set<BlockPos> candidates = new HashSet<>(previous.planes().keySet());
         candidates.addAll(previous.ambiguousPositions());
         candidates.addAll(next.planes().keySet());

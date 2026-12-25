@@ -85,7 +85,7 @@ public final class TeleportCooldown {
             return;
         }
         if (elapsed >= MIN_ANTI_BOUNCE_TICKS) {
-            if (isOutsideExitBand(guard.exitGeometry().signedDistance(currentPos))) {
+            if (isOutsideExitBand(signedDistanceTo(guard.exitGeometry(), currentPos.x, currentPos.y, currentPos.z))) {
                 exitGuards.remove(entityId);
             }
         }
@@ -110,7 +110,7 @@ public final class TeleportCooldown {
             return true;
         }
         if (currentPos != null) {
-            if (isOutsideExitBand(guard.exitGeometry().signedDistance(currentPos))) {
+            if (isOutsideExitBand(signedDistanceTo(guard.exitGeometry(), currentPos.x, currentPos.y, currentPos.z))) {
                 exitGuards.remove(entityId);
                 return false;
             }
@@ -185,12 +185,63 @@ public final class TeleportCooldown {
         if (a == null || b == null) {
             return false;
         }
-        Vector3d ca = new Vector3d(a.origin()).fma(a.width() * 0.5, a.axisW()).fma(a.height() * 0.5, a.axisH());
-        Vector3d cb = new Vector3d(b.origin()).fma(b.width() * 0.5, b.axisW()).fma(b.height() * 0.5, b.axisH());
-        if (ca.distanceSquared(cb) > 0.25 * 0.25) {
+        if (centerDistanceSquared(a, b) > 0.25 * 0.25) {
             return false;
         }
-        return Math.abs(a.normal().dot(b.normal())) > 0.99;
+        return normalDotAbs(a, b) > 0.99;
+    }
+
+    // 以下三个私有标量 helper 只读几何分量、全部用原始 double 计算，0 堆分配。
+    // 原实现每次 isSamePortalAperture 分配 ca/cb 两个向量 + a/b 两次 normal() 共 6 个 Vector3d，
+    // 且该判据在 observePosition/isBlockedByExitHysteresis 中被门前每个实体每 tick 调用。
+
+    private static double centerDistanceSquared(PortalGeometry a, PortalGeometry b) {
+        Vector3d ao = a.origin(), aw = a.axisW(), ah = a.axisH();
+        double awScale = a.width() * 0.5, ahScale = a.height() * 0.5;
+        double cax = Math.fma(awScale, aw.x, ao.x);
+        cax = Math.fma(ahScale, ah.x, cax);
+        double cay = Math.fma(awScale, aw.y, ao.y);
+        cay = Math.fma(ahScale, ah.y, cay);
+        double caz = Math.fma(awScale, aw.z, ao.z);
+        caz = Math.fma(ahScale, ah.z, caz);
+
+        Vector3d bo = b.origin(), bw = b.axisW(), bh = b.axisH();
+        double bwScale = b.width() * 0.5, bhScale = b.height() * 0.5;
+        double cbx = Math.fma(bwScale, bw.x, bo.x);
+        cbx = Math.fma(bhScale, bh.x, cbx);
+        double cby = Math.fma(bwScale, bw.y, bo.y);
+        cby = Math.fma(bhScale, bh.y, cby);
+        double cbz = Math.fma(bwScale, bw.z, bo.z);
+        cbz = Math.fma(bhScale, bh.z, cbz);
+
+        double dx = cax - cbx, dy = cay - cby, dz = caz - cbz;
+        return Math.fma(dx, dx, Math.fma(dy, dy, dz * dz));
+    }
+
+    private static double normalDotAbs(PortalGeometry a, PortalGeometry b) {
+        Vector3d aw = a.axisW(), ah = a.axisH(), bw = b.axisW(), bh = b.axisH();
+        double anx = Math.fma(aw.y, ah.z, -(aw.z * ah.y));
+        double any = Math.fma(aw.z, ah.x, -(aw.x * ah.z));
+        double anz = Math.fma(aw.x, ah.y, -(aw.y * ah.x));
+        double ainv = 1.0 / Math.sqrt(Math.fma(anx, anx, Math.fma(any, any, anz * anz)));
+        double bnx = Math.fma(bw.y, bh.z, -(bw.z * bh.y));
+        double bny = Math.fma(bw.z, bh.x, -(bw.x * bh.z));
+        double bnz = Math.fma(bw.x, bh.y, -(bw.y * bh.x));
+        double binv = 1.0 / Math.sqrt(Math.fma(bnx, bnx, Math.fma(bny, bny, bnz * bnz)));
+        double ux = anx * ainv, uy = any * ainv, uz = anz * ainv;
+        double vx = bnx * binv, vy = bny * binv, vz = bnz * binv;
+        return Math.abs(Math.fma(ux, vx, Math.fma(uy, vy, uz * vz)));
+    }
+
+    private static double signedDistanceTo(PortalGeometry g, double px, double py, double pz) {
+        Vector3d w = g.axisW(), h = g.axisH(), o = g.origin();
+        double nx = Math.fma(w.y, h.z, -(w.z * h.y));
+        double ny = Math.fma(w.z, h.x, -(w.x * h.z));
+        double nz = Math.fma(w.x, h.y, -(w.y * h.x));
+        double inv = 1.0 / Math.sqrt(Math.fma(nx, nx, Math.fma(ny, ny, nz * nz)));
+        double unx = nx * inv, uny = ny * inv, unz = nz * inv;
+        double dx = px - o.x, dy = py - o.y, dz = pz - o.z;
+        return Math.fma(dx, unx, Math.fma(dy, uny, dz * unz));
     }
 
     /** 冷却已过则记录本次并返回 true；仍在冷却期返回 false。 */

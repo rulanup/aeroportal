@@ -3,7 +3,9 @@ package com.aeroportal.compat;
 import dev.ryanhcode.sable.companion.SableCompanion;
 import dev.ryanhcode.sable.companion.SubLevelAccess;
 import dev.ryanhcode.sable.companion.math.BoundingBox3d;
-import java.lang.reflect.Method;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.Collection;
 import java.util.UUID;
 import java.util.function.BiConsumer;
@@ -27,7 +29,13 @@ public final class SablePlots {
             return data;
         }
     }
-    private record Access(Method plot, Method holders, Method chunk, Method tracking) {}
+
+    /**
+     * 预解析的 MethodHandle（统一转成 (Object)Object 签名后调用点 invokeExact 零装箱/零 Object[] varargs 分配），
+     * 替代高频 visit/tracked 中每次反射 Method.invoke 产生的空参数数组。
+     */
+    private record Access(MethodHandle plot, MethodHandle holders, MethodHandle chunk, MethodHandle tracking) {}
+
     private static final Access ACCESS = resolve();
 
     private static Access resolve() {
@@ -36,10 +44,19 @@ public final class SablePlots {
             String base = "dev.ryanhcode.sable.sublevel.";
             var loader = SablePlots.class.getClassLoader();
             var plot = Class.forName(base + "SubLevel", false, loader).getMethod("getPlot");
-            return new Access(plot, plot.getReturnType().getMethod("getLoadedChunks"),
-                    Class.forName(base + "plot.PlotChunkHolder", false, loader).getMethod("getChunk"),
-                    Class.forName(base + "ServerSubLevel", false, loader).getMethod("getTrackingPlayers"));
-        } catch (ReflectiveOperationException | LinkageError e) {
+            var lookup = MethodHandles.lookup();
+            MethodType objToObj = MethodType.methodType(Object.class, Object.class);
+            MethodHandle plotHandle = lookup.unreflect(plot).asType(objToObj);
+            MethodHandle holdersHandle = lookup.unreflect(plot.getReturnType().getMethod("getLoadedChunks"))
+                    .asType(objToObj);
+            MethodHandle chunkHandle = lookup.unreflect(
+                    Class.forName(base + "plot.PlotChunkHolder", false, loader).getMethod("getChunk"))
+                    .asType(objToObj);
+            MethodHandle trackingHandle = lookup.unreflect(
+                    Class.forName(base + "ServerSubLevel", false, loader).getMethod("getTrackingPlayers"))
+                    .asType(objToObj);
+            return new Access(plotHandle, holdersHandle, chunkHandle, trackingHandle);
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
             com.aeroportal.AeroPortals.LOGGER.warn("Sable plot access unavailable", e);
             return null;
         }
@@ -59,9 +76,12 @@ public final class SablePlots {
         if (sable.isEmpty() || !"2.0.1".equals(sable.get().getModInfo().getVersion().toString())) return;
         try {
             for (var ship : SableCompanion.INSTANCE.getAllIntersecting(previous, SableCompat.FULL_SCAN_BOX)) {
-                ((Collection<?>) ACCESS.tracking.invoke(ship)).remove(player);
+                Object collection = (Object) ACCESS.tracking.invokeExact((Object) ship);
+                if (collection instanceof Collection<?> c) {
+                    ((Collection<?>) c).remove(player);
+                }
             }
-        } catch (ReflectiveOperationException | UnsupportedOperationException e) {
+        } catch (Throwable e) {
             com.aeroportal.AeroPortals.LOGGER.warn("Could not release previous Sable tracking in {}", previous.dimension(), e);
         }
     }
@@ -72,20 +92,25 @@ public final class SablePlots {
     }
 
     public static boolean tracked(SubLevelAccess ship, java.util.UUID player) {
+        if (!available() || ship == null) return false;
         try {
-            return ((Collection<?>) ACCESS.tracking.invoke(ship)).contains(player);
-        } catch (ReflectiveOperationException e) {
+            Object collection = (Object) ACCESS.tracking.invokeExact((Object) ship);
+            return collection instanceof Collection<?> c && c.contains(player);
+        } catch (Throwable t) {
             return false;
         }
     }
 
     public static void visit(SubLevelAccess ship, BiConsumer<SectionPos, Source> visitor,
                              java.util.function.Consumer<net.minecraft.world.level.block.entity.BlockEntity> machines) {
+        if (!available() || ship == null) return;
         try {
-            var holders = (Collection<?>) ACCESS.holders.invoke(ACCESS.plot.invoke(ship));
+            Object plotObj = (Object) ACCESS.plot.invokeExact((Object) ship);
+            Object holdersObj = (Object) ACCESS.holders.invokeExact(plotObj);
+            if (!(holdersObj instanceof Collection<?> holders)) return;
             for (Object holder : holders) {
-                var chunk = (LevelChunk) ACCESS.chunk.invoke(holder);
-                if (chunk == null) continue;
+                Object chunkObj = (Object) ACCESS.chunk.invokeExact(holder);
+                if (!(chunkObj instanceof LevelChunk chunk)) continue;
                 if (machines != null) chunk.getBlockEntities().values().forEach(machines);
                 var sections = chunk.getSections();
                 long revision = ((Revision) chunk).aeroportal$plotRevision();
@@ -95,7 +120,9 @@ public final class SablePlots {
                             new Source(sections[i], revision));
                 }
             }
-        } catch (ReflectiveOperationException e) {
+        } catch (Throwable e) {
+            if (e instanceof RuntimeException re) throw re;
+            if (e instanceof Error err) throw err;
             throw new IllegalStateException("Sable plot read failed", e);
         }
     }

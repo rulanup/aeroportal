@@ -29,6 +29,31 @@ final class PlotStreamer {
         Motion last;
         boolean moving;
     }
+
+    /** 同一服务端 tick 内单艘船的只读采集结果：所有订阅玩家共享同一份 sections/samples/motion，不再逐玩家重复全船扫描。 */
+    private record ShipTickSnapshot(Motion motion, Map<SectionPos, SablePlots.Source> sections,
+                                    Map<BlockPos, PlotDrive.Sample> samples) {
+        static ShipTickSnapshot collect(MinecraftServer server, SubLevelAccess ship) {
+            var pose = ship.logicalPose();
+            var motion = new Motion(server.getTickCount(), new Vector3d(pose.position()),
+                    new Quaterniond(pose.orientation()), new Vector3d(pose.rotationPoint()));
+            var sections = new LinkedHashMap<SectionPos, SablePlots.Source>();
+            var samples = new HashMap<BlockPos, PlotDrive.Sample>();
+            SablePlots.visit(ship, sections::put, be -> {
+                if (be.isRemoved() || !(be instanceof PlotDrive.Source source)) return;
+                var sample = source.aeroportal$sample();
+                if (sample == null) return;
+                samples.put(be.getBlockPos(), sample);
+                // 原条件含 level != player.serverLevel()，而 level.players().isEmpty() 已蕴含玩家不在该 level，
+                // 与具体订阅玩家无关，因此每船每 tick 执行一次即可，效果与逐玩家执行完全等价。
+                if (sample.speed() != 0 && be.getLevel() instanceof ServerLevel level
+                        && level.players().isEmpty() && server.isRunning()) {
+                    level.resetEmptyTime();
+                }
+            });
+            return new ShipTickSnapshot(motion, sections, samples);
+        }
+    }
     private static final Map<ServerPlayer, Map<Key, Sent>> SENT = new IdentityHashMap<>();
 
     static void reset() { SENT.clear(); }
@@ -39,6 +64,7 @@ final class PlotStreamer {
     static void tick(MinecraftServer server, Collection<PortalLink> links, PortalFrameProvider frames, Nested nested) {
         if (!SablePlots.available()) return;
         var players = server.getPlayerList().getPlayers();
+        var shipSnapshots = new HashMap<Key, ShipTickSnapshot>();
         SENT.keySet().removeIf(p -> p.isRemoved() || !players.contains(p));
         for (var player : players) {
             if (player.connection == null || !player.connection.getConnection().isConnected()
@@ -52,11 +78,12 @@ final class PlotStreamer {
             while (!queue.isEmpty() && seen.size() < 64) {
                 var from = queue.removeFirst();
                 double radius = from.depth == 0 ? PortalViewStreamer.ACTIVATION_RANGE : 64;
+                double radiusSq = radius * radius;
                 for (var link : links) {
                     if (seen.size() >= 64 || seen.contains(link.id()) || link.pairId().equals(from.pair)
                             || !link.dimA().equals(from.level.dimension())) continue;
                     var entry = link.a().resolveOrEmpty(frames).orElse(null);
-                    if (entry == null || entry.origin().distanceSquared(from.center) > radius * radius) continue;
+                    if (entry == null || entry.origin().distanceSquared(from.center) > radiusSq) continue;
                     var exit = link.b().resolveOrEmpty(frames).orElse(null);
                     ServerLevel target = server.getLevel(link.dimB());
                     if (exit == null || target == null) continue;
@@ -86,9 +113,10 @@ final class PlotStreamer {
                 var key = entry.getKey();
                 var ship = entry.getValue();
                 var state = sent.computeIfAbsent(key, k -> new Sent());
-                var pose = ship.logicalPose();
-                var motion = new Motion(server.getTickCount(), new Vector3d(pose.position()),
-                        new Quaterniond(pose.orientation()), new Vector3d(pose.rotationPoint()));
+                // 每艘船每 tick 最多采集一次（key 含 dimension + ship UUID，唯一对应一艘船）；
+                // ShipTickSnapshot 内部 sections 只读共享，玩家状态各自记录已发送版本。
+                var snap = shipSnapshots.computeIfAbsent(key, k -> ShipTickSnapshot.collect(server, ship));
+                var motion = snap.motion();
                 boolean changed = state.last == null || !state.last.position().equals(motion.position())
                         || !state.last.rotation().equals(motion.rotation()) || !state.last.pivot().equals(motion.pivot());
                 // The first identical sample closes the interpolation interval when a body sleeps.
@@ -97,23 +125,8 @@ final class PlotStreamer {
                     state.last = motion;
                 }
                 state.moving = changed;
-                var sections = new LinkedHashMap<SectionPos, SablePlots.Source>();
-                Map<BlockPos, PlotDrive.Sample> updates = new HashMap<>();
-                SablePlots.visit(ship, sections::put, !animate ? null : be -> {
-                    if (!be.isRemoved() && be instanceof PlotDrive.Source source) {
-                        var sample = source.aeroportal$sample();
-                        if (sample != null) {
-                            updates.put(be.getBlockPos(), sample);
-                            // A loaded plot can outlive an empty dimension's BE ticking window.
-                            // Only active remote machinery has an observer here. Do not force chunks
-                            // or tick block entities ourselves. Stop on loss of the view or shutdown.
-                            if (sample.speed() != 0 && be.getLevel() instanceof ServerLevel level
-                                    && level != player.serverLevel() && level.players().isEmpty() && server.isRunning()) {
-                                level.resetEmptyTime();
-                            }
-                        }
-                    }
-                });
+                var sections = snap.sections();
+                Map<BlockPos, PlotDrive.Sample> updates = animate ? snap.samples() : Map.of();
                 state.sections.keySet().removeIf(pos -> {
                     if (sections.containsKey(pos)) return false;
                     send(player, key, new Section(pos, new int[0]));

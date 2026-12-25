@@ -39,8 +39,8 @@ public final class PortalRemovalCleanup {
     /**
      * 释放半径的兜底下限（区块），必须与 {@link PortalViewStreamer#STREAM_RADIUS_CHUNKS} 一致。
      *
-     * <p>取的是<b>两者较大值</b>：服务端流式推送用 4，而客户端自己订阅用配置值（默认 8）。
-     * 用小的那个会在"配置半径 8 的客户端"上把门心外圈当成垃圾释放掉。
+     * <p>与服务端 {@link PortalViewStreamer#STREAM_RADIUS_CHUNKS}（4）一致：当前自动流式按半径 4 推送，
+     * 保留盒与真实推送半径一致才能既保住重叠共享块、又不把已无人订阅的外圈区块无限滞留。
      */
     private static final int MIN_RELEASE_RADIUS_CHUNKS = PortalViewStreamer.STREAM_RADIUS_CHUNKS;
 
@@ -77,7 +77,9 @@ public final class PortalRemovalCleanup {
     }
 
     static int releaseRadiusChunks() {
-        return Math.max(MIN_RELEASE_RADIUS_CHUNKS, ClientPortalSubscription.viewRadiusChunks());
+        // 与服务端实际流式推送半径（4，9×9）对齐，不再按未生效的 viewRadiusChunks=8 保留 17×17 区块盒
+        // （viewRadiusChunks 在自动流式架构下不再触发订阅；保留过大半径会让重叠残留区块长期滞留）。
+        return MIN_RELEASE_RADIUS_CHUNKS;
     }
 
     /**
@@ -104,8 +106,9 @@ public final class PortalRemovalCleanup {
             if (!dimensionStillReferenced(remaining, dimension)) {
                 RemoteDimensionStateCache.clear(dimension);
             }
-            // 网格缓存跟着存储的存活键收敛：留下已释放区块的网格等于替被删的门继续占内存
-            RemoteMeshCache.prune(dimension, RemoteChunkStorage.snapshot(dimension).keySet());
+            // 被释放区块的远端网格已在 clearExcept 内通过 releaseRemovedRemoteMeshes 精确释放；
+            // 不再在此调用同时清 LOCAL_CACHE 的 prune，避免删一扇门误杀同维所有本地列网格。
+            // RemoteMeshCache.prune 方法本身保留原有语义供 RemoteMeshLifetimeTest 等直接调用。
         }
         return released;
     }

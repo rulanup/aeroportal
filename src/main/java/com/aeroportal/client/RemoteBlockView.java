@@ -91,6 +91,45 @@ class RemoteBlockView implements BlockAndTintGetter {
         return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
     }
 
+    // 单槽最近列缓存（含未命中的 null 负缓存）：视图实例每次 pass/拾取单独构造且只读不可变快照 Map，
+    // 烘焙一列时相邻数千次查询命中同一列，消掉绝大部分 Long 装箱与 HashMap 查找。
+    private int cachedChunkX;
+    private int cachedChunkZ;
+    private RemoteChunkData cachedChunk;
+    private boolean hasCachedChunk;
+
+    private RemoteChunkData chunkAt(int chunkX, int chunkZ) {
+        if (hasCachedChunk && cachedChunkX == chunkX && cachedChunkZ == chunkZ) {
+            return cachedChunk;
+        }
+        RemoteChunkData found = chunks.get(key(chunkX, chunkZ));
+        cachedChunkX = chunkX;
+        cachedChunkZ = chunkZ;
+        cachedChunk = found;
+        hasCachedChunk = true;
+        return found;
+    }
+
+    /** 本地已加载 LevelChunk 实例身份：区块卸载重载产生新实例时必不相等，防实例内 revision 从 0 撞车。 */
+    Object localChunkIdentity(int chunkX, int chunkZ) {
+        if (local == null) {
+            return null;
+        }
+        return local.getChunkSource().getChunkNow(chunkX, chunkZ);
+    }
+
+    /** 本地已加载列的变更 revision（用于本地网格按实际变更失效而非固定 40 tick 盲烘）；不可用返回哨兵。 */
+    long localChunkRevision(int chunkX, int chunkZ) {
+        if (local == null) {
+            return Long.MIN_VALUE;
+        }
+        var chunk = local.getChunkSource().getChunkNow(chunkX, chunkZ);
+        if (chunk instanceof com.aeroportal.compat.SablePlots.Revision revision) {
+            return revision.aeroportal$plotRevision();
+        }
+        return Long.MIN_VALUE;
+    }
+
     @Override
     public BlockState getBlockState(BlockPos pos) {
         if (pos.getY() < minY || pos.getY() >= maxY) {
@@ -99,7 +138,7 @@ class RemoteBlockView implements BlockAndTintGetter {
         if (localLoaded(pos)) {
             return local.getBlockState(pos);
         }
-        RemoteChunkData chunk = chunks.get(key(pos.getX() >> 4, pos.getZ() >> 4));
+        RemoteChunkData chunk = chunkAt(pos.getX() >> 4, pos.getZ() >> 4);
         if (chunk == null) {
             return Blocks.AIR.defaultBlockState();
         }
@@ -137,6 +176,8 @@ class RemoteBlockView implements BlockAndTintGetter {
 
     @Override
     public float getShade(Direction direction, boolean shade) {
+        if (shade && com.aeroportal.compat.iris.IrisPortal.inView()
+                && IrisMaterials.disableDirectionalShading()) return 1.0F;
         return shade ? switch (direction) {
             case DOWN -> 0.5F;
             case UP -> 1.0F;
@@ -153,7 +194,7 @@ class RemoteBlockView implements BlockAndTintGetter {
         if (localLoaded(pos)) {
             return local.getBrightness(layer, pos);
         }
-        RemoteChunkData chunk = chunks.get(key(pos.getX() >> 4, pos.getZ() >> 4));
+        RemoteChunkData chunk = chunkAt(pos.getX() >> 4, pos.getZ() >> 4);
         if (chunk == null) {
             return missingLight(layer);
         }
@@ -178,7 +219,7 @@ class RemoteBlockView implements BlockAndTintGetter {
             biome = local.getBiome(pos).value();
         } else if (registryAccess != null) {
             var registry = registryAccess.registryOrThrow(Registries.BIOME);
-            RemoteChunkData chunk = chunks.get(key(pos.getX() >> 4, pos.getZ() >> 4));
+            RemoteChunkData chunk = chunkAt(pos.getX() >> 4, pos.getZ() >> 4);
             var id = chunk == null ? null : chunk.biomeAt(pos.getX() & 15, pos.getY(), pos.getZ() & 15);
             biome = id == null ? null : registry.get(id);
             if (biome == null) {
@@ -194,7 +235,7 @@ class RemoteBlockView implements BlockAndTintGetter {
             if (localLoaded(pos)) {
                 return local.getBiome(pos).value();
             }
-            RemoteChunkData chunk = chunks.get(key(pos.getX() >> 4, pos.getZ() >> 4));
+            RemoteChunkData chunk = chunkAt(pos.getX() >> 4, pos.getZ() >> 4);
             var id = chunk == null ? null : chunk.biomeAt(pos.getX() & 15, pos.getY(), pos.getZ() & 15);
             Biome biome = id == null ? null : registry.get(id);
             if (biome != null) {

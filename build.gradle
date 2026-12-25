@@ -31,7 +31,8 @@ def hasCreateJar = createJar.isFile()
 def mekJar = file('libs/Mekanism-1.21.1-10.7.19.85.jar')
 def hasMekJar = mekJar.isFile()
 if (hasMekJar) sourceSets.main.java.srcDir 'src/mekCompat/java'
-ext.mek_mixin_entry = hasMekJar ? '[[mixins]]\nconfig="aeroportal.mek.mixins.json"' : ''
+// 完整包也可以单独运行。让 FML 在解析 Mixin 目标前跳过未安装的 Mekanism。
+ext.mek_mixin_entry = hasMekJar ? '[[mixins]]\nconfig="aeroportal.mek.mixins.json"\nrequiredMods=["mekanism"]' : ''
 // neoforge.mods.toml 里的 mixin 声明也是条件展开的：没有 jar 就不能留下指向不存在配置的条目
 // 配置名必须带 mod 前缀：Create 自己也有一份 create.mixins.json，同名会在启动时报
 // "Decoration with key 'fabric-modId' already exists on config create.mixins.json"

@@ -83,40 +83,126 @@ public final class PortalScreenBounds {
     /** 用世界坐标系下的相机姿态计算包围盒。 */
     public static Optional<Bounds> compute(Matrix4f projection, Vector3d cameraPos, Quaternionf cameraRotation,
                                            PortalGeometry portal, int screenWidth, int screenHeight) {
+        return Optional.ofNullable(computeOrNull(projection, cameraPos, cameraRotation, portal, screenWidth, screenHeight));
+    }
+
+    /** 与 {@link #compute} 完全相同的结果，但不分配多边形数组、List 或 Vector4f 顶点对象。 */
+    public static Bounds computeOrNull(Matrix4f projection, Vector3d cameraPos, Quaternionf cameraRotation,
+                                       PortalGeometry portal, int screenWidth, int screenHeight) {
         Matrix4f view = new Matrix4f().rotation(new Quaternionf(cameraRotation).conjugate());
         Matrix4f viewProjection = new Matrix4f(projection).mul(view);
 
-        // 四个角必须按矩形**边界顺序**排（左下 → 右下 → 右上 → 左上）：
-        // 裁剪是按多边形的边逐条走的，顺序错（比如 00/10/01/11 这种对角顺序）会裁出自交的形状。
-        Vector4f[] corners = new Vector4f[4];
-        for (int i = 0; i < 4; i++) {
-            double u = (i == 1 || i == 2) ? portal.width() : 0.0;
-            double v = (i >= 2) ? portal.height() : 0.0;
-            Vector3d corner = new Vector3d(portal.origin())
-                    .fma(u, portal.axisW())
-                    .fma(v, portal.axisH())
-                    .sub(cameraPos);
-            corners[i] = viewProjection.transform(new Vector4f(
-                    (float) corner.x, (float) corner.y, (float) corner.z, 1.0f));
-        }
-
-        List<Vector4f> polygon = clipAgainstNearPlane(corners);
-        if (polygon.isEmpty()) {
-            // 整面矩形都在相机背后：语义上就是"这扇门看不见"，交给调用方决定兜底
-            return Optional.empty();
-        }
+        Vector4f tmp = new Vector4f();
+        Vector3d cornerTmp = new Vector3d();
+        double u0 = 0.0, v0 = 0.0;
+        cornerTmp.set(portal.origin()).fma(u0, portal.axisW()).fma(v0, portal.axisH()).sub(cameraPos);
+        viewProjection.transform((float) cornerTmp.x, (float) cornerTmp.y, (float) cornerTmp.z, 1.0f, tmp);
+        float c0x = tmp.x, c0y = tmp.y, c0z = tmp.z, c0w = tmp.w;
+        double u1 = portal.width(), v1 = 0.0;
+        cornerTmp.set(portal.origin()).fma(u1, portal.axisW()).fma(v1, portal.axisH()).sub(cameraPos);
+        viewProjection.transform((float) cornerTmp.x, (float) cornerTmp.y, (float) cornerTmp.z, 1.0f, tmp);
+        float c1x = tmp.x, c1y = tmp.y, c1z = tmp.z, c1w = tmp.w;
+        double u2 = portal.width(), v2 = portal.height();
+        cornerTmp.set(portal.origin()).fma(u2, portal.axisW()).fma(v2, portal.axisH()).sub(cameraPos);
+        viewProjection.transform((float) cornerTmp.x, (float) cornerTmp.y, (float) cornerTmp.z, 1.0f, tmp);
+        float c2x = tmp.x, c2y = tmp.y, c2z = tmp.z, c2w = tmp.w;
+        double u3 = 0.0, v3 = portal.height();
+        cornerTmp.set(portal.origin()).fma(u3, portal.axisW()).fma(v3, portal.axisH()).sub(cameraPos);
+        viewProjection.transform((float) cornerTmp.x, (float) cornerTmp.y, (float) cornerTmp.z, 1.0f, tmp);
+        float c3x = tmp.x, c3y = tmp.y, c3z = tmp.z, c3w = tmp.w;
 
         double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE;
         double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
-        for (Vector4f clip : polygon) {
-            double ndcX = clip.x / clip.w;
-            double ndcY = clip.y / clip.w;
-            minX = Math.min(minX, ndcX);
-            maxX = Math.max(maxX, ndcX);
-            minY = Math.min(minY, ndcY);
-            maxY = Math.max(maxY, ndcY);
+        boolean emitted = false;
+
+        // Edge 0 -> 1
+        {
+            float cx = c0x, cy = c0y, cz = c0z, cw = c0w;
+            float nx = c1x, ny = c1y, nz = c1z, nw = c1w;
+            boolean ci = cw >= NEAR_W_EPSILON, nIn = nw >= NEAR_W_EPSILON;
+            if (ci) {
+                double ndcX = cx / cw, ndcY = cy / cw;
+                if (ndcX < minX) minX = ndcX; if (ndcX > maxX) maxX = ndcX;
+                if (ndcY < minY) minY = ndcY; if (ndcY > maxY) maxY = ndcY;
+                emitted = true;
+            }
+            if (ci != nIn) {
+                float t = (NEAR_W_EPSILON - cw) / (nw - cw);
+                // 与 Vector4f.lerp 一致的 fma(other - self, t, self) 运算顺序
+                float lx = org.joml.Math.fma(nx - cx, t, cx), ly = org.joml.Math.fma(ny - cy, t, cy), lw = org.joml.Math.fma(nw - cw, t, cw);
+                double ndcX = lx / lw, ndcY = ly / lw;
+                if (ndcX < minX) minX = ndcX; if (ndcX > maxX) maxX = ndcX;
+                if (ndcY < minY) minY = ndcY; if (ndcY > maxY) maxY = ndcY;
+                emitted = true;
+            }
+        }
+        // Edge 1 -> 2
+        {
+            float cx = c1x, cy = c1y, cz = c1z, cw = c1w;
+            float nx = c2x, ny = c2y, nz = c2z, nw = c2w;
+            boolean ci = cw >= NEAR_W_EPSILON, nIn = nw >= NEAR_W_EPSILON;
+            if (ci) {
+                double ndcX = cx / cw, ndcY = cy / cw;
+                if (ndcX < minX) minX = ndcX; if (ndcX > maxX) maxX = ndcX;
+                if (ndcY < minY) minY = ndcY; if (ndcY > maxY) maxY = ndcY;
+                emitted = true;
+            }
+            if (ci != nIn) {
+                float t = (NEAR_W_EPSILON - cw) / (nw - cw);
+                // 与 Vector4f.lerp 一致的 fma(other - self, t, self) 运算顺序
+                float lx = org.joml.Math.fma(nx - cx, t, cx), ly = org.joml.Math.fma(ny - cy, t, cy), lw = org.joml.Math.fma(nw - cw, t, cw);
+                double ndcX = lx / lw, ndcY = ly / lw;
+                if (ndcX < minX) minX = ndcX; if (ndcX > maxX) maxX = ndcX;
+                if (ndcY < minY) minY = ndcY; if (ndcY > maxY) maxY = ndcY;
+                emitted = true;
+            }
+        }
+        // Edge 2 -> 3
+        {
+            float cx = c2x, cy = c2y, cz = c2z, cw = c2w;
+            float nx = c3x, ny = c3y, nz = c3z, nw = c3w;
+            boolean ci = cw >= NEAR_W_EPSILON, nIn = nw >= NEAR_W_EPSILON;
+            if (ci) {
+                double ndcX = cx / cw, ndcY = cy / cw;
+                if (ndcX < minX) minX = ndcX; if (ndcX > maxX) maxX = ndcX;
+                if (ndcY < minY) minY = ndcY; if (ndcY > maxY) maxY = ndcY;
+                emitted = true;
+            }
+            if (ci != nIn) {
+                float t = (NEAR_W_EPSILON - cw) / (nw - cw);
+                // 与 Vector4f.lerp 一致的 fma(other - self, t, self) 运算顺序
+                float lx = org.joml.Math.fma(nx - cx, t, cx), ly = org.joml.Math.fma(ny - cy, t, cy), lw = org.joml.Math.fma(nw - cw, t, cw);
+                double ndcX = lx / lw, ndcY = ly / lw;
+                if (ndcX < minX) minX = ndcX; if (ndcX > maxX) maxX = ndcX;
+                if (ndcY < minY) minY = ndcY; if (ndcY > maxY) maxY = ndcY;
+                emitted = true;
+            }
+        }
+        // Edge 3 -> 0
+        {
+            float cx = c3x, cy = c3y, cz = c3z, cw = c3w;
+            float nx = c0x, ny = c0y, nz = c0z, nw = c0w;
+            boolean ci = cw >= NEAR_W_EPSILON, nIn = nw >= NEAR_W_EPSILON;
+            if (ci) {
+                double ndcX = cx / cw, ndcY = cy / cw;
+                if (ndcX < minX) minX = ndcX; if (ndcX > maxX) maxX = ndcX;
+                if (ndcY < minY) minY = ndcY; if (ndcY > maxY) maxY = ndcY;
+                emitted = true;
+            }
+            if (ci != nIn) {
+                float t = (NEAR_W_EPSILON - cw) / (nw - cw);
+                // 与 Vector4f.lerp 一致的 fma(other - self, t, self) 运算顺序
+                float lx = org.joml.Math.fma(nx - cx, t, cx), ly = org.joml.Math.fma(ny - cy, t, cy), lw = org.joml.Math.fma(nw - cw, t, cw);
+                double ndcX = lx / lw, ndcY = ly / lw;
+                if (ndcX < minX) minX = ndcX; if (ndcX > maxX) maxX = ndcX;
+                if (ndcY < minY) minY = ndcY; if (ndcY > maxY) maxY = ndcY;
+                emitted = true;
+            }
         }
 
+        if (!emitted) {
+            return null;
+        }
         int x0 = (int) Math.floor((minX * 0.5 + 0.5) * screenWidth);
         int y0 = (int) Math.floor((minY * 0.5 + 0.5) * screenHeight);
         int x1 = (int) Math.ceil((maxX * 0.5 + 0.5) * screenWidth);
@@ -128,9 +214,9 @@ public final class PortalScreenBounds {
         y1 = Math.max(0, Math.min(screenHeight, y1));
 
         if (x1 <= x0 || y1 <= y0) {
-            return Optional.empty();
+            return null;
         }
-        return Optional.of(new Bounds(x0, y0, x1 - x0, y1 - y0));
+        return new Bounds(x0, y0, x1 - x0, y1 - y0);
     }
 
     /**

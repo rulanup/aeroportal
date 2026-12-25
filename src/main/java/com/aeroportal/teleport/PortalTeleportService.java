@@ -56,6 +56,10 @@ import org.joml.Vector3d;
 public final class PortalTeleportService {
 
     private static final int SAMPLE_MAX_AGE = 40;
+    private static final long PRUNE_INTERVAL_TICKS = 20L;
+    private static final long EMPTY_CLEANUP_INTERVAL_TICKS = 20L;
+    private long lastPruneTick = Long.MIN_VALUE;
+    private long lastEmptyCleanupTick = Long.MIN_VALUE;
 
     /**
      * 单 tick 连续位移上限（格）。
@@ -121,7 +125,21 @@ public final class PortalTeleportService {
     }
 
     /** The tick is only for pruning; crossing endpoints live atomically inside the samplers. */
-    private record SampleState(PortalPredictionSampler sampler, long tick, ReturnProbe returns) { }
+    private static final class SampleState {
+        private final PortalPredictionSampler sampler;
+        private long tick;
+        private ReturnProbe returns;
+
+        private SampleState(PortalPredictionSampler sampler, long tick, ReturnProbe returns) {
+            this.sampler = sampler;
+            this.tick = tick;
+            this.returns = returns;
+        }
+
+        private PortalPredictionSampler sampler() { return sampler; }
+        private long tick() { return tick; }
+        private ReturnProbe returns() { return returns; }
+    }
     private record ExitReference(PortalGeometry geometry,double sign,long tick,ResourceKey<Level> dimension) { }
     private static final class ReturnProbe {
         private final ExitReference exit;
@@ -163,8 +181,10 @@ public final class PortalTeleportService {
         return !restingCrossing && !horizontalDoor && sameDimension;
     }
 
+    private static final boolean TELEPORT_DEBUG_ENABLED = Boolean.getBoolean("aeroportal.teleportDebug");
+
     private static boolean teleportDebugEnabled() {
-        return Boolean.getBoolean("aeroportal.teleportDebug");
+        return TELEPORT_DEBUG_ENABLED;
     }
 
     /** Legacy adjacent-observation predicate; retained for its existing regression contract. */
@@ -232,11 +252,37 @@ public final class PortalTeleportService {
         }
         MinecraftServer server = event.getServer();
         Collection<PortalLink> allLinks = links.all();
+        if (allLinks.isEmpty()) {
+            // 零传送门：跳过 pairCounts/pending 与实体扫描，但基于门列表的外部状态对账必须照常运行（与基线一致）！
+            // 否则拆掉最后一扇门后 SENT 中已退休视区永远不会退休/发卸载包（客户端残留远端地形），
+            // PortalChunkWarmer 残留票据与 PlotStreamer 船移除清理也会被跳过。
+            PortalChunkWarmer.tick(server, allLinks, links.frameProvider());
+            PortalViewStreamer.tick(server, allLinks, links.frameProvider());
+            // 仅当刚拆门遗留了会话/见证等表项时做低频兜底清理。
+            if (!samples.isEmpty() || !pendingWitnesses.isEmpty() || !consumedWitnesses.isEmpty()
+                    || !preflightCancellations.isEmpty() || !exitReferences.isEmpty()) {
+                long nowTick = server.getTickCount();
+                if (lastEmptyCleanupTick == Long.MIN_VALUE || nowTick < lastEmptyCleanupTick
+                        || nowTick - lastEmptyCleanupTick >= EMPTY_CLEANUP_INTERVAL_TICKS) {
+                    lastEmptyCleanupTick = nowTick;
+                    expireWitnesses(server);
+                    prune(server);
+                    cooldown.prune(server.overworld().getGameTime());
+                }
+            } else if (poseHistory.hasMovingFrames()) {
+                poseHistory.retain(Set.of());
+            }
+            return;
+        }
         Map<UUID, Integer> pairCounts = new HashMap<>();
         for (PortalLink link : allLinks) {
             pairCounts.merge(link.pairId(), 1, Integer::sum);
             ServerLevel source=server.getLevel(link.dimA());
-            if(source!=null)poseHistory.remember(link,source.getGameTime(),links.frameProvider());
+            // 纯 World 静态门在 at() 中直接按端点恒等解析、published 只收录 SubLevel 门，写入 41 tick 历史无人读取；
+            // 这里跳过对纯 World 门的 remember（PortalPoseHistory 自身存储语义保持不变），混合/船载门照常记录。
+            boolean pureWorld = link.a().space() instanceof FrameSpace.World
+                    && link.b().space() instanceof FrameSpace.World;
+            if(source!=null && !pureWorld)poseHistory.remember(link,source.getGameTime(),links.frameProvider());
         }
         // 超远门对：玩家站到任一侧门口时预热对侧区块，穿门那一刻才不用同步生成地形。
         PortalChunkWarmer.tick(server, allLinks, links.frameProvider());
@@ -257,7 +303,13 @@ public final class PortalTeleportService {
         }
         applyPendingTeleports(pending, server);
         expireWitnesses(server);
-        prune(server);
+        // 内部过期表清理按 20 tick 节流（各判据本身都按时间窗独立判定，延后清理不改变结果）。
+        long pruneNow = server.getTickCount();
+        if (lastPruneTick == Long.MIN_VALUE || pruneNow < lastPruneTick
+                || pruneNow - lastPruneTick >= PRUNE_INTERVAL_TICKS) {
+            lastPruneTick = pruneNow;
+            prune(server);
+        }
     }
 
     @SubscribeEvent
@@ -343,7 +395,9 @@ public final class PortalTeleportService {
         // 移动门的判定必须在「门自己的参考系」里做，否则门的位移会被算成实体的位移：
         // 船朝人开来会凭空传送（假阳性），船带着人走会该传不传（假阴性）。
         // Each entity/door keeps the pose paired with its own feet and observation time.
-        Pose currentFrame = links.frameProvider().poseOf(endpoint.space()).orElse(Pose.IDENTITY);
+        final Pose currentFrame = links.frameProvider().poseOf(endpoint.space()).orElse(Pose.IDENTITY);
+        // 本 tick 该侧当前门面几何只解析一次，供搜索盒内所有实体共享（原 observe 内每实体重复 resolve 同一结果）。
+        final PortalGeometry currentDoorGeometry = endpoint.resolve(space -> Optional.of(currentFrame));
         AABB search = boundingBox(geometry).inflate(SEARCH_MARGIN);
         // 高速飞行：本 tick 的位移线段两端都必须被采样到，否则跨面判定会被整段跳过。
         // 盒子按 MAX_CONTINUOUS_STEP 外扩后，单 tick ≤8 格的连续运动至少留下一次"门前样本"。
@@ -388,7 +442,7 @@ public final class PortalTeleportService {
                     ? new PortalPredictionSampler() : previousState.sampler();
             PortalPredictionSampler.Sample observation=new PortalPredictionSampler.Sample(current,currentFrame,now);
             // Disabled observations still advance all three fields. Plane observations retain all three.
-            Optional<PortalPredictionSampler.Sweep> sweep = sampler.observe(endpoint,observation,
+            Optional<PortalPredictionSampler.Sweep> sweep = sampler.observe(endpoint,currentDoorGeometry,observation,
                     entity.getBbWidth(), entity.getBbHeight(), enabled);
             ExitReference exit=exitReferences.get(entity.getUUID());
             ReturnProbe returns=null;
@@ -401,7 +455,13 @@ public final class PortalTeleportService {
                         entity,link,sideA,enabled,shouldDeferReturnSweep(cooldownBlocked,exitBlocked));
                 if(sweep.isEmpty())sweep=deferred;
             }
-            samples.put(sampleKey, new SampleState(sampler, now,returns));
+            if (previousState == null) {
+                samples.put(sampleKey, new SampleState(sampler, now, returns));
+            } else {
+                // 同一样本键已存在于表中：原地更新时间/回程探针，免每实体每 tick 新建 SampleState 并重新 put。
+                previousState.tick = now;
+                previousState.returns = returns;
+            }
             if (teleportDebugEnabled()) {
                 AeroPortals.LOGGER.info("[teleport-debug] observe entity={} type={} link={} sideA={} tick={} pos={} local={} enabled={} cooldownBlocked={} exitBlocked={} crossing={}",
                         entity.getUUID(),net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()),
@@ -1748,6 +1808,9 @@ public final class PortalTeleportService {
     }
 
     private void clearSamplesFor(UUID entityId) {
+        if (samples.isEmpty()) {
+            return;
+        }
         samples.keySet().removeIf(key -> key.entityId().equals(entityId));
     }
 
@@ -1765,18 +1828,30 @@ public final class PortalTeleportService {
 
     private void prune(MinecraftServer server) {
         long now = server.overworld().getGameTime();
-        samples.entrySet().removeIf(e -> now - e.getValue().tick() > SAMPLE_MAX_AGE);
-        cooldown.prune(now);
-        exitReferences.values().removeIf(exit -> now-exit.tick()>TeleportCooldown.HYSTERESIS_MAX_TICKS);
         Set<UUID> activeIds = new HashSet<>();
         for (PortalLink link : links.all()) {
             activeIds.add(link.id());
         }
-        samples.keySet().removeIf(k -> !activeIds.contains(k.linkId()));
+        if (!samples.isEmpty()) {
+            samples.entrySet().removeIf(e -> now - e.getValue().tick() > SAMPLE_MAX_AGE);
+            samples.keySet().removeIf(k -> !activeIds.contains(k.linkId()));
+        }
+        if (cooldown.size() > 0) {
+            cooldown.prune(now);
+        }
+        if (!exitReferences.isEmpty()) {
+            exitReferences.values().removeIf(exit -> now-exit.tick()>TeleportCooldown.HYSTERESIS_MAX_TICKS);
+        }
         poseHistory.retain(activeIds);
-        sweepSessions.values().forEach(session->session.prune(now));
-        consumedWitnesses.entrySet().removeIf(e->now-e.getValue().consumedAt()>PortalPoseHistory.MAX_AGE_TICKS);
-        preflightCancellations.entrySet().removeIf(e->now>e.getValue().expiresAt());
+        if (!sweepSessions.isEmpty()) {
+            sweepSessions.values().forEach(session->session.prune(now));
+        }
+        if (!consumedWitnesses.isEmpty()) {
+            consumedWitnesses.entrySet().removeIf(e->now-e.getValue().consumedAt()>PortalPoseHistory.MAX_AGE_TICKS);
+        }
+        if (!preflightCancellations.isEmpty()) {
+            preflightCancellations.entrySet().removeIf(e->now>e.getValue().expiresAt());
+        }
     }
 
     private static AABB boundingBox(PortalGeometry g) {

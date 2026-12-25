@@ -36,6 +36,8 @@ public final class CurvePortals {
     private final Map<RailPosition, CurveRoute> rails = new HashMap<>();
     private final Map<RailPosition, CurveRoute> mouths = new HashMap<>();
     private List<PortalLink> links = List.of();
+    /** 按入口维度分桶的 links：tick 与 linksChanged 只遍历当前维度候选，避免全图 O(links) 扫描。 */
+    private Map<net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>, List<PortalLink>> linksByDim = Map.of();
     private MinecraftServer server;
     @Nullable private RailPosition editing;
 
@@ -62,6 +64,7 @@ public final class CurvePortals {
     void clear() {
         server = null;
         links = List.of();
+        linksByDim = Map.of();
         paths.clear();
         rails.clear();
         mouths.clear();
@@ -71,9 +74,30 @@ public final class CurvePortals {
     void linksChanged(MinecraftServer server, Collection<PortalLink> all) {
         boolean starting = this.server == null;
         this.server = server;
-        links = all.stream().filter(l -> all.stream().anyMatch(r -> r != l && r.pairId().equals(l.pairId())
-                && r.a().equals(l.b()) && r.b().equals(l.a()) && r.dimA().equals(l.dimB())
-                && r.dimB().equals(l.dimA()))).toList();
+        // 双向配对过滤与原语义完全一致：要求存在另一个不同元素 r != l 满足配对条件
+        // （all 内若只有一个自配对 link，原 anyMatch 因 r != l 为 false 不会收录）。
+        List<PortalLink> nextLinks = new java.util.ArrayList<>();
+        for (PortalLink l : all) {
+            if (l == null) continue;
+            for (PortalLink r : all) {
+                if (r == l || r == null) continue;
+                if (java.util.Objects.equals(r.pairId(), l.pairId())
+                        && java.util.Objects.equals(r.a(), l.b()) && java.util.Objects.equals(r.b(), l.a())
+                        && java.util.Objects.equals(r.dimA(), l.dimB())
+                        && java.util.Objects.equals(r.dimB(), l.dimA())) {
+                    nextLinks.add(l);
+                    break;
+                }
+            }
+        }
+        List<PortalLink> newLinks = List.copyOf(nextLinks);
+        boolean linksUnchanged = !starting && newLinks.equals(links);
+        links = newLinks;
+        Map<net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>, List<PortalLink>> byDim = new HashMap<>();
+        for (PortalLink l : links) {
+            byDim.computeIfAbsent(l.dimA(), k -> new java.util.ArrayList<>()).add(l);
+        }
+        linksByDim = byDim;
         if (starting) {
             // Re-index before chunk activation. Do not rebuild a healthy graph under a saved train.
             for (CompoundTag tag : RailPortalSavedData.get(server).curves()) {
@@ -93,16 +117,22 @@ public final class CurvePortals {
                 detach(route);
             }
         }
-        if (!links.isEmpty() && Create.RAILWAYS.trackNetworks != null) {
+        // links 未发生变化时不重复全图扫描所有 trackNetworks 节点（门增删触发的 linksChanged 才需要）。
+        if (!links.isEmpty() && !linksUnchanged && Create.RAILWAYS.trackNetworks != null) {
             // Inspect the in-memory curve first. An unrelated door edit must not load every
             // rail chunk on the server.
             for (var graph : Create.RAILWAYS.trackNetworks.values()) {
                 for (var node : graph.getNodes()) {
+                    List<PortalLink> dimLinks = linksByDim.get(node.dimension);
+                    if (dimLinks == null || dimLinks.isEmpty()) continue;
                     for (var edge : graph.getConnectionsFrom(graph.locateNode(node)).values()) {
-                        if (edge.isTurn() && edge.getTurn().isPrimary() && !CurvePose.sliced(edge)
-                                && links.stream().anyMatch(link -> link.dimA().equals(node.dimension)
-                                        && CurveRoute.near(link, edge.getTurn()))) {
-                            pending.add(new RailPosition(node.dimension, edge.getTurn().bePositions.getFirst()));
+                        if (edge.isTurn() && edge.getTurn().isPrimary() && !CurvePose.sliced(edge)) {
+                            for (PortalLink link : dimLinks) {
+                                if (CurveRoute.near(link, edge.getTurn())) {
+                                    pending.add(new RailPosition(node.dimension, edge.getTurn().bePositions.getFirst()));
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -151,15 +181,16 @@ public final class CurvePortals {
                 detach(route);
             }
             var be = track(pos);
-            if (be == null || be.isRemoved() || links.isEmpty()) {
+            List<PortalLink> dimLinks = linksByDim.get(pos.dimension());
+            if (be == null || be.isRemoved() || dimLinks == null || dimLinks.isEmpty()) {
                 continue;
             }
             for (var bc : List.copyOf(be.getConnections().values())) {
                 if (!bc.isPrimary() || rails.containsKey(pos)) {
                     continue;
                 }
-                for (var link : links) {
-                    if (!link.dimA().equals(pos.dimension()) || !CurveRoute.near(link, bc)) {
+                for (var link : dimLinks) {
+                    if (!CurveRoute.near(link, bc)) {
                         continue;
                     }
                     CurveRoute found = CurveRoute.plan(link, bc);

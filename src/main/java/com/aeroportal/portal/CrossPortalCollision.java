@@ -73,12 +73,12 @@ public final class CrossPortalCollision {
         double maxX = Double.NEGATIVE_INFINITY;
         double maxY = Double.NEGATIVE_INFINITY;
         double maxZ = Double.NEGATIVE_INFINITY;
+        Vector3d corner = new Vector3d(), mapped = new Vector3d();
         for (int i = 0; i < 8; i++) {
-            Vector3d corner = new Vector3d(
-                    (i & 1) == 0 ? box.minX : box.maxX,
+            corner.set((i & 1) == 0 ? box.minX : box.maxX,
                     (i & 2) == 0 ? box.minY : box.maxY,
                     (i & 4) == 0 ? box.minZ : box.maxZ);
-            Vector3d mapped = PortalTransform.mapPosition(from, to, corner);
+            PortalTransform.mapPosition(from, to, corner, mapped);
             minX = Math.min(minX, mapped.x);
             minY = Math.min(minY, mapped.y);
             minZ = Math.min(minZ, mapped.z);
@@ -102,14 +102,29 @@ public final class CrossPortalCollision {
         if (src == null || entityBox == null || entityBox.hasNaN()) {
             return false;
         }
-        Vector3d center = new Vector3d(entityBox.getCenter().x, entityBox.getCenter().y, entityBox.getCenter().z);
-        double distance = src.signedDistance(center);
+        double cx = (entityBox.minX + entityBox.maxX) * 0.5;
+        double cy = (entityBox.minY + entityBox.maxY) * 0.5;
+        double cz = (entityBox.minZ + entityBox.maxZ) * 0.5;
+        double distance = src.normalRef().dot(cx - src.origin().x, cy - src.origin().y, cz - src.origin().z);
         if (!(distance > -BEHIND_TOLERANCE && distance <= REACH)) {
             return false;
         }
-        double[] extents = localExtents(src, entityBox);
-        return extents[1] > 0.0 && extents[0] < src.width()
-                && extents[3] > 0.0 && extents[2] < src.height();
+        double uMin = Double.POSITIVE_INFINITY, uMax = Double.NEGATIVE_INFINITY;
+        double vMin = Double.POSITIVE_INFINITY, vMax = Double.NEGATIVE_INFINITY;
+        Vector3d ox = src.origin(), aw = src.axisW(), ah = src.axisH();
+        for (int i = 0; i < 8; i++) {
+            double dx = ((i & 1) == 0 ? entityBox.minX : entityBox.maxX) - ox.x;
+            double dy = ((i & 2) == 0 ? entityBox.minY : entityBox.maxY) - ox.y;
+            double dz = ((i & 4) == 0 ? entityBox.minZ : entityBox.maxZ) - ox.z;
+            double u = aw.dot(dx, dy, dz);
+            double v = ah.dot(dx, dy, dz);
+            if (u < uMin) uMin = u;
+            if (u > uMax) uMax = u;
+            if (v < vMin) vMin = v;
+            if (v > vMax) vMax = v;
+        }
+        return uMax > 0.0 && uMin < src.width()
+                && vMax > 0.0 && vMin < src.height();
     }
 
     /** 采样目标侧地形并把碰撞箱投影回源空间（已裁剪到孔径矩形）。 */
@@ -130,35 +145,65 @@ public final class CrossPortalCollision {
         int maxY = Mth.floor(destinationBox.maxY);
         int maxZ = Mth.floor(destinationBox.maxZ);
         BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        double[] scratchExtents = new double[6];
+        Consumer<AABB> sink = destinationShape -> {
+            // 上限判断必须在 sink 内：单个方块可能吐出多个碰撞盒，仅在方块循环外层检查会让总数越过 MAX_SHAPES。
+            if (shapes.size() >= MAX_SHAPES) {
+                return;
+            }
+            AABB clipped = clipToAperture(src, mapBox(dst, src, destinationShape), scratchExtents);
+            if (clipped != null) {
+                shapes.add(clipped);
+            }
+        };
         int budget = MAX_BLOCKS;
+        outer:
         for (int x = minX; x <= maxX; x++) {
             for (int y = minY; y <= maxY; y++) {
                 for (int z = minZ; z <= maxZ; z++) {
-                    if (budget-- <= 0) {
-                        return shapes;
+                    if (budget-- <= 0 || shapes.size() >= MAX_SHAPES) {
+                        break outer;
                     }
                     cursor.set(x, y, z);
-                    sampler.forEachCollisionBox(cursor, destinationShape -> {
-                        if (shapes.size() >= MAX_SHAPES) {
-                            return;
-                        }
-                        AABB clipped = clipToAperture(src, mapBox(dst, src, destinationShape));
-                        if (clipped != null) {
-                            shapes.add(clipped);
-                        }
-                    });
+                    sampler.forEachCollisionBox(cursor, sink);
                 }
             }
         }
         return shapes;
     }
 
+    /** 用中心映射 + 3 个局部基方向极值求映射后 AABB：数学上等于 8 角 min/max（误差仅浮点舍入级）。 */
+    public static AABB mapBoxBasis(PortalGeometry from, PortalGeometry to, AABB box) {
+        double cx = (box.minX + box.maxX) * 0.5, cy = (box.minY + box.maxY) * 0.5, cz = (box.minZ + box.maxZ) * 0.5;
+        Vector3d centerLocal = from.toLocal(new Vector3d(cx, cy, cz));
+        Vector3d t = to.fromLocal(to.width() - centerLocal.x, centerLocal.y, -centerLocal.z);
+        Vector3d r0 = rowOfM(to, from, 0), r1 = rowOfM(to, from, 1), r2 = rowOfM(to, from, 2);
+        double halfX = (box.maxX - box.minX) * 0.5, halfY = (box.maxY - box.minY) * 0.5, halfZ = (box.maxZ - box.minZ) * 0.5;
+        double ex = Math.abs(r0.x) * halfX + Math.abs(r0.y) * halfY + Math.abs(r0.z) * halfZ;
+        double ey = Math.abs(r1.x) * halfX + Math.abs(r1.y) * halfY + Math.abs(r1.z) * halfZ;
+        double ez = Math.abs(r2.x) * halfX + Math.abs(r2.y) * halfY + Math.abs(r2.z) * halfZ;
+        return new AABB(t.x - ex, t.y - ey, t.z - ez, t.x + ex, t.y + ey, t.z + ez);
+    }
+
+    private static Vector3d rowOfM(PortalGeometry to, PortalGeometry from, int row) {
+        Vector3d wa = to.axisW(), ha = to.axisH(), na = to.normalRef();
+        double tw, th, tn;
+        if (row == 0) { tw = wa.x; th = ha.x; tn = na.x; }
+        else if (row == 1) { tw = wa.y; th = ha.y; tn = na.y; }
+        else { tw = wa.z; th = ha.z; tn = na.z; }
+        Vector3d sw = from.axisW(), sh = from.axisH(), sn = from.normalRef();
+        return new Vector3d(
+                -tw * sw.x + th * sh.x - tn * sn.x,
+                -tw * sw.y + th * sh.y - tn * sn.y,
+                -tw * sw.z + th * sh.z - tn * sn.z);
+    }
+
     /** 把投影盒裁剪到孔径矩形（法向不裁）：门旁不该出现隐形墙。 */
-    private static AABB clipToAperture(PortalGeometry src, AABB box) {
+    private static AABB clipToAperture(PortalGeometry src, AABB box, double[] extents) {
         if (box == null || box.hasNaN()) {
             return null;
         }
-        double[] extents = localExtents(src, box);
+        localExtents(src, box, extents);
         double u0 = Math.max(extents[0], 0.0);
         double u1 = Math.min(extents[1], src.width());
         double v0 = Math.max(extents[2], 0.0);
@@ -174,28 +219,28 @@ public final class CrossPortalCollision {
         return aabbOfLocalBox(src, u0, u1, v0, v1, d0, d1);
     }
 
-    /** 盒的 8 个角在门局部坐标里的 {@code [uMin,uMax,vMin,vMax,dMin,dMax]}。 */
-    private static double[] localExtents(PortalGeometry geometry, AABB box) {
+    /** 盒的 8 个角在门局部坐标里的 {@code [uMin,uMax,vMin,vMax,dMin,dMax]}，写入调用方 scratch。 */
+    private static void localExtents(PortalGeometry geometry, AABB box, double[] out) {
         double uMin = Double.POSITIVE_INFINITY;
         double uMax = Double.NEGATIVE_INFINITY;
         double vMin = Double.POSITIVE_INFINITY;
         double vMax = Double.NEGATIVE_INFINITY;
         double dMin = Double.POSITIVE_INFINITY;
         double dMax = Double.NEGATIVE_INFINITY;
+        Vector3d origin = geometry.origin(), aw = geometry.axisW(), ah = geometry.axisH(), an = geometry.normalRef();
         for (int i = 0; i < 8; i++) {
-            Vector3d corner = new Vector3d(
-                    (i & 1) == 0 ? box.minX : box.maxX,
-                    (i & 2) == 0 ? box.minY : box.maxY,
-                    (i & 4) == 0 ? box.minZ : box.maxZ);
-            Vector3d local = geometry.toLocal(corner);
-            uMin = Math.min(uMin, local.x);
-            uMax = Math.max(uMax, local.x);
-            vMin = Math.min(vMin, local.y);
-            vMax = Math.max(vMax, local.y);
-            dMin = Math.min(dMin, local.z);
-            dMax = Math.max(dMax, local.z);
+            double dx = ((i & 1) == 0 ? box.minX : box.maxX) - origin.x;
+            double dy = ((i & 2) == 0 ? box.minY : box.maxY) - origin.y;
+            double dz = ((i & 4) == 0 ? box.minZ : box.maxZ) - origin.z;
+            double ux = aw.dot(dx, dy, dz), vy = ah.dot(dx, dy, dz), dz2 = an.dot(dx, dy, dz);
+            if (ux < uMin) uMin = ux;
+            if (ux > uMax) uMax = ux;
+            if (vy < vMin) vMin = vy;
+            if (vy > vMax) vMax = vy;
+            if (dz2 < dMin) dMin = dz2;
+            if (dz2 > dMax) dMax = dz2;
         }
-        return new double[]{uMin, uMax, vMin, vMax, dMin, dMax};
+        out[0] = uMin; out[1] = uMax; out[2] = vMin; out[3] = vMax; out[4] = dMin; out[5] = dMax;
     }
 
     private static AABB aabbOfLocalBox(PortalGeometry geometry, double u0, double u1,
@@ -206,11 +251,9 @@ public final class CrossPortalCollision {
         double maxX = Double.NEGATIVE_INFINITY;
         double maxY = Double.NEGATIVE_INFINITY;
         double maxZ = Double.NEGATIVE_INFINITY;
+        Vector3d corner = new Vector3d();
         for (int i = 0; i < 8; i++) {
-            Vector3d corner = geometry.fromLocal(new Vector3d(
-                    (i & 1) == 0 ? u0 : u1,
-                    (i & 2) == 0 ? v0 : v1,
-                    (i & 4) == 0 ? d0 : d1));
+            geometry.fromLocal((i & 1) == 0 ? u0 : u1, (i & 2) == 0 ? v0 : v1, (i & 4) == 0 ? d0 : d1, corner);
             minX = Math.min(minX, corner.x);
             minY = Math.min(minY, corner.y);
             minZ = Math.min(minZ, corner.z);

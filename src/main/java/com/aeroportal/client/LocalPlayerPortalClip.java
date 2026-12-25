@@ -7,6 +7,10 @@ import org.joml.Vector3d;
 /** LocalPlayer-only adjustment for an oblique exit plane while the body crosses its entry aperture. */
 final class LocalPlayerPortalClip {
     static final double RETREAT_DISTANCE = 0.55;
+    /** Read-only unit basis axes; cross(v, dest) writes dest and never mutates this. */
+    private static final Vector3d[] WORLD_AXES = {
+            new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), new Vector3d(0, 0, 1)
+    };
 
     private LocalPlayerPortalClip() {
     }
@@ -41,11 +45,13 @@ final class LocalPlayerPortalClip {
                 || !overlapsOnAxis(entry, halfSize, delta, entry.axisH())) {
             return false;
         }
-        for (Vector3d worldAxis : new Vector3d[]{new Vector3d(1, 0, 0),
-                new Vector3d(0, 1, 0), new Vector3d(0, 0, 1)}) {
+        Vector3d crossW = new Vector3d(), crossH = new Vector3d();
+        for (Vector3d worldAxis : WORLD_AXES) {
+            worldAxis.cross(entry.axisW(), crossW);
+            worldAxis.cross(entry.axisH(), crossH);
             if (!overlapsOnAxis(entry, halfSize, delta, worldAxis)
-                    || !overlapsOnAxis(entry, halfSize, delta, new Vector3d(worldAxis).cross(entry.axisW()))
-                    || !overlapsOnAxis(entry, halfSize, delta, new Vector3d(worldAxis).cross(entry.axisH()))) {
+                    || !overlapsOnAxis(entry, halfSize, delta, crossW)
+                    || !overlapsOnAxis(entry, halfSize, delta, crossH)) {
                 return false;
             }
         }

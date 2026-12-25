@@ -63,6 +63,9 @@ public final class CreateRailPortals implements PortalTrackProvider {
     private boolean registered;
     private Map<RailPosition, Crossing> crossings = Map.of();
     private Map<RailChunk, List<RailPosition>> mouthsByChunk = Map.of();
+    /** 门嘴区块及其 ±6 区块（96 格）邻域的 packed chunk 集合，按维度分表，仅 linksChanged 整体替换。 */
+    private volatile Map<ResourceKey<Level>, it.unimi.dsi.fastutil.longs.LongOpenHashSet>
+            standingMouthChunksByDim = Map.of();
     private final Set<RailPosition> pending = new HashSet<>();
 
     private record RailChunk(ResourceKey<Level> dimension, long pos) {
@@ -106,6 +109,7 @@ public final class CreateRailPortals implements PortalTrackProvider {
             seatedRiders = null;
             crossings = Map.of();
             mouthsByChunk = Map.of();
+            standingMouthChunksByDim = Map.of();
             pending.clear();
         }
     }
@@ -129,6 +133,7 @@ public final class CreateRailPortals implements PortalTrackProvider {
             }
         }
         mouthsByChunk = chunks;
+        rebuildStandingMouthChunks();
 
         for (RailPortalSavedData.Binding bound : RailPortalSavedData.get(server).bindings()) {
             Crossing crossing = crossings.get(bound.first());
@@ -423,8 +428,58 @@ public final class CreateRailPortals implements PortalTrackProvider {
         return null;
     }
 
-    boolean hasCrossings() {
+    public boolean hasCrossings() {
         return !crossings.isEmpty() || CurvePortals.INSTANCE.active();
+    }
+
+    /** isKnownMouth 只查直线 crossings 表，因此 crossings 为空时 PortalMouthTracks 可 O(1) 跳过。 */
+    boolean hasStraightCrossings() {
+        return !crossings.isEmpty();
+    }
+
+    /**
+     * 站立乘客扫描的区块粗筛：mouthsByChunk 已含门嘴所在 outer chunk 与向内一格 inner chunk。
+     * 预先将每个 mouth chunk 向外膨胀 ±4 个区块（64 格）存入只读集合，查询时单次 O(1) contains。
+     *
+     * <p>覆盖证明：cross() 要求 boundMouth(source, pivot) 精确匹配门轨方块，玩家必须站在该车厢甲板上
+     * 距门轨 pivot 有限距离内；±6 区块（96 格）邻域远大于任何单节车厢长度与 search box（±16.9 格），
+     * 是原容差范围的严格超集，不会漏掉任何原本会被 cross() 判中的站立乘客；远离任何门嘴 96 格以上的
+     * 玩家直接跳过 getEntitiesOfClass。存在弯轨门（CurvePortals.active）时保守返回 true 走原查询。
+     */
+    boolean hasStandingMouthNear(ServerLevel level, double x, double z) {
+        if (level == null) return false;
+        if (CurvePortals.INSTANCE.active()) return true;
+        Map<ResourceKey<Level>, it.unimi.dsi.fastutil.longs.LongOpenHashSet> byDim = standingMouthChunksByDim;
+        it.unimi.dsi.fastutil.longs.LongOpenHashSet set = byDim.get(level.dimension());
+        if (set == null || set.isEmpty()) return false;
+        int cx = (int) Math.floor(x) >> 4;
+        int cz = (int) Math.floor(z) >> 4;
+        return set.contains(net.minecraft.world.level.ChunkPos.asLong(cx, cz));
+    }
+
+    private void rebuildStandingMouthChunks() {
+        if (mouthsByChunk.isEmpty()) {
+            standingMouthChunksByDim = Map.of();
+            return;
+        }
+        Map<ResourceKey<Level>, it.unimi.dsi.fastutil.longs.LongOpenHashSet> byDim = new HashMap<>();
+        for (Map.Entry<RailChunk, List<RailPosition>> entry : mouthsByChunk.entrySet()) {
+            RailChunk mouth = entry.getKey();
+            if (entry.getValue() == null || entry.getValue().isEmpty()) continue;
+            net.minecraft.world.level.ChunkPos center = new net.minecraft.world.level.ChunkPos(mouth.pos());
+            it.unimi.dsi.fastutil.longs.LongOpenHashSet set =
+                    byDim.computeIfAbsent(mouth.dimension(), ignored -> new it.unimi.dsi.fastutil.longs.LongOpenHashSet());
+            for (int dx = -6; dx <= 6; dx++) {
+                for (int dz = -6; dz <= 6; dz++) {
+                    set.add(net.minecraft.world.level.ChunkPos.asLong(center.x + dx, center.z + dz));
+                }
+            }
+        }
+        Map<ResourceKey<Level>, it.unimi.dsi.fastutil.longs.LongOpenHashSet> frozen = new HashMap<>();
+        for (Map.Entry<ResourceKey<Level>, it.unimi.dsi.fastutil.longs.LongOpenHashSet> e : byDim.entrySet()) {
+            frozen.put(e.getKey(), e.getValue());
+        }
+        standingMouthChunksByDim = Map.copyOf(frozen);
     }
 
     public boolean linksPivots(com.simibubi.create.content.trains.graph.TrackNodeLocation a,
@@ -471,7 +526,7 @@ public final class CreateRailPortals implements PortalTrackProvider {
     }
 
     boolean isKnownMouth(ServerLevel level, BlockPos pos, Direction towardPortal) {
-        if (level.getServer() != server) {
+        if (level.getServer() != server || crossings.isEmpty()) {
             return false;
         }
         RailPosition rail = new RailPosition(level.dimension(), pos);

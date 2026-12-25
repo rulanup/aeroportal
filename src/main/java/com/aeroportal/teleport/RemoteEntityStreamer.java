@@ -1,13 +1,19 @@
 package com.aeroportal.teleport;
 
 import com.aeroportal.AeroPortals;
+import com.aeroportal.AeroPortalsNetwork;
+import com.aeroportal.compat.create.CreateCompat;
 import com.aeroportal.net.RemoteEntityRemovePayload;
 import com.aeroportal.net.RemoteEntitySpawnPayload;
 import com.aeroportal.net.RemoteEntityUpdatePayload;
 import com.mojang.authlib.GameProfile;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntIterator;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -141,8 +147,8 @@ public final class RemoteEntityStreamer {
     private static final int LIVING_OFF_HAND = 2;
     private static final int LIVING_SPIN_ATTACK = 4;
 
-    /** 「玩家 × 门」：与 {@link PortalViewStreamer} 的 Key 语义一致，只是这里按 UUID 存。 */
-    private record Key(UUID player, UUID link) {
+    /** 「玩家 × 物理视区」：与 {@link PortalViewStreamer} 合并后的物理视区一致，避免同一区域重复扫实体/重复发包。 */
+    private record Key(UUID player, String dimension, int centerChunkX, int centerChunkZ) {
     }
 
     /**
@@ -168,12 +174,16 @@ public final class RemoteEntityStreamer {
      * {@link PortalViewStreamer.Subscription} 完全相同。
      */
     private record Region(ServerPlayer player, String dimension, int centerChunkX, int centerChunkZ,
-                          Map<Integer, Snapshot> entities) {
+                          Int2ObjectOpenHashMap<Snapshot> entities) {
     }
 
     /** 淘汰候选：按离中心最远排序用。 */
     private record Candidate(Key key, int entityId, double distanceSq) {
     }
+
+    /** 注册名文本缓存（EntityType 单例 identity key）：避免每实体每 tick 重复 ResourceLocation.toString() 分配。 */
+    private static final Map<net.minecraft.world.entity.EntityType<?>, String> TYPE_ID_CACHE =
+            new IdentityHashMap<>();
 
     /** 键的插入顺序无关紧要，但用 {@link LinkedHashMap} 让诊断输出与淘汰顺序可复现。 */
     private static final Map<Key, Region> TRACKED = new LinkedHashMap<>();
@@ -216,14 +226,16 @@ public final class RemoteEntityStreamer {
         int updated = 0;
         int removed = 0;
         for (PortalViewStreamer.Subscription subscription : subscriptions) {
-            Key key = new Key(subscription.playerId(), subscription.linkId());
-            live.add(key);
+            if (!AeroPortalsNetwork.accepts(subscription.player(), RemoteEntitySpawnPayload.TYPE)) continue;
+            boolean canUpdate = AeroPortalsNetwork.accepts(subscription.player(), RemoteEntityUpdatePayload.TYPE);
             String dimension = subscription.dimension().location().toString();
+            Key key = new Key(subscription.playerId(), dimension, subscription.centerChunkX(), subscription.centerChunkZ());
+            // 同一物理视区本轮只扫一次、只发一份（同玩家同区域正反向 link 合并）
+            if (!live.add(key)) {
+                continue;
+            }
             ServerLevel level = server.getLevel(subscription.dimension());
             if (level == null) {
-                // 维度没加载：客户端也不可能看到东西。把旧条目按 remove 清掉，
-                // 而不是留在表里——否则维度重新加载后，同 id 的实体被当成"已存在"，
-                // 永远补不发 spawn，门内就是一片空的。
                 Region stale = TRACKED.remove(key);
                 if (stale != null) {
                     removed += removeAll(stale);
@@ -236,40 +248,22 @@ public final class RemoteEntityStreamer {
             scanned += found.size();
             double centerX = subscription.centerChunkX() * 16.0 + 8.0;
             double centerZ = subscription.centerChunkZ() * 16.0 + 8.0;
-            // 按距离升序：① spawn 额度被耗尽时先到的是视野中心（与 orderedChunks 同思路）；
-            // ② 上限淘汰时被反复淘汰的只会是最外圈。List.sort 是稳定排序，同距离保持原版顺序。
             found.sort(Comparator.comparingDouble(entity -> horizontalDistanceSq(entity, centerX, centerZ)));
-            // 「同一个 key 换了维度」是必须处理的真实情形：门对不变、玩家也没动，但出口那一侧
-            // 被搬到了另一个维度，PortalViewStreamer 的 key 仍是 (player, link)。此时旧区里记着的
-            // 实体属于**旧维度**，直接沿用会让新维度里同 id 的实体被判为"已存在"，
-            // 于是既不发 spawn 也不发 remove——门内看到的是旧世界的残影。所以换维度先整区 remove。
-            //
-            // 玩家对象也可能因重连而换成新实例、中心会随出口移动：一律按本 tick 的快照重建记录。
+            // Key 含维度与中心区块：同一 Key 的维度必然相同，直接复用差分表。
             Region previousRegion = TRACKED.get(key);
-            Map<Integer, Snapshot> entries;
-            if (previousRegion == null) {
-                entries = new LinkedHashMap<>();
-            } else if (previousRegion.dimension().equals(dimension)) {
-                entries = previousRegion.entities();
-            } else {
-                removed += removeAll(previousRegion);
-                entries = new LinkedHashMap<>();
-            }
+            Int2ObjectOpenHashMap<Snapshot> entries = previousRegion == null
+                    ? new Int2ObjectOpenHashMap<>() : previousRegion.entities();
             Region region = new Region(subscription.player(), dimension, subscription.centerChunkX(),
                     subscription.centerChunkZ(), entries);
             TRACKED.put(key, region);
-            Set<Integer> seen = new HashSet<>(entries.size() * 2);
+            IntOpenHashSet seen = new IntOpenHashSet(Math.max(16, entries.size() * 2));
             int budget = SPAWNS_PER_TICK;
             for (Entity entity : found) {
                 int entityId = entity.getId();
                 // 先记 seen 再判额度：被额度挡下的实体本 tick 不算"消失"，
                 // 下一 tick 它仍是"新出现"，继续排队，不会丢。
                 seen.add(entityId);
-                String typeId = typeId(entity);
-                if (typeId == null) {
-                    // 未注册的实体类型：客户端造不出镜像，发过去也只是空指针。
-                    continue;
-                }
+                String typeId = null;
                 int pose = entity.getPose().id();
                 byte flags = flags(entity);
                 byte livingFlags = livingFlags(entity);
@@ -277,8 +271,11 @@ public final class RemoteEntityStreamer {
                 int equipmentHash = equipmentHash(entity);
                 Snapshot previous = entries.get(entityId);
                 if (previous == null || previous.equipmentHash() != equipmentHash) {
-                    // 新实体，或装备变了。装备只在 spawn 包里，update 包带不动，
-                    // 所以装备变化走"重发 spawn"（客户端按 id 覆盖旧镜像）。
+                    // 新实体或装备变化才解析 typeId；纯位置 update 包不需要类型字符串。
+                    typeId = cachedTypeId(entity);
+                    if (typeId == null) {
+                        continue;
+                    }
                     if (budget <= 0) {
                         continue;
                     }
@@ -311,6 +308,10 @@ public final class RemoteEntityStreamer {
                 // 而且不会自愈，因为服务端认为"已经发过了"、不会重发 spawn。
                 // 40 tick 远小于 100，留足两次丢包余量。
                 if (now - previous.lastSpawnTick() >= RESPAWN_INTERVAL_TICKS) {
+                    typeId = cachedTypeId(entity);
+                    if (typeId == null) {
+                        continue;
+                    }
                     if (budget <= 0) {
                         continue;
                     }
@@ -325,7 +326,7 @@ public final class RemoteEntityStreamer {
                     continue;
                 }
                 boolean heartbeat = now - previous.lastSentTick() >= HEARTBEAT_INTERVAL_TICKS;
-                if (!critical && !moved && !heartbeat) {
+                if (!canUpdate || (!critical && !moved && !heartbeat)) {
                     continue;
                 }
                 // 离散状态（抬手/潜行/受击）立即发；只有"连续量"吃节流。
@@ -342,15 +343,16 @@ public final class RemoteEntityStreamer {
             }
             if (!entries.isEmpty()) {
                 List<Integer> gone = new ArrayList<>();
-                for (Integer entityId : entries.keySet()) {
+                for (IntIterator it = entries.keySet().iterator(); it.hasNext();) {
+                    int entityId = it.nextInt();
                     if (!seen.contains(entityId)) {
                         gone.add(entityId);
                     }
                 }
                 if (!gone.isEmpty()) {
                     removed += sendRemoves(region, gone);
-                    for (Integer entityId : gone) {
-                        entries.remove(entityId);
+                    for (int i = 0; i < gone.size(); i++) {
+                        entries.remove(gone.get(i).intValue());
                     }
                 }
             }
@@ -365,9 +367,11 @@ public final class RemoteEntityStreamer {
                 removed += removeAll(gone);
             }
         }
-        int overflow = tracked() - MAX_TRACKED;
-        if (overflow > 0) {
-            removed += evictFarthest(overflow);
+        // 低水位回滞淘汰：超上限时一次多腾一点余量（至低水位），避免每 tick 差一两条就全表重排淘汰的外圈振荡
+        int totalTracked = tracked();
+        int lowWater = MAX_TRACKED - Math.min(128, MAX_TRACKED / 8);
+        if (totalTracked > MAX_TRACKED) {
+            removed += evictFarthest(totalTracked - lowWater);
         }
         debug(subscriptions.size(), scanned, spawned, updated, removed);
     }
@@ -399,6 +403,11 @@ public final class RemoteEntityStreamer {
         if (entity.isRemoved() || entity.isSpectator() || entity.isInvisible()) {
             return false;
         }
+        // 可选模组实体镜像过滤（无 Create 时恒 true）：返回 false 的实体不进 found，
+        // 若此前已给该玩家 spawn 过，其 id 不在 seen 中 -> 自动落入既有 gone/remove 清理分支，不留幽灵实体。
+        if (!CreateCompat.shouldStreamEntityMirror(entity)) {
+            return false;
+        }
         return !entity.getUUID().equals(subscription.playerId());
     }
 
@@ -409,16 +418,19 @@ public final class RemoteEntityStreamer {
     }
 
     /**
-     * 注册名形式的类型标识（{@code minecraft:zombie}）。
+     * 缓存的实体类型注册名（仅 spawn 分支懒调用，普通 update 不查注册表、不拼字符串）。
      *
-     * <p>用注册名而不是数字 id：客户端按 {@code ResourceLocation} 查自己的注册表，
-     * 两端数字 id 一致只是"目前恰好一致"，注册名才是稳定契约。
-     *
-     * @return 未注册（理论上不会发生）时返回 {@code null}，调用方跳过该实体
+     * @return 未注册时返回 {@code null}，调用方跳过该实体
      */
-    private static String typeId(Entity entity) {
-        ResourceLocation id = BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType());
-        return id == null ? null : id.toString();
+    private static String cachedTypeId(Entity entity) {
+        net.minecraft.world.entity.EntityType<?> type = entity.getType();
+        String cached = TYPE_ID_CACHE.get(type);
+        if (cached == null) {
+            ResourceLocation id = BuiltInRegistries.ENTITY_TYPE.getKey(type);
+            cached = id == null ? "" : id.toString();
+            TYPE_ID_CACHE.put(type, cached);
+        }
+        return cached.isEmpty() ? null : cached;
     }
 
     /**
@@ -496,8 +508,8 @@ public final class RemoteEntityStreamer {
     /**
      * 六个槽的装备快照（顺序见 {@link #EQUIPMENT_ORDER}）。
      *
-     * <p>不做 {@code copy()}：{@code sendToPlayer} 会<b>同步</b>把这个列表编码进缓冲区，
-     * 编码完成后再改实体手上的物品也不会污染已经写出去的字节。
+     * <p>用 {@code copy()} 复制非空栈：编码若经 Netty 管线异步执行，快照与实体后续换装互不撕裂；
+     * spawn 本身受 {@link #SPAWNS_PER_TICK} 限频，六个槽开销可忽略。
      */
     private static List<ItemStack> equipment(Entity entity) {
         if (!(entity instanceof LivingEntity living)) {
@@ -506,7 +518,7 @@ public final class RemoteEntityStreamer {
         List<ItemStack> stacks = new ArrayList<>(EQUIPMENT_ORDER.length);
         for (EquipmentSlot slot : EQUIPMENT_ORDER) {
             ItemStack stack = living.getItemBySlot(slot);
-            stacks.add(stack == null ? ItemStack.EMPTY : stack);
+            stacks.add(stack == null || stack.isEmpty() ? ItemStack.EMPTY : stack.copy());
         }
         return List.copyOf(stacks);
     }
@@ -561,7 +573,7 @@ public final class RemoteEntityStreamer {
      * @return 实际下发的 id 条数（被剔除的不计）
      */
     private static int sendRemoves(Region region, List<Integer> entityIds) {
-        if (entityIds.isEmpty()) {
+        if (entityIds.isEmpty() || !AeroPortalsNetwork.accepts(region.player(), RemoteEntityRemovePayload.TYPE)) {
             return 0;
         }
         List<Integer> removable = new ArrayList<>(entityIds.size());
@@ -649,11 +661,11 @@ public final class RemoteEntityStreamer {
             Region region = entry.getValue();
             double centerX = region.centerChunkX() * 16.0 + 8.0;
             double centerZ = region.centerChunkZ() * 16.0 + 8.0;
-            for (Map.Entry<Integer, Snapshot> tracked : region.entities().entrySet()) {
+            for (var tracked : region.entities().int2ObjectEntrySet()) {
                 Snapshot snapshot = tracked.getValue();
                 double dx = snapshot.x() - centerX;
                 double dz = snapshot.z() - centerZ;
-                candidates.add(new Candidate(entry.getKey(), tracked.getKey(), dx * dx + dz * dz));
+                candidates.add(new Candidate(entry.getKey(), tracked.getIntKey(), dx * dx + dz * dz));
             }
         }
         candidates.sort(Comparator.comparingDouble(Candidate::distanceSq).reversed());
@@ -671,7 +683,7 @@ public final class RemoteEntityStreamer {
             }
             sendRemoves(region, entry.getValue());
             for (Integer entityId : entry.getValue()) {
-                region.entities().remove(entityId);
+                region.entities().remove(entityId.intValue());
             }
         }
         return evicted;
@@ -703,5 +715,6 @@ public final class RemoteEntityStreamer {
 
     public static void reset() {
         TRACKED.clear();
+        TYPE_ID_CACHE.clear();
     }
 }

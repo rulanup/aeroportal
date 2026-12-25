@@ -285,6 +285,11 @@ public final class CrossPortalInteractionService {
         RECENT.values().removeIf(entry -> now - entry.tick() > PLACE_DEDUPE_TICKS);
     }
 
+    /** 服务端停止时清空放置去重表（与其它按会话静态表一起在 {@code AeroPortals#onServerStopping} 清理）。 */
+    public static void reset() {
+        RECENT.clear();
+    }
+
     /**
      * 全部服务端校验，通过则返回目标维度与命中结果，否则 {@code null}。
      *
@@ -332,26 +337,8 @@ public final class CrossPortalInteractionService {
             return null;
         }
         BlockPos pos = payload.pos();
-        // 跨维度时目标格是否驻留完全靠 PortalChunkWarmer 的票据（ACTIVATION_RANGE=24 / TICKET_RADIUS=2 /
-        // 60 tick 超时）：票据一过期区块就被卸掉，而 {@code Level#isLoaded} 只判"区块是否驻留"、
-        // <b>不会触发加载</b>。直接判 isLoaded 的后果是「票据空窗期里隔着门点远处那一格 → 客户端准星
-        // 有框、右键全无反应」——这是最难归因的一类失效（服务端什么都不做，客户端也收不到拒绝原因）。
-        // 所以先要一次区块、再判驻留；这与原版交互路径一致（ServerLevel#getBlockState 本身也会触发加载）。
-        // 必须与 CrossPortalDiggingService.validate 一样包 try/catch：区块加载/生成在坏存档或
-        // 生成器异常时会抛，而这个方法由网络包 handler 直接调用——异常穿出去轻则丢包、重则踢人。
-        // 两条链路的行为必须一致（那边早就包了，这里漏了）。
-        try {
-            target.getChunk(pos.getX() >> 4, pos.getZ() >> 4);
-        } catch (RuntimeException broken) {
-            debug("{} cross-portal resolve rejected: chunk-load-failed player={} pos={} dim={} error={}",
-                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location(), broken.toString());
-            return null;
-        }
-        if (!target.isLoaded(pos)) {
-            debug("{} cross-portal resolve rejected: chunk-not-loaded player={} pos={} dim={}",
-                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location());
-            return null;
-        }
+        // 先做不依赖世界区块的纯几何校验（穿门射线 + 两段触及预算），拒绝伪造远端坐标后再碰区块加载，
+        // 避免未命中/超距离包把服务端任意远处区块同步强加载出来；命中通过后再做世界内精确射线复核。
         PortalGeometry srcGeometry;
         PortalGeometry dstGeometry;
         try {
@@ -369,8 +356,6 @@ public final class CrossPortalInteractionService {
         Vector3d look = toVector(player.getLookAngle());
         // 触及上限取玩家**真实的**方块交互距离（默认 4.5），而不是写死的常量：
         // 客户端 CrossPortalPick 用的就是 blockInteractionRange()，两侧必须同一把尺子。
-        // 一旦这里用常量、那边用属性值，带触及修饰符的玩家会「客户端认为能点、服务端认为够不着」，
-        // 表现为右键毫无反应且日志空白。
         double reach = CrossPortalReach.clampLimit(player.blockInteractionRange());
         Optional<CrossPortalRay.Hit> maybeHit = CrossPortalRay.find(link, fromSideA, srcGeometry, dstGeometry,
                 eye, look, reach);
@@ -391,6 +376,20 @@ public final class CrossPortalInteractionService {
             debug("{} cross-portal resolve rejected: reach-exceeded player={} pos={} entry={} exit={} limit={}",
                     AeroPortals.MODID, player.getUUID(), pos, budget.entryDistance(), budget.exitDistance(),
                     budget.limit());
+            return null;
+        }
+        // 纯几何通过后再加载目标区块并判驻留：合法跨门触及（≤8 格）必然落在出口门附近；
+        // 保留 try/catch 防止区块加载/生成异常冒出网络处理线程。
+        try {
+            target.getChunk(pos.getX() >> 4, pos.getZ() >> 4);
+        } catch (RuntimeException broken) {
+            debug("{} cross-portal resolve rejected: chunk-load-failed player={} pos={} dim={} error={}",
+                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location(), broken.toString());
+            return null;
+        }
+        if (!target.isLoaded(pos)) {
+            debug("{} cross-portal resolve rejected: chunk-not-loaded player={} pos={} dim={}",
+                    AeroPortals.MODID, player.getUUID(), pos, dstDim.location());
             return null;
         }
         if (!targetsPos(target, player, hit, pos, payload.face())) {

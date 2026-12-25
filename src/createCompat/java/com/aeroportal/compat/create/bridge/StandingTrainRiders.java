@@ -62,6 +62,10 @@ final class StandingTrainRiders {
                 if (!eligible(player) || player.isChangingDimension() || CreateRailPortals.INSTANCE.isArriving(player.getUUID())) {
                     continue;
                 }
+                // 区块粗筛：远离任何门轨 mouth 的玩家不可能站在跨门甲板上，免去每玩家一次实体盒查询。
+                if (!CreateRailPortals.INSTANCE.hasStandingMouthNear(level, player.getX(), player.getZ())) {
+                    continue;
+                }
                 for (var train : touchingCarriages(player)) {
                     if (cross(player, train)) {
                         break;

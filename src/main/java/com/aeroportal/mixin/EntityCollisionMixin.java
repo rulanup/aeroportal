@@ -21,6 +21,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(Entity.class)
 public abstract class EntityCollisionMixin {
 
+    @org.spongepowered.asm.mixin.Unique
+    private static volatile long aeroportal$lastCollisionWarnMs;
+
     @Inject(method = "collide", at = @At("RETURN"), cancellable = true)
     private void aeroportal$projectCrossPortalCollision(Vec3 movement, CallbackInfoReturnable<Vec3> cir) {
         Entity self = (Entity) (Object) this;
@@ -33,11 +36,25 @@ public abstract class EntityCollisionMixin {
             // 同时 IP 的传送门实体本身也不参与我们的投影。
             return;
         }
+        // 零传送门 O(1) 早退：linkView 服务端走缓存视图、客户端走 supplier，均不加载 client 类。
+        // 先判空再进入 shapesFor，0 门时完全不碰 IN_QUERY ThreadLocal 或分配列表。
+        java.util.Collection<com.aeroportal.portal.PortalLink> links =
+                com.aeroportal.portal.CrossPortalCollisionSources.linkView(self.level().isClientSide());
+        if (links == null || links.isEmpty()) {
+            return;
+        }
         List<VoxelShape> projected;
         try {
             projected = CrossPortalCollisionQuery.shapesFor(self, self.getBoundingBox(), movement);
-        } catch (RuntimeException ignored) {
-            // 碰撞求解绝不能因为投影崩掉整帧：拿不到就退回原版结果。
+        } catch (RuntimeException failure) {
+            // 碰撞求解绝不能因为投影崩掉整帧：拿不到就退回原版结果；但保留限频完整堆栈，绝不静默吞错。
+            long now = System.currentTimeMillis();
+            if (now - aeroportal$lastCollisionWarnMs >= 10_000L || now < aeroportal$lastCollisionWarnMs) {
+                aeroportal$lastCollisionWarnMs = now;
+                com.aeroportal.AeroPortals.LOGGER.warn(
+                        "cross-portal collision projection failed for {} in {}; using vanilla movement",
+                        self.getUUID(), self.level().dimension().location(), failure);
+            }
             return;
         }
         if (projected.isEmpty()) {

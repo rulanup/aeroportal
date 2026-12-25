@@ -108,16 +108,27 @@ final class RemoteDimensionEnvironmentRenderer {
             RenderSystem.setShaderFogShape(FogShape.SPHERE);
         }
 
+        /** 仅渲染线程懒初始化复用（不在 <clinit> 分配，保证无头 JUnit 加载本类时不触碰 LWJGL BufferUtils）。 */
+        private static FloatBuffer clearColorScratch;
+
         void clearBackground(int skyRgb) {
-            FloatBuffer previousClearColor = BufferUtils.createFloatBuffer(4);
-            GL11.glGetFloatv(GL11.GL_COLOR_CLEAR_VALUE, previousClearColor);
+            // 保存与恢复外层 GL clearColor 属于真实渲染状态恢复（不是诊断读数），必须保留 glGetFloatv 与 finally 恢复；
+            // 本方法为叶子同步段、内部无回调重入，读取 4 个分量后立即用完，复用一块 scratch 即可安全去分配。
+            FloatBuffer scratch = clearColorScratch;
+            if (scratch == null) {
+                scratch = BufferUtils.createFloatBuffer(4);
+                clearColorScratch = scratch;
+            }
+            scratch.clear();
+            GL11.glGetFloatv(GL11.GL_COLOR_CLEAR_VALUE, scratch);
+            float prevR = scratch.get(0), prevG = scratch.get(1), prevB = scratch.get(2), prevA = scratch.get(3);
             RenderSystem.clearColor(((skyRgb >> 16) & 0xFF) / 255.0F,
                     ((skyRgb >> 8) & 0xFF) / 255.0F, (skyRgb & 0xFF) / 255.0F, 1.0F);
             try {
+                // glClear 天然尊重当前 GL_SCISSOR_TEST（若外层离屏 pass 已设 scissor，本清屏自动只在 scissor 内执行）。
                 GlStateManager._clear(GL11.GL_COLOR_BUFFER_BIT, Minecraft.ON_OSX);
             } finally {
-                RenderSystem.clearColor(previousClearColor.get(0), previousClearColor.get(1),
-                        previousClearColor.get(2), previousClearColor.get(3));
+                RenderSystem.clearColor(prevR, prevG, prevB, prevA);
             }
         }
 

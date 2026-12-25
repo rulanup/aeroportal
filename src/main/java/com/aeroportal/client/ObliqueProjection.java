@@ -248,13 +248,15 @@ public final class ObliqueProjection {
             return false;
         }
         Quaternionf view = new Quaternionf(viewRotation);
+        Vector3d viewSpace = new Vector3d();
+        Vector4f clip = new Vector4f();
         for (Vector3d sample : groundSamples) {
             if (sample == null || !Double.isFinite(sample.x) || !Double.isFinite(sample.y) || !Double.isFinite(sample.z)) {
                 return false;
             }
-            Vector3d viewSpace = view.transform(new Vector3d(sample).sub(eye), new Vector3d());
-            Vector4f clip = projection.transform(new Vector4f(
-                    (float) viewSpace.x, (float) viewSpace.y, (float) viewSpace.z, 1.0f));
+            viewSpace.set(sample).sub(eye);
+            view.transform(viewSpace, viewSpace);
+            projection.transform((float) viewSpace.x, (float) viewSpace.y, (float) viewSpace.z, 1.0f, clip);
             if (!Float.isFinite(clip.z) || !Float.isFinite(clip.w)) {
                 return false;
             }
@@ -298,9 +300,10 @@ public final class ObliqueProjection {
         if (!PortalFrustumGuard.isFiniteMatrix(projection)) {
             return false;
         }
-        double z5 = forwardRayClipZ(projection, 5.0);
-        double z20 = forwardRayClipZ(projection, 20.0);
-        double z65 = forwardRayClipZ(projection, 65.0);
+        Vector4f forwardTmp = new Vector4f();
+        double z5 = forwardRayClipZInto(projection, 5.0, forwardTmp);
+        double z20 = forwardRayClipZInto(projection, 20.0, forwardTmp);
+        double z65 = forwardRayClipZInto(projection, 65.0, forwardTmp);
         if (!Double.isFinite(z5) || !Double.isFinite(z20) || !Double.isFinite(z65)) {
             return false;
         }
@@ -340,10 +343,14 @@ public final class ObliqueProjection {
 
     /** 计算视图空间前向 {@code (0, 0, -distance, 1)} 经 {@code projection} 投影后的 {@code z_ndc}。 */
     public static double forwardRayClipZ(Matrix4f projection, double distance) {
+        return forwardRayClipZInto(projection, distance, new Vector4f());
+    }
+
+    private static double forwardRayClipZInto(Matrix4f projection, double distance, Vector4f clip) {
         if (projection == null || !Double.isFinite(distance) || distance <= 0.0) {
             return Double.NaN;
         }
-        Vector4f clip = projection.transform(new Vector4f(0.0f, 0.0f, (float) -distance, 1.0f));
+        clip.set(0.0f, 0.0f, (float) -distance, 1.0f).mul(projection);
         if (!Float.isFinite(clip.z) || !Float.isFinite(clip.w) || Math.abs(clip.w) < 1.0e-6f) {
             return Double.NaN;
         }
@@ -528,9 +535,9 @@ public final class ObliqueProjection {
         }
         Vector3d normalWorld = destination.normal();
         Vector3d clipOrigin = new Vector3d(destination.origin()).fma(forwardOffset, normalWorld);
-        Vector3d normalView = new Quaternionf(viewRotation).transform(normalWorld, new Vector3d());
-        Vector3d pointView = new Quaternionf(viewRotation)
-                .transform(clipOrigin.sub(cameraEye), new Vector3d());
+        Quaternionf viewRot = new Quaternionf(viewRotation);
+        Vector3d normalView = viewRot.transform(normalWorld, new Vector3d());
+        Vector3d pointView = viewRot.transform(clipOrigin.sub(cameraEye), new Vector3d());
         double d = -normalView.dot(pointView);
         Vector4f plane = new Vector4f((float) normalView.x, (float) normalView.y, (float) normalView.z, (float) d);
         return ensureForwardHalfSpace(plane);

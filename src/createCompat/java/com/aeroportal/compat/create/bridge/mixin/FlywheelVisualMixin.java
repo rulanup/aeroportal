@@ -73,7 +73,7 @@ public abstract class FlywheelVisualMixin {
     private void aeroportal$hideBacksideBeforeFramePlan(RenderContext context, CallbackInfo ci) {
         // Previous passes may have exited exceptionally before Engine.render's finally callback.
         FlywheelShaftModelMigration.restoreStale((VisualizationManager) this);
-        FlywheelShaftModelMigration.beginPass((VisualizationManager) this);
+        FlywheelShaftModelMigration.beginPass((VisualizationManager) this, context.level());
         aeroportal$restoreHiddenInstances();
         aeroportal$hideNonShaftBacksideInstances(context);
     }
@@ -114,7 +114,10 @@ public abstract class FlywheelVisualMixin {
                 : portalCameraPosition;
 
         Set<Instance> hidden = aeroportal$hiddenSet();
-        for (Visual visual : this.blockEntities.getStorage().getAllVisuals()) {
+        // 原循环只有满足 isCenteredApertureCell(activePass.destination(), pos) 的格子才会隐藏，
+        // 用 O(W*H) 门洞格 + visualAtPos 世界坐标 O(1) 反查替代遍历全图 getAllVisuals()。
+        for (BlockPos candidate : FlywheelShaftModelMigration.destinationApertureCells(activePass.destination())) {
+            Visual visual = this.blockEntities.getStorage().visualAtPos(candidate.asLong());
             if (!(visual instanceof KineticBlockEntityVisual<?> kineticVisual)) {
                 continue;
             }

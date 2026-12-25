@@ -1,6 +1,10 @@
 package com.aeroportal.gametest;
 
 import com.aeroportal.AeroPortals;
+import com.aeroportal.AeroPortalsNetwork;
+import com.aeroportal.manager.ManagerProtocol;
+import com.aeroportal.manager.ManagerServer;
+import com.aeroportal.net.PortalChunkPayload;
 import com.aeroportal.net.RemoteEntityRemovePayload;
 import com.aeroportal.net.RemoteEntitySpawnPayload;
 import com.aeroportal.net.RemoteEntityUpdatePayload;
@@ -21,6 +25,7 @@ import net.minecraft.gametest.framework.GameTest;
 import net.minecraft.gametest.framework.GameTestAssertException;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.network.Connection;
+import net.minecraft.network.ConnectionProtocol;
 import net.minecraft.network.PacketSendListener;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
@@ -40,6 +45,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.gametest.GameTestHolder;
+import net.neoforged.neoforge.network.registration.ChannelAttributes;
 import net.neoforged.neoforge.network.registration.NetworkRegistry;
 import org.joml.Vector3d;
 
@@ -214,6 +220,70 @@ public class RemoteEntityStreamGameTest {
             rig.close();
             helper.succeed();
         });
+    }
+
+    @GameTest(template = "portal_platform", timeoutTicks = 400, batch = "manager_channels")
+    public static void managerNeedsBothChannels(GameTestHelper helper) {
+        Rig rig = open(helper, false);
+        try {
+            var observer = rig.observer;
+            var player = observer.player();
+            var channels = ChannelAttributes.getPayloadSetup(observer.connection()).getChannels(ConnectionProtocol.PLAY);
+            var requestId = ManagerProtocol.Request.TYPE.id();
+            var replyId = ManagerProtocol.Reply.TYPE.id();
+            var request = channels.get(requestId);
+            var reply = channels.remove(replyId);
+            check(request != null && reply != null, "管理通道未注册");
+            var id = rig.pair.forward().id();
+            var data = rig.links.data();
+            data.setOwner(id, player.getUUID());
+            data.setOwner(rig.pair.reverse().id(), player.getUUID());
+            var rename = new ManagerProtocol.Request(1, ManagerProtocol.Action.RENAME, id, "Port", null,
+                    "", ManagerProtocol.Filter.ALL, 0, 6);
+            observer.connection().packets().clear();
+            ManagerServer.handle(player, rename);
+            channels.remove(requestId);
+            channels.put(replyId, reply);
+            ManagerServer.handle(player, rename);
+            check(data.name(id).isEmpty() && observer.connection().packets().isEmpty(), "单边管理通道不应改名或发包");
+            channels.put(requestId, request);
+            ManagerServer.handle(player, rename);
+            check(data.name(id).equals("Port") && observer.connection().packets().stream().anyMatch(packet ->
+                    packet instanceof ClientboundCustomPayloadPacket custom && custom.payload() instanceof ManagerProtocol.Reply result
+                            && result.serial() == 1), "双通道协商后管理请求没有生效");
+        } finally {
+            rig.close();
+        }
+        helper.succeed();
+    }
+
+    /** 可选通道按包协商。缺少维度、卸载和加载屏通道时，区块仍可单独同步。 */
+    @GameTest(template = "portal_platform", timeoutTicks = 400, batch = "remote_channels")
+    public static void optionalViewChannels(GameTestHelper helper) {
+        Rig rig = open(helper, true);
+        try {
+            var observer = rig.observer;
+            var channels = ChannelAttributes.getPayloadSetup(observer.connection()).getChannels(ConnectionProtocol.PLAY);
+            var chunk = PortalChunkPayload.TYPE.id();
+            var negotiated = channels.get(chunk);
+            check(negotiated != null, "区块通道未注册");
+            channels.keySet().removeIf(id -> id.getNamespace().equals(AeroPortals.MODID));
+            AeroPortalsNetwork.sendSuppressLoading(observer.player(), 40);
+            rig.pumpView();
+            check(rig.observerSubscription() == null, "未协商区块通道的连接不应创建远端订阅");
+
+            channels.put(chunk, negotiated);
+            rig.pumpView();
+            check(observer.connection().packets().stream().anyMatch(packet ->
+                    packet instanceof ClientboundCustomPayloadPacket custom && custom.payload() instanceof PortalChunkPayload),
+                    "仅协商区块通道的连接没有收到区块");
+            observer.player().moveTo(rig.entryOrigin.x + 128, rig.entryOrigin.y, rig.entryOrigin.z);
+            rig.pumpView();
+            check(rig.observerSubscription() == null, "缺少卸载通道时也必须清理订阅");
+        } finally {
+            rig.close();
+        }
+        helper.succeed();
     }
 
     /**

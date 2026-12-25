@@ -32,10 +32,16 @@ public record Pose(Vector3d position, Quaterniond rotation) {
     }
 
     public Vector3d rotate(Vector3d v) {
-        return new Quaterniond(rotation).transform(new Vector3d(v));
+        return rotation.transform(new Vector3d(v));
     }
 
     public Vector3d transform(Vector3d v) {
-        return rotate(v).add(position);
+        return rotation.transform(new Vector3d(v)).add(position);
+    }
+
+    public Vector3d transformInto(Vector3d v, Vector3d dest) {
+        dest.set(v);
+        rotation.transform(dest);
+        return dest.add(position);
     }
 }

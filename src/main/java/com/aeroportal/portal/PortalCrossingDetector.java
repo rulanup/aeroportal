@@ -402,8 +402,15 @@ public final class PortalCrossingDetector {
         if (base.isEmpty()) {
             return Optional.empty();
         }
-        Vector3d local0 = portal.toLocal(previous);
-        Vector3d local1 = portal.toLocal(current);
+        return filterApertureMotionLocal(portal.width(), portal.toLocal(previous), portal.toLocal(current), base);
+    }
+
+    /** Already-local coordinates overload: skips identity PortalGeometry construction and redundant toLocal copies. */
+    private static Optional<Crossing> filterApertureMotionLocal(double portalWidth, Vector3d local0,
+                                                               Vector3d local1, Optional<Crossing> base) {
+        if (base.isEmpty()) {
+            return Optional.empty();
+        }
         double dd = Math.abs(local1.z - local0.z);
         double du = Math.abs(local1.x - local0.x);
         double transverse = Math.hypot(local1.x - local0.x, local1.y - local0.y);
@@ -420,17 +427,17 @@ public final class PortalCrossingDetector {
             return Optional.empty();
         }
         double hitU = base.get().local().x;
-        double rimDistance = Math.min(hitU, portal.width() - hitU);
+        double rimDistance = Math.min(hitU, portalWidth - hitU);
         if (rimDistance < RIM_GRAZE_HALF_WIDTH
                 && du > MIN_LATERAL_GUARD_TRANSVERSE) {
             // 实体中心线即使跨过门面，碰撞箱仍覆盖侧柱时，横向微晃不能伪造过面。
             return Optional.empty();
         }
         if (dd < MAX_GRAZE_NORMAL_DELTA) {
-            if (hitU <= APERTURE_SIDE_MARGIN || hitU >= portal.width() - APERTURE_SIDE_MARGIN) {
+            if (hitU <= APERTURE_SIDE_MARGIN || hitU >= portalWidth - APERTURE_SIDE_MARGIN) {
                 return Optional.empty();
             }
-            if (local0.x < -GRAZE_START_OUTSIDE_TOLERANCE || local0.x > portal.width() + GRAZE_START_OUTSIDE_TOLERANCE) {
+            if (local0.x < -GRAZE_START_OUTSIDE_TOLERANCE || local0.x > portalWidth + GRAZE_START_OUTSIDE_TOLERANCE) {
                 return Optional.empty();
             }
         }
@@ -465,7 +472,7 @@ public final class PortalCrossingDetector {
      * 眼在其上方 {@code eyeHeight} 处，眼永远等不到符号变化。竖直墙门不受影响（眼与脚的 {@code d} 相同）。
      */
     public static boolean isHorizontalDoor(PortalGeometry door) {
-        return door != null && Math.abs(door.normal().y) > HORIZONTAL_NORMAL_Y;
+        return door != null && Math.abs(door.normalRef().y) > HORIZONTAL_NORMAL_Y;
     }
 
     /**
@@ -649,12 +656,11 @@ public final class PortalCrossingDetector {
         if(!Double.isFinite(p0.z)||!Double.isFinite(p1.z)||p0.z*p1.z>=0.0)return Optional.empty();
         double t=p0.z/(p0.z-p1.z);
         Vector3d eye=new Vector3d(p0).lerp(p1,t);
-        PortalGeometry localDoor=new PortalGeometry(new Vector3d(),new Vector3d(1,0,0),new Vector3d(0,1,0),
-                currentDoor.width(),currentDoor.height());
         Vector3d feet=new Vector3d(previousDoor.toLocal(previousFeet)).lerp(currentDoor.toLocal(currentFeet),t);
         // feet is in the door's local coordinates, while support axes are from the resolved world door.
         if(!isInsidePlayerAperture(currentDoor,feet,width,height))return Optional.empty();
-        var hit=filterApertureMotion(localDoor,p0,p1,Optional.of(new Crossing(new Vector3d(eye),new Vector3d(eye),t)));
+        // p0/p1 are already in local door coordinates; identity toLocal round-trip is exact without extra vectors.
+        var hit=filterApertureMotionLocal(currentDoor.width(),p0,p1,Optional.of(new Crossing(new Vector3d(eye),new Vector3d(eye),t)));
         return hit.map(h->new Crossing(currentDoor.fromLocal(eye),new Vector3d(eye),t));
     }
 

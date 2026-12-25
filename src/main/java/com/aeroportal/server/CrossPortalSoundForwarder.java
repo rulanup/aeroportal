@@ -173,6 +173,9 @@ public final class CrossPortalSoundForwarder {
     /** 玩家 UUID → 当前 tick 的转发窗口。仅服务端主线程访问。 */
     private static final Map<UUID, Window> FORWARDS = new HashMap<>();
 
+    /** 异常限频日志时间戳：保留降级行为但不静默吞错、不刷爆日志。 */
+    private static volatile long lastForwardWarnMs;
+
     /**
      * 一次 {@code levelEvent} 折算出来的声音参数：路由需要的四个量 + "原版排除了谁"。
      *
@@ -286,8 +289,7 @@ public final class CrossPortalSoundForwarder {
             forwardAt(targetLevel, soundPos, sound, cue.source(), cue.volume(), cue.pitch(),
                     cue.vanillaExcludedActor() ? actor.getUUID() : null);
         } catch (RuntimeException failure) {
-            AeroPortals.LOGGER.debug("{} cross-portal level event {} skipped at {}: {}",
-                    AeroPortals.MODID, type, pos, failure.toString());
+            warnForwardThrottled("cross-portal level event " + type + " failed at " + pos, failure);
         }
     }
 
@@ -411,6 +413,11 @@ public final class CrossPortalSoundForwarder {
      */
     private static void forward(PlayLevelSoundEvent event, double x, double y, double z) {
         try {
+            // 零门时没有任何出口侧可匹配：全服每次声音事件直接 O(1) 早退，连 Vector3d 都不分配。
+            PortalLinkManager links = AeroPortals.links();
+            if (links == null || links.isEmpty()) {
+                return;
+            }
             // 被别的监听器取消的声音，原版在 :989 / :1012 会直接 return，目标维度里根本不会响；
             // 我们照发就是"幻听"。事件分发不会因取消而停止，必须自己判。
             if (event.isCanceled()) {
@@ -424,8 +431,15 @@ public final class CrossPortalSoundForwarder {
             forwardAt(targetLevel, new Vector3d(x, y, z), event.getSound(), event.getSource(),
                     event.getNewVolume(), event.getNewPitch(), null);
         } catch (RuntimeException failure) {
-            AeroPortals.LOGGER.debug("{} cross-portal sound forward skipped at ({}, {}, {}): {}",
-                    AeroPortals.MODID, x, y, z, failure.toString());
+            warnForwardThrottled("cross-portal sound forward failed", failure);
+        }
+    }
+
+    private static void warnForwardThrottled(String message, RuntimeException failure) {
+        long now = System.currentTimeMillis();
+        if (now - lastForwardWarnMs >= 10_000L || now < lastForwardWarnMs) {
+            lastForwardWarnMs = now;
+            AeroPortals.LOGGER.warn("{} ({})", message, failure.toString(), failure);
         }
     }
 
@@ -457,7 +471,7 @@ public final class CrossPortalSoundForwarder {
             return;
         }
         PortalLinkManager links = AeroPortals.links();
-        if (links == null) {
+        if (links == null || links.isEmpty()) {
             return;
         }
         ResourceKey<Level> dstDim = targetLevel.dimension();
@@ -488,9 +502,8 @@ public final class CrossPortalSoundForwarder {
                         sound, source, volume, pitch, sameDimension, vanillaExcluded);
             } catch (RuntimeException broken) {
                 // 单条门的几何解析失败（子层级姿态缺失/坏存档）只跳过这一条：
-                // 一条坏记录不该让同维度其它门的声音一起消失。
-                AeroPortals.LOGGER.debug("{} cross-portal sound skipped link {}: {}",
-                        AeroPortals.MODID, link.id(), broken.toString());
+                // 一条坏记录不该让同维度其它门的声音一起消失；限频 WARN 保留可排查线索。
+                warnForwardThrottled("cross-portal sound skipped link " + link.id(), broken);
             }
         }
     }
@@ -522,13 +535,12 @@ public final class CrossPortalSoundForwarder {
             return;
         }
         PortalGeometry dstGate = link.b().resolve(links.frameProvider());
-        PortalGeometry srcGate = link.a().resolve(links.frameProvider());
-        // 出口侧粗筛：声音离出口门面比它自己的可听半径还远时，站在出口门前的人也听不到，
-        // 透过门更听不到。用门面中心而不是 origin 角点——门高 3 格时 origin 在脚下，
-        // 以它画圆会把"贴着门顶响的声音"整片漏掉（与 PortalTargeting.Gate#center 同一口径）。
+        // 出口侧粗筛放在 srcGate resolve 之前：远离出口门的声音不必再解析源侧门几何。
+        // 用门面中心而不是 origin 角点——门高 3 格时 origin 在脚下（与 PortalTargeting.Gate#center 同一口径）。
         if (!withinRange(gateCenter(dstGate), soundPos, audibleRadius)) {
             return;
         }
+        PortalGeometry srcGate = link.a().resolve(links.frameProvider());
         Vector3d mapped = PortalTransform.mapPosition(dstGate, srcGate, soundPos);
         if (!isFinite(mapped)) {
             return;
@@ -578,8 +590,9 @@ public final class CrossPortalSoundForwarder {
                 PacketDistributor.sendToPlayer(listener, new CrossPortalSoundPayload(
                         mapped.x, mapped.y, mapped.z, sound, source, volume, pitch,
                         listener.level().getRandom().nextLong()));
-            } catch (RuntimeException ignored) {
-                // 单个玩家发不出去（正在断线、连接已关）不该影响同一扇门的其他听众。
+            } catch (RuntimeException sendFailure) {
+                // 单个玩家发不出去（正在断线、连接已关）不该影响同一扇门的其他听众；限频 WARN 不静默吞错。
+                warnForwardThrottled("cross-portal sound delivery failed to " + listener.getUUID(), sendFailure);
             }
         }
     }

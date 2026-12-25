@@ -341,9 +341,10 @@ public final class InterestRanges {
                 for (int j = i + 1; j < work.size(); j++) {
                     Box a = work.get(i);
                     Box b = work.get(j);
-                    Box union = a.union(b);
-                    if (worthMerging(a, b, union)) {
-                        work.set(i, union);
+                    // 先用纯数值判断值不值得合并：绝大多数远距离范围对并不合并，
+                    // 不构造临时 union Box（原实现对每一对试探都 new 一个 Box）。
+                    if (worthMerging(a, b)) {
+                        work.set(i, a.union(b));
                         work.remove(j);
                         changed = true;
                         break;
@@ -352,11 +353,12 @@ public final class InterestRanges {
             }
         }
         work.sort(BOX_ORDER);
+        compactCappedUnion(work);
         return capCount(work);
     }
 
-    /** 合并是否划算：相交（并集必然不亏），或体积膨胀不超过阈值。 */
-    private static boolean worthMerging(Box a, Box b, Box union) {
+    /** 合并是否划算：相交（并集必然不亏），或体积膨胀不超过阈值。纯数值判断，零分配。 */
+    private static boolean worthMerging(Box a, Box b) {
         if (a.intersects(b)) {
             return true;
         }
@@ -364,7 +366,46 @@ public final class InterestRanges {
         if (!(sum > 0.0)) {
             return false;
         }
-        return union.volume() <= sum * MERGE_GROWTH_FACTOR;
+        double unionVolume = (Math.max(a.maxX, b.maxX) - Math.min(a.minX, b.minX))
+                * (Math.max(a.maxY, b.maxY) - Math.min(a.minY, b.minY))
+                * (Math.max(a.maxZ, b.maxZ) - Math.min(a.minZ, b.minZ));
+        return unionVolume <= sum * MERGE_GROWTH_FACTOR;
+    }
+
+    /**
+     * 当合并后盒数仍超过 {@link #MAX_BOXES} 时，优先把还能装进 {@link #MAX_EXTENT} 跨度内的盒子对合并成并集盒。
+     *
+     * <p>并集盒完整覆盖原来两个盒子的范围，所以这种压缩<b>不丢任何关注范围</b>，
+     * 只是把多次查询合并成一次，避免 {@link #capCount} 直接丢弃第 9 个之后的门范围。
+     * 距离太远、无法在不超 {@code MAX_EXTENT} 的前提下合并的盒子对保持不动，最后仍由
+     * {@link #capCount} 按原有“体积最大的 8 个”规则兜底（原有单测行为不变）。
+     */
+    private static void compactCappedUnion(List<Box> work) {
+        while (work.size() > MAX_BOXES) {
+            int bestI = -1, bestJ = -1;
+            double bestVolume = Double.POSITIVE_INFINITY;
+            for (int i = 0; i < work.size(); i++) {
+                Box a = work.get(i);
+                for (int j = i + 1; j < work.size(); j++) {
+                    Box b = work.get(j);
+                    double spanX = Math.max(a.maxX, b.maxX) - Math.min(a.minX, b.minX);
+                    if (spanX > MAX_EXTENT) continue;
+                    double spanY = Math.max(a.maxY, b.maxY) - Math.min(a.minY, b.minY);
+                    if (spanY > MAX_EXTENT) continue;
+                    double spanZ = Math.max(a.maxZ, b.maxZ) - Math.min(a.minZ, b.minZ);
+                    if (spanZ > MAX_EXTENT) continue;
+                    double volume = spanX * spanY * spanZ;
+                    if (volume < bestVolume) {
+                        bestVolume = volume;
+                        bestI = i;
+                        bestJ = j;
+                    }
+                }
+            }
+            if (bestI < 0) break;
+            work.set(bestI, work.get(bestI).union(work.get(bestJ)));
+            work.remove(bestJ);
+        }
     }
 
     /**

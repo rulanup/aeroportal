@@ -1,5 +1,6 @@
 package com.aeroportal.client;
 
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -14,19 +15,15 @@ import org.slf4j.LoggerFactory;
 /**
  * 外来维度的区块缓存：<b>服务端流式下发、客户端解码后的方块与光照快照</b>。
  *
- * <p>它<b>不是</b> {@code ClientChunkCache} 的替代品，也从不写回原版区块表：
- * 主视角的区块、光照、实体一律只来自玩家真正所在的维度。这里只服务于
- * 「透过门看远处」这条链路——门对相距超过客户端视距时，出口那片区块原版根本不会下发。
- *
- * <p>写入即解码（{@link RemoteChunkData}），读侧是 {@link RemoteBlockView}。
- * {@code revision} 每次内容变化自增，渲染侧据此判断是否需要重建网格缓存。
+ * <p>它不进入原版 {@code ClientChunkCache}。写入即解码成 {@link RemoteChunkData}，读侧是
+ * {@link RemoteBlockView}。全量包 {@link #put} 若解出与当前缓存完全等价的内容，保留原实例不替换，
+ * 使按对象身份失效的 {@code RemoteMeshCache} 直接命中已有网格；真实内容/光照变化才换实例。
  */
 public final class RemoteChunkStorage {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("aeroportal-remote");
 
     private static final Map<ResourceKey<Level>, Map<Long, RemoteChunkData>> CHUNKS = new ConcurrentHashMap<>();
-    // Shared by the environment, terrain, picking and sibling views until this dimension changes.
     private static final Map<ResourceKey<Level>, Map<Long, RemoteChunkData>> SNAPSHOTS = new ConcurrentHashMap<>();
 
     /** 内容版本：任何一次写入/释放都会自增，渲染侧用它做缓存失效。 */
@@ -50,22 +47,22 @@ public final class RemoteChunkStorage {
                     ? RemoteChunkData.decode(chunkX, chunkZ, data)
                     : RemoteChunkData.decode(chunkX, chunkZ, data, state.minBuildHeight(), state.height());
         } catch (RuntimeException broken) {
-            // 单个区块解不出来只丢这一块：让异常冒到 tick 里会整帧崩，而远端层本来是可选的。
             LOGGER.warn("skipping undecodable remote chunk {} {}", chunkX, chunkZ, broken);
+            return;
+        }
+        // 内容（含 SkyLight/BlockLight 光照字节与群系）完全相等时保留原实例：
+        // RemoteMeshCache 以 RemoteChunkData 对象身份判失效，不换实例就不会白白整列重烘焙。
+        Map<Long, RemoteChunkData> map = CHUNKS.get(dimension);
+        RemoteChunkData existing = map == null ? null : map.get(key(decoded.chunkX(), decoded.chunkZ()));
+        if (existing != null && existing.sameContentAs(decoded)) {
             return;
         }
         putDecoded(dimension, decoded);
     }
 
     /**
-     * 把<b>已解码</b>的区块实例直接放进缓存（方块增量更新的写入口）。
-     *
-     * <p>为什么不复用 {@link #put}：那条入口收的是区块 NBT，每次都要按调色板重解 24 个区段；
-     * 而一条方块更新只有一个方块变了，走 NBT 等于为一个方块重解整片地形。
-     * 这里只换实例并自增 revision，{@link RemoteMeshCache} 的"身份失效"照旧生效。
-     *
-     * <p>为什么 revision 必须自增：它同时是渲染侧的粗粒度失效信号（地形桥、维度状态重算）；
-     * 漏掉这一步会让某些依赖 revision 的路径看不到这次改动。
+     * 把已解码的区块实例直接放进缓存（方块增量更新的写入口）。
+     * 注意：本入口始终按原语义换实例并自增 revision（调用方 {@code RemoteBlockUpdates} 已做幂等判断）。
      */
     public static synchronized void putDecoded(ResourceKey<Level> dimension, RemoteChunkData data) {
         if (dimension == null || data == null) {
@@ -77,24 +74,29 @@ public final class RemoteChunkStorage {
         revision++;
     }
 
-    /** 释放一片区域（服务端的卸载通知）：玩家离开门口或门解链时调用。 */
+    /** 释放一片区域（服务端的卸载通知）：同步清掉该区域的待补方块更新并释放对应远端网格。 */
     public static synchronized int clearRegion(ResourceKey<Level> dimension, int centerChunkX, int centerChunkZ, int radius) {
+        int r = Math.max(0, radius);
+        RemoteBlockUpdates.removeChunkKeysInRegion(dimension, centerChunkX, centerChunkZ, r);
         Map<Long, RemoteChunkData> chunks = CHUNKS.get(dimension);
         if (chunks == null) {
             return 0;
         }
-        int r = Math.max(0, radius);
+        LongOpenHashSet removedKeys = new LongOpenHashSet();
         int removed = 0;
         for (int dx = -r; dx <= r; dx++) {
             for (int dz = -r; dz <= r; dz++) {
-                if (chunks.remove(key(centerChunkX + dx, centerChunkZ + dz)) != null) {
+                long k = key(centerChunkX + dx, centerChunkZ + dz);
+                if (chunks.remove(k) != null) {
                     removed++;
+                    removedKeys.add(k);
                 }
             }
         }
         if (removed > 0) {
             SNAPSHOTS.remove(dimension);
             revision++;
+            RemoteMeshCache.releaseRemovedRemoteMeshes(dimension, removedKeys);
         }
         if (chunks.isEmpty()) {
             CHUNKS.remove(dimension);
@@ -103,30 +105,29 @@ public final class RemoteChunkStorage {
     }
 
     /**
-     * 只保留 {@code keep} 里的区块，其余全部释放；返回释放数量。
-     *
-     * <p><b>为什么需要"保留集合"而不是 {@link #clearRegion}：</b>客户端缓存是按区块共享的，
-     * 两扇门的出口区域可以重叠。门被清除时若按半径整片清，会把另一扇仍在使用的门挖掉一块，
-     * 表现为"删了一扇门，旁边那扇门里出现一条虚空裂缝"。保留集合由
-     * {@link PortalRemovalCleanup} 按<b>剩余门</b>重算，等价于一次引用计数回收。
+     * 只保留 keep 里的区块，其余全部释放；返回释放数量。
      */
     public static synchronized int clearExcept(ResourceKey<Level> dimension, Set<Long> keep) {
         Map<Long, RemoteChunkData> chunks = CHUNKS.get(dimension);
         if (chunks == null) {
             return 0;
         }
+        LongOpenHashSet removedKeys = new LongOpenHashSet();
         int removed = 0;
-        for (Long key : new java.util.ArrayList<>(chunks.keySet())) {
-            if (keep != null && keep.contains(key)) {
+        for (Long k : new java.util.ArrayList<>(chunks.keySet())) {
+            if (keep != null && keep.contains(k)) {
                 continue;
             }
-            if (chunks.remove(key) != null) {
+            if (chunks.remove(k) != null) {
                 removed++;
+                removedKeys.add(k.longValue());
             }
         }
         if (removed > 0) {
             SNAPSHOTS.remove(dimension);
             revision++;
+            RemoteBlockUpdates.removeChunkKeys(dimension, removedKeys);
+            RemoteMeshCache.releaseRemovedRemoteMeshes(dimension, removedKeys);
         }
         if (chunks.isEmpty()) {
             CHUNKS.remove(dimension, chunks);
@@ -134,7 +135,7 @@ public final class RemoteChunkStorage {
         return removed;
     }
 
-    /** 区块键：与内部 {@code key} 同一公式，供清除链路构造"保留集合"（两处公式必须一致）。 */
+    /** 区块键：与内部 key 同一公式，供清除链路构造保留集合。 */
     public static long chunkKey(int chunkX, int chunkZ) {
         return key(chunkX, chunkZ);
     }

@@ -26,13 +26,25 @@ final class RemoteMeshCache {
     private static final class Entry {
         final RemoteChunkData source;
         final long builtTick;
+        final long revision;
+        final Object localChunkIdentity;
         final RemoteChunkMesh mesh;
         long lastUsed = frame;
 
         Entry(RemoteChunkData source, long builtTick, RemoteChunkMesh mesh) {
+            this(source, builtTick, mesh, Long.MIN_VALUE, null);
+        }
+
+        Entry(RemoteChunkData source, long builtTick, RemoteChunkMesh mesh, long revision) {
+            this(source, builtTick, mesh, revision, null);
+        }
+
+        Entry(RemoteChunkData source, long builtTick, RemoteChunkMesh mesh, long revision, Object localChunkIdentity) {
             this.source = source;
             this.builtTick = builtTick;
             this.mesh = mesh;
+            this.revision = revision;
+            this.localChunkIdentity = localChunkIdentity;
         }
 
         RemoteChunkMesh use() {
@@ -99,6 +111,11 @@ final class RemoteMeshCache {
         return bakedThisFrame;
     }
 
+    /** 当前帧号（供同帧失败退避去重；每帧 beginFrame 递增）。 */
+    static long frameId() {
+        return frame;
+    }
+
     /**
      * 取该区块的烘焙网格。
      *
@@ -107,14 +124,25 @@ final class RemoteMeshCache {
     static RemoteChunkMesh meshFor(ResourceKey<Level> dimension, RemoteChunkData chunk, RemoteBlockView view,
                                    int minY, int maxY, BlockRenderDispatcher dispatcher,
                                    double anchorX, double anchorY, double anchorZ) {
+        return meshFor(dimension, chunk, view, minY, maxY, dispatcher, anchorX, anchorY, anchorZ, true);
+    }
+
+    /**
+     * 取远端列网格（带是否允许新烘焙开关）。
+     * 阴影 pass（allowBake=false）只回放已有网格，不消耗每帧烘焙预算；预算满时若已有旧网格则回退旧网格
+     * 避免画面空洞，而从未烘焙过的新窗口仍返回 null（保持 RemoteMeshLifetimeTest 契约）。
+     */
+    static RemoteChunkMesh meshFor(ResourceKey<Level> dimension, RemoteChunkData chunk, RemoteBlockView view,
+                                   int minY, int maxY, BlockRenderDispatcher dispatcher,
+                                   double anchorX, double anchorY, double anchorZ, boolean allowBake) {
         Map<Window, Entry> entries = CACHE.computeIfAbsent(dimension, ignored -> new ConcurrentHashMap<>());
         var key = new Window(key(chunk.chunkX(), chunk.chunkZ()), minY, maxY);
         Entry existing = entries.get(key);
         if (existing != null && existing.source == chunk) {
             return existing.use();
         }
-        if (bakedThisFrame >= MAX_BAKES_PER_FRAME) {
-            return null;
+        if (!allowBake || bakedThisFrame >= MAX_BAKES_PER_FRAME) {
+            return existing != null ? existing.use() : null;
         }
         RemoteChunkMesh mesh = RemoteChunkMesh.bake(chunk, view, minY, maxY, dispatcher,
                 anchorX, anchorY, anchorZ);
@@ -133,22 +161,55 @@ final class RemoteMeshCache {
     static RemoteChunkMesh localMeshFor(ResourceKey<Level> dimension, int chunkX, int chunkZ, RemoteBlockView view,
                                         int minY, int maxY, BlockRenderDispatcher dispatcher,
                                         double anchorX, double anchorY, double anchorZ, long tick) {
+        return localMeshFor(dimension, chunkX, chunkZ, view, minY, maxY, dispatcher, anchorX, anchorY, anchorZ,
+                tick, true, Long.MIN_VALUE);
+    }
+
+    /**
+     * 取本地列网格：有真实区块 revision 时按 revision 失效（消掉 40 tick 盲烘与 2 秒陈旧窗口），
+     * 无 revision（纯无头测试夹具）退回原 LOCAL_REFRESH_TICKS 规则。
+     */
+    static RemoteChunkMesh localMeshFor(ResourceKey<Level> dimension, int chunkX, int chunkZ, RemoteBlockView view,
+                                        int minY, int maxY, BlockRenderDispatcher dispatcher,
+                                        double anchorX, double anchorY, double anchorZ, long tick,
+                                        boolean allowBake, long sourceRevision) {
         Map<Window, Entry> entries = LOCAL_CACHE.computeIfAbsent(dimension,
                 ignored -> new ConcurrentHashMap<>());
         var key = new Window(key(chunkX, chunkZ), minY, maxY);
         Entry existing = entries.get(key);
-        if (existing != null && tick >= existing.builtTick && tick - existing.builtTick < LOCAL_REFRESH_TICKS) {
-            return existing.use();
+        boolean hasRevision = sourceRevision != Long.MIN_VALUE;
+        Object currentIdentity = hasRevision && view != null ? view.localChunkIdentity(chunkX, chunkZ) : null;
+        if (existing != null) {
+            boolean fresh = isLocalEntryFresh(hasRevision, existing.localChunkIdentity, existing.revision,
+                    currentIdentity, sourceRevision, existing.builtTick, tick);
+            if (fresh) {
+                return existing.use();
+            }
         }
-        if (bakedThisFrame >= MAX_BAKES_PER_FRAME) {
-            return null;
+        if (!allowBake || bakedThisFrame >= MAX_BAKES_PER_FRAME) {
+            return existing != null ? existing.use() : null;
         }
         RemoteChunkMesh mesh = RemoteChunkMesh.bakeLocal(chunkX, chunkZ, view, minY, maxY, dispatcher,
                 anchorX, anchorY, anchorZ);
         if (existing != null) existing.mesh.release();
-        entries.put(key, new Entry(null, tick, mesh));
+        entries.put(key, new Entry(null, tick, mesh, hasRevision ? sourceRevision : Long.MIN_VALUE, currentIdentity));
         bakedThisFrame++;
         return mesh;
+    }
+
+    /**
+     * 本地列网格新鲜度判据（纯函数便于无头单测）：
+     * 1) 区块卸载重载后 LevelChunk 新实例的 aeroportal$revision 会从 0 重算，仅凭 revision 数值相等会永久命中旧网格，
+     *    所以必须同时满足 LevelChunk 实例对象同一性（identity ==）与 revision 数值相等；
+     * 2) 方块改光后光照引擎异步收敛，setBlockState 时 revision 已自增但烘焙读到的亮度可能仍是中间态，
+     *    保留 LOCAL_REFRESH_TICKS（40 tick=2s）最大年龄上限兜底自愈（同时保证新鲜度严格不差于基线）。
+     */
+    static boolean isLocalEntryFresh(boolean hasRevision, Object existingIdentity, long existingRevision,
+                                     Object currentIdentity, long currentRevision, long builtTick, long tick) {
+        if (tick < builtTick || tick - builtTick >= LOCAL_REFRESH_TICKS) return false;
+        if (!hasRevision) return true;
+        return existingIdentity != null && existingIdentity == currentIdentity
+                && existingRevision == currentRevision;
     }
 
     /** 丢掉已经不在远端缓存里的区块（卸载后不再占内存）。 */
@@ -167,6 +228,31 @@ final class RemoteMeshCache {
             return true;
         });
         if (entries.isEmpty()) cache.remove(dimension, entries);
+    }
+
+    /**
+     * 卸载区块时只清理远端快照网格 CACHE（绝不碰本地列 LOCAL_CACHE，保留原有 prune 方法行为不变）。
+     * mesh.release() 只关闭 GPU VertexBuffer，CPU groups 仍保留给地形桥过渡。
+     */
+    static void releaseRemovedRemoteMeshes(ResourceKey<Level> dimension,
+            it.unimi.dsi.fastutil.longs.LongSet removedChunkKeys) {
+        if (removedChunkKeys == null || removedChunkKeys.isEmpty()) {
+            return;
+        }
+        Map<Window, Entry> entries = CACHE.get(dimension);
+        if (entries == null) {
+            return;
+        }
+        entries.entrySet().removeIf(entry -> {
+            if (!removedChunkKeys.contains(entry.getKey().column())) {
+                return false;
+            }
+            entry.getValue().mesh.release();
+            return true;
+        });
+        if (entries.isEmpty()) {
+            CACHE.remove(dimension, entries);
+        }
     }
 
     static Set<Long> keysOf(Iterable<RemoteChunkData> chunks) {

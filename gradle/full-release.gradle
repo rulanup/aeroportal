@@ -35,7 +35,9 @@ def verify = tasks.register('verifyReleaseJar') {
             def check = { boolean ok, String msg -> if (!ok) throw new GradleException(msg) }
             def toml = read('META-INF/neoforge.mods.toml')
             check(toml.contains('version="' + project.mod_version + '"'), 'Mod version does not match')
-            def configs = ['aeroportal.mixins.json','aeroportal.create.mixins.json','aeroportal.mek.mixins.json','aeroportal.sodium.mixins.json']
+            check(toml.replace('\r\n','\n').contains('config="aeroportal.mek.mixins.json"\nrequiredMods=["mekanism"]'),
+                    'Missing Mekanism loading condition')
+            def configs = ['aeroportal.mixins.json','aeroportal.create.mixins.json','aeroportal.mek.mixins.json','aeroportal.sodium.mixins.json','aeroportal.iris.mixins.json']
             def expected = [
                 ['EntityCollisionMixin','LevelChunkBlockChangeMixin','client.MinecraftUseItemMixin','client.LevelRendererMixin'],
                 ['DimensionalCarriageMixin','CarriagePassengersAccessor','TrackBlockPortalMixin','TrackBlockEntityPortalMixin',
@@ -47,14 +49,16 @@ def verify = tasks.register('verifyReleaseJar') {
                  'PulleyPortalMixin','LiftActuatorMixin','LiftCameraMixin','LiftProjectionMixin','LiftBeltVisualMixin',
                  'PipeConnectionPortalMixin','FluidPipePortalMixin','PumpPortalMixin'],
                 ['TransmitterPipeMixin','HeatPipeMixin','TransporterPipeMixin'],
-                ['SodiumWorldRendererMixin','ModernRegionMixin','SectionJobsMixin','EntityCullingViewMixin']
+                ['SodiumWorldRendererMixin','ModernRegionMixin','SectionJobsMixin','EntityCullingViewMixin'],
+                ['PipelineLifecycleMixin','ClipShaderMixin','ChunkClipMixin','EntityClipMixin','WorldTimeMixin','CelestialMixin',
+                 'CommonUniformsMixin','ShadowViewMixin','CameraHistoryMixin','MatrixHistoryMixin','BrightnessHistoryMixin','ExpressionHistoryMixin']
             ]
             configs.eachWithIndex { config, i ->
                 check(toml.contains('[[mixins]]\nconfig="' + config + '"') || toml.contains('[[mixins]]\r\nconfig="' + config + '"'),"Unregistered $config")
                 def obj = new JsonSlurper().parseText(read(config))
                 def entries = (obj.mixins ?: []) + (obj.client ?: []) + (obj.server ?: [])
                 check(entries.containsAll(expected[i]) && entries.unique(false).size() == entries.size(),"Missing/duplicate mixin in $config")
-                if (i in [1,3]) check(obj.plugin != null,"Missing optional gate for $config")
+                if (i in [1,3,4]) check(obj.plugin != null,"Missing optional gate for $config")
                 if (obj.plugin) requireEntry(obj.plugin.replace('.','/')+'.class')
                 entries.each { requireEntry((obj.package+'.'+it).replace('.','/')+'.class') }
             }
@@ -71,7 +75,10 @@ def verify = tasks.register('verifyReleaseJar') {
              'assets/aeroportal/textures/block/portal_frame.png','assets/aeroportal/lang/zh_cn.json',
              'data/aeroportal/recipe/portal_connector.json','data/aeroportal/recipe/portal_frame.json'].each { requireEntry(it) }
             // Also check bytecode references in the wiring classes, not just top-level filenames.
-            def wiring = ['AeroPortalsNetwork':['registerTrainPackets','AnchorRequest','PortalPosePayload'],
+            def wiring = ['AeroPortalsNetwork':['registerTrainPackets','AnchorRequest','PortalPosePayload','ManagerProtocol$Request','ManagerProtocol$Reply','ManagerServer','ManagerClient'],
+                'manager/ManagerServer':['accepts','PortalDirectory','DeletionHistory'],
+                'client/manager/ManagerClient':['RegisterKeyMappingsEvent','PortalManagerScreen','hasChannel'],
+                'client/manager/PortalManagerScreen':['PortalRenderSettingsScreen','ManagerClient'],
                 'AeroPortals':['onServerStarted','onServerStopping','CreateCompat'],
                 'compat/create/CreateCompat':['PipeLinks','invalidate','handlesTrainTeleport'],
                 'compat/pipe/PipeLinks':['EventBusSubscriber','SubscribeEvent','CreatePipes','MekPipes'],
@@ -82,12 +89,13 @@ def verify = tasks.register('verifyReleaseJar') {
                 def bytes = zip.getInputStream(requireEntry(root+path+'.class')).withCloseable { it.getText('ISO-8859-1') }
                 names.each { check(bytes.contains(it),"Missing reference from $path to $it") }
             }
+            ['IrisPortal','IrisPipelines','IrisVersion','PortalClip'].each { requireEntry(root+'compat/iris/'+it+'.class') }
             def files = zip.entries().toList()*.name
             check(!files.any { it.endsWith('.class') && !it.startsWith(root) },'Unexpected third-party class in mod')
             def jars = files.findAll { it.endsWith('.jar') }
             check(jars == ['META-INF/jarjar/sable-companion-common-1.21.1-1.6.0.jar'],"Unexpected embedded dependencies: $jars")
             check(!files.any { it.contains('/compat/pipe/gametest/') || it.contains('/compat/create/gametest/') },'Optional test code leaked')
-            logger.lifecycle("Verified release ${input.name}: all four mixin configs, optional bridges, wiring, assets and dependency boundary")
+            logger.lifecycle("Verified release ${input.name}: all five mixin configs, optional bridges, wiring, assets and dependency boundary")
         }
     }
 }

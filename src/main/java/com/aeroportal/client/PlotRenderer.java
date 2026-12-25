@@ -1,6 +1,7 @@
 package com.aeroportal.client;
 
 import com.aeroportal.compat.SablePlots;
+import com.aeroportal.compat.iris.IrisPortal;
 import com.aeroportal.net.PlotPayload;
 import com.aeroportal.net.PlotPayload.Motion;
 import com.aeroportal.portal.Pose;
@@ -46,6 +47,28 @@ public final class PlotRenderer {
             return Block.stateById(states[((p.getY() & 15) << 8) | ((p.getZ() & 15) << 4) | (p.getX() & 15)]);
         }
 
+        /** 仅供静态网格烘焙使用的只读视图：跳过已由 BER 副本绘制的 shaft/cogwheel 样本格，本体 getBlockState 不变。 */
+        private static final class BakeView extends RemoteBlockView {
+            private final Plot plot;
+            private final it.unimi.dsi.fastutil.longs.LongOpenHashSet suppressed;
+
+            BakeView(Plot plot) {
+                super(Map.of(), -2048, 2048);
+                this.plot = plot;
+                this.suppressed = plot.machines.bakeSuppressedPositions(plot);
+            }
+
+            @Override public BlockState getBlockState(BlockPos p) {
+                if (suppressed.contains(p.asLong())) return Blocks.AIR.defaultBlockState();
+                return plot.getBlockState(p);
+            }
+        }
+
+        void invalidateSection(SectionPos pos) {
+            var old = meshes.remove(pos);
+            if (old != null) old.release();
+        }
+
         void replace(SectionPos pos, int[] states) {
             if (Arrays.equals(sections.get(pos), states)) return;
             if (states.length == 0) sections.remove(pos);
@@ -66,7 +89,13 @@ public final class PlotRenderer {
 
     public static void drive(com.aeroportal.net.PlotDrive packet) {
         var plot = REMOTE.get(new Key(packet.dimension(), packet.ship()));
-        if (plot != null) plot.machines.update(packet.pos(), packet.sample());
+        if (plot != null) {
+            BlockPos pos = packet.pos();
+            boolean had = plot.machines.isBakeSuppressed(plot, pos);
+            plot.machines.update(pos, packet.sample());
+            boolean now = plot.machines.isBakeSuppressed(plot, pos);
+            if (had != now) plot.invalidateSection(SectionPos.of(pos));
+        }
     }
 
     public static void accept(PlotPayload packet) {
@@ -88,8 +117,80 @@ public final class PlotRenderer {
         }
     }
 
+    // --- 持久 ByteBufferBuilder 分槽小池：正常 endBatch 已通过 VertexBuffer.upload 关闭 Result 并复位偏移 ---
+    private static final ByteBufferBuilder[] BACKING_POOL = new ByteBufferBuilder[8];
+    private static final boolean[] BACKING_IN_USE = new boolean[BACKING_POOL.length];
+    private static final Set<ByteBufferBuilder> BACKING_OVERFLOW =
+            Collections.newSetFromMap(new IdentityHashMap<>());
+
+    static ByteBufferBuilder acquireBacking() {
+        for (int i = 0; i < BACKING_POOL.length; i++) {
+            if (BACKING_IN_USE[i]) continue;
+            ByteBufferBuilder b = BACKING_POOL[i];
+            if (b == null) {
+                b = new ByteBufferBuilder(RenderType.SMALL_BUFFER_SIZE);
+                BACKING_POOL[i] = b;
+            }
+            BACKING_IN_USE[i] = true;
+            return b;
+        }
+        ByteBufferBuilder extra = new ByteBufferBuilder(RenderType.SMALL_BUFFER_SIZE);
+        BACKING_OVERFLOW.add(extra);
+        return extra;
+    }
+
+    static void releaseBacking(ByteBufferBuilder b) {
+        releaseBacking(b, true);
+    }
+
+    /**
+     * 归还 ByteBufferBuilder。clean=false（try 块异常退出或 endBatch 未完成）时绝不回池：
+     * ByteBufferBuilder.clear()/discard() 仅在 resultCount>0 时重排游标，若异常发生在 reserve 推进 writeOffset
+     * 但 build() 生成 Result 之前（resultCount==0），clear() 完全不复位 writeOffset，脏字节会拼进下次 Result 开头。
+     * 因此脏实例一律 close()（幂等）并置空池槽，下次借用新建干净实例。
+     */
+    static void releaseBacking(ByteBufferBuilder b, boolean clean) {
+        if (b == null) return;
+        if (BACKING_OVERFLOW.remove(b)) {
+            b.close();
+            return;
+        }
+        for (int i = 0; i < BACKING_POOL.length; i++) {
+            if (BACKING_POOL[i] != b) continue;
+            BACKING_IN_USE[i] = false;
+            if (!clean) {
+                BACKING_POOL[i] = null;
+                try { b.close(); } catch (RuntimeException ignored) { }
+                return;
+            }
+            try {
+                b.clear();
+            } catch (RuntimeException e) {
+                // 内部路径若已 close（pointer==0）会使 clear 抛 checkOpen：丢弃该槽下次重建，并兜底 close 防泄漏。
+                BACKING_POOL[i] = null;
+                try { b.close(); } catch (RuntimeException ignored) { }
+            }
+            return;
+        }
+        b.close();
+    }
+
+    private static void closeBackingPool() {
+        // 只关闭当前空闲槽：借出中的槽若强行 close，pointer=0 后 reserve() 会返回接近 NULL 的原生地址，
+        // 后续 BufferBuilder memPut 会触发不可 catch 的 JVM 段错误。借出实例由各自 finally releaseBacking 清理。
+        // BACKING_OVERFLOW 中装的全是正在借出、尚未归还的临时实例，同样不在这里强关。
+        for (int i = 0; i < BACKING_POOL.length; i++) {
+            if (BACKING_IN_USE[i] || BACKING_POOL[i] == null) continue;
+            BACKING_POOL[i].close();
+            BACKING_POOL[i] = null;
+        }
+    }
+
     static void beginFrame() { budget = 8; }
-    static void reload() { REMOTE.values().forEach(Plot::release); }
+    static void reload() {
+        REMOTE.values().forEach(Plot::release);
+        closeBackingPool();
+    }
     static void clear() {
         reload();
         REMOTE.clear();
@@ -128,6 +229,7 @@ public final class PlotRenderer {
                      Vector3d eye, Matrix4f view, Matrix4f projection, Frustum standard,
                      float partialTick, boolean nativePass) {
         if (REMOTE.isEmpty()) return;
+        boolean translucent = IrisPortal.inView() && IrisPortal.translucent();
         Frustum clipped = new Frustum(view, projection);
         clipped.prepare(eye.x, eye.y, eye.z);
         for (var entry : REMOTE.entrySet()) {
@@ -149,11 +251,11 @@ public final class PlotRenderer {
                 if (mesh == null) {
                     if (budget <= 0) continue;
                     budget--;
-                    mesh = RemoteChunkMesh.bakeLocal(pos.x(), pos.z(), plot, pos.minBlockY(), pos.minBlockY()+16,
+                    mesh = RemoteChunkMesh.bakeLocal(pos.x(), pos.z(), new Plot.BakeView(plot), pos.minBlockY(), pos.minBlockY()+16,
                             mc.getBlockRenderer(), pos.minBlockX(), pos.minBlockY(), pos.minBlockZ());
                     plot.meshes.put(pos, mesh);
                 }
-                if (!mesh.isEmpty()) draws.add(new RemoteGpuMesh.Draw(mesh, mesh.uploaded(), pos.x(), pos.z()));
+                if (!mesh.isEmpty()) draws.add(new RemoteGpuMesh.Draw(mesh, translucent ? null : mesh.uploaded(), pos.x(), pos.z()));
             }
             if (draws.isEmpty() && plot.machines.isEmpty()) continue;
             Vector3d localEye = new Quaterniond(pose.rotation()).conjugate()
@@ -170,14 +272,22 @@ public final class PlotRenderer {
         stack.pushMatrix();
         stack.set(view);
         RenderSystem.applyModelViewMatrix();
-        try (var backing = new ByteBufferBuilder(RenderType.SMALL_BUFFER_SIZE);
-             var light = state == null ? null : RemoteDimensionLightmap.activate(state, mc.options.gamma().get().floatValue())) {
-            var buffers = MultiBufferSource.immediate(backing);
-            RemoteGpuMesh.draw(draws, state != null, null, eye, view, projection);
-            RemoteChunkMesh.drawRemaining(draws, state == null ? buffers :
-                    layer -> buffers.getBuffer(RemoteRenderTypes.forLayer(layer)), null, eye.x, eye.y, eye.z);
-            buffers.endBatch();
-            plot.machines.draw(plot, pose, standard, clipped, eye, partialTick, buffers, state != null);
+        ByteBufferBuilder backing = acquireBacking();
+        try (var light = state == null ? null : RemoteDimensionLightmap.activate(state, mc.options.gamma().get().floatValue())) {
+            boolean backingClean = false;
+            try {
+                var buffers = MultiBufferSource.immediate(backing);
+                RemoteGpuMesh.draw(draws, state != null, null, eye, view, projection);
+                RemoteChunkMesh.drawRemaining(draws, state == null ? buffers :
+                        layer -> buffers.getBuffer(RemoteRenderTypes.forLayer(layer)), null, eye.x, eye.y, eye.z, buffers);
+                buffers.endBatch();
+                if (!IrisPortal.inView() || !IrisPortal.translucent()) {
+                    plot.machines.draw(plot, pose, standard, clipped, eye, partialTick, buffers, state != null);
+                }
+                backingClean = true;
+            } finally {
+                releaseBacking(backing, backingClean);
+            }
         } finally {
             stack.popMatrix();
             RenderSystem.applyModelViewMatrix();

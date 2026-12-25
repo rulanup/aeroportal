@@ -44,6 +44,15 @@ public final class CreateCompat {
 
         boolean handlesLift(Entity entity);
 
+        /**
+         * 是否把该实体纳入远端实体镜像流式同步。默认 true（无 Create 时行为与原先完全一致）；
+         * Create 桥接层只对远端镜像工厂建出的空壳 contraption（contraption 为 null、渲染器不画任何几何）返回 false。
+         * 普通生物、矿车、船与任何乘客实体都必须保持 true。
+         */
+        default boolean shouldStreamEntityMirror(Entity entity) {
+            return true;
+        }
+
         default boolean protectsRail(ServerLevel level, BlockPos pos) {
             return false;
         }
@@ -88,6 +97,12 @@ public final class CreateCompat {
 
     public static boolean present() {
         return bridge != null;
+    }
+
+    /** 供 RemoteEntityStreamer 调用：无 bridge 时恒 true，否则委托给 Create 桥的精确过滤规则。 */
+    public static boolean shouldStreamEntityMirror(net.minecraft.world.entity.Entity entity) {
+        Bridge b = bridge;
+        return b == null || b.shouldStreamEntityMirror(entity);
     }
 
     /** Mixin 注入点 1：把对端格子加进候选邻居。 */

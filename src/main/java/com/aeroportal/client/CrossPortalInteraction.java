@@ -235,6 +235,8 @@ public final class CrossPortalInteraction {
         float hitX = relativeHit(hit.x, pos.getX());
         float hitY = relativeHit(hit.y, pos.getY());
         float hitZ = relativeHit(hit.z, pos.getZ());
+        // A remote click must not fall through to the block behind the local portal.
+        if (!mc.getConnection().hasChannel(CrossPortalInteractPayload.TYPE)) return true;
         remember(now);
         AeroPortalsNetwork.sendCrossPortalInteract(new CrossPortalInteractPayload(
                 target.portalId(), target.fromSideA(), pos, target.remoteFace(),

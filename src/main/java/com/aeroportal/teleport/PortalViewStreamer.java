@@ -1,6 +1,7 @@
 package com.aeroportal.teleport;
 
 import com.aeroportal.AeroPortals;
+import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.net.PortalChunkPayload;
 import com.aeroportal.net.PortalChunkUnloadPayload;
 import com.aeroportal.net.PortalDimensionStatePayload;
@@ -10,12 +11,15 @@ import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.PortalFrameProvider;
 import com.aeroportal.portal.PortalGeometry;
 import com.aeroportal.portal.PortalLink;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -35,76 +39,93 @@ import net.neoforged.neoforge.network.PacketDistributor;
 /**
  * 超远门对的远端区块流式同步：玩家走到入口门口时，把出口门周围的区块推给他。
  *
- * <p><b>为什么必须有这一步：</b>出口超出客户端视距时，原版根本不会下发那片区块，
- * 客户端离屏通道只能画到天空——这就是"透过门看过去什么都没有"。服务端这里把区块
- * （含方块实体与 SkyLight/BlockLight）序列化下发，客户端解码成只读方块视图后
- * 在离屏 FBO 里画出真实方块（{@code RemoteTerrainRenderer}）。
+ * <p><b>订阅按物理视区合并：</b>一对双向门在门列表里有两条 {@code PortalLink} 记录
+ * （forward/reverse，不同的 {@code link.id()}，指向同一出口或互为入口），但站在同一侧看过去
+ * 需要的远端 9×9 区域是同一个。这里以 {@code (玩家, 目标维度, 中心区块X, 中心区块Z)} 作为
+ * 物理视区键（仍取出口端点 {@code origin} 所在区块，保持原有首块与卸载中心口径），内部用
+ * {@code contributingLinkIds} 记录贡献该视区的所有 link：某条 link 解链/退休只移除其贡献，
+ * 贡献集合为空才释放视区并发送卸载。多玩家看同一物理区域仍各自在队列里接收（网络寻址必须），
+ * 但同一区块同版本的编码结果通过 {@link RemoteChunkSnapshotWriter} 短时共享。
  *
- * <p><b>为什么按"是否已在该玩家视距内"判定：</b>视距内的区块原版会正常同步，
- * 再发一遍纯属浪费带宽；只有出口落在视距外才需要这条旁路。判定用客户端自己的
- * 视距请求（{@code requestedViewDistance}），而不是服务端配置值——两者经常不同。
- *
- * <p><b>为什么要逐 tick 限额：</b>{@code ChunkSerializer.write} 是同步且不便宜的，
- * 一次推 25 个区块会在主线程上造成可见卡顿。这里每 tick 只发 {@link #CHUNKS_PER_TICK} 个，
- * 剩下的排队，玩家走到门口的那一两秒足够发完。
+ * <p>为什么按是否已在该玩家视距内判定：见 {@link #needsRemoteStreaming}。跨维两侧不共享
+ * 空间，远端流式仅由门口激活距离决定。
  */
 public final class PortalViewStreamer {
 
     /** 与 {@link PortalChunkWarmer#ACTIVATION_RANGE} 一致：玩家到这个距离内才开始推送。 */
     public static final double ACTIVATION_RANGE = PortalChunkWarmer.ACTIVATION_RANGE;
-    /**
-     * 推送半径（区块）：以出口门所在区块为中心。
-     *
-     * <p><b>为什么是 4：</b>透过 2×3 的门洞往斜前方看，视锥纵深大约覆盖 60~80 格；
-     * 半径 2（5×5 区块 = 80×80 格）只够看到门口一小片，稍微斜视就是虚空。
-     * 半径 4 = 9×9 = 144×144 格，配合离屏层的视锥裁剪正好盖住这个纵深。
-     */
+
+    /** 推送半径（区块）：9×9 = 81 个区块。 */
     public static final int STREAM_RADIUS_CHUNKS = 4;
     /** 每个玩家每 tick 最多序列化多少个区块，避免一次性卡住主线程。 */
     static final int CHUNKS_PER_TICK = 8;
-    /** 全服每 tick 的序列化上限：多人同时站在门口时按轮转公平分配，不互相饿死。 */
+    /** 全服每 tick 的序列化上限。 */
     static final int GLOBAL_CHUNKS_PER_TICK = CHUNKS_PER_TICK * 3;
 
-    private record Key(UUID player, UUID link) {
+    /** 物理视区键：同玩家同目标维度同中心区块的所有有向 link 共享一个流式目标。 */
+    private record RegionKey(UUID playerId, ResourceKey<Level> dimension, int centerChunkX, int centerChunkZ) {
+    }
+
+    /** 本轮期望集合里某物理视区的需求描述。 */
+    private static final class Demand {
+        final ServerPlayer player;
+        final boolean crossDimension;
+        final Set<UUID> linkIds = new LinkedHashSet<>();
+
+        Demand(ServerPlayer player, boolean crossDimension) {
+            this.player = player;
+            this.crossDimension = crossDimension;
+        }
     }
 
     /**
-     * 一个「玩家 × 门」的推送目标。
-     *
-     * <p>直接持有 {@link ServerPlayer} 而不是按 UUID 回查 {@code PlayerList}：
-     * 集成服务器与测试夹具里的玩家不一定在 PlayerList 中（GameTest 的玩家只挂在 level 上），
-     * 回查会静默丢掉这些玩家。
+     * 已建立的流式目标（保存贡献 link 集合，支持部分贡献者解链时只减量、不抖掉整个视区）。
      */
-    private record Target(ServerPlayer player, ResourceKey<Level> dimension, int centerChunkX, int centerChunkZ,
-                          boolean streamChunks, boolean crossDimension) {
+    private static final class SentRegion {
+        final RegionKey key;
+        final boolean crossDimension;
+        final Set<UUID> contributingLinkIds = new LinkedHashSet<>();
+        ServerPlayer player;
+        UUID primaryLinkId;
+
+        SentRegion(RegionKey key, ServerPlayer player, boolean crossDimension, Set<UUID> contributors) {
+            this.key = key;
+            this.player = player;
+            this.crossDimension = crossDimension;
+            this.contributingLinkIds.addAll(contributors);
+            this.primaryLinkId = contributors.isEmpty() ? null : contributors.iterator().next();
+        }
+
+        void replaceContributors(ServerPlayer newPlayer, Set<UUID> contributors) {
+            this.player = newPlayer;
+            this.contributingLinkIds.clear();
+            this.contributingLinkIds.addAll(contributors);
+            if (this.primaryLinkId == null || !contributors.contains(this.primaryLinkId)) {
+                this.primaryLinkId = contributors.isEmpty() ? null : contributors.iterator().next();
+            }
+        }
     }
 
-    private record Pending(ServerPlayer player, Key key, ResourceKey<Level> dimension, int centerChunkX,
-                           int centerChunkZ, boolean crossDimension, List<ChunkPos> remaining) {
+    private record Pending(SentRegion region, ArrayDeque<ChunkPos> remaining) {
+    }
+
+    private record StateKey(UUID playerId, ResourceKey<Level> dimension) {
     }
 
     private record StateStamp(ResourceKey<Level> dimension, long gameTime) {
     }
 
-    private static final Map<Key, Target> SENT = new HashMap<>();
+    private static final Map<RegionKey, SentRegion> SENT = new HashMap<>();
     private static final ArrayDeque<Pending> QUEUE = new ArrayDeque<>();
-    private static final Map<Key, StateStamp> LAST_STATE_SENT = new HashMap<>();
+    private static final Map<StateKey, StateStamp> LAST_STATE_SENT = new HashMap<>();
+
+    /** 当前有任一玩家订阅的区块并集（按维度存 primitive long key，供方块监听器 O(1) 预过滤，仅服务端主线程访问）。 */
+    private static final Map<ResourceKey<Level>, LongOpenHashSet> SUBSCRIBED_CHUNKS = new HashMap<>();
 
     private PortalViewStreamer() {
     }
 
-    /**
-     * 纯判定：出口区块是否落在该玩家的客户端视距之外。
-     *
-     * <p>抽成静态纯函数是为了能单测——判定写错的表现是"永远不发"或"每 tick 重发"，
-     * 两者都不会崩，靠肉眼在实机里极难分辨。
-     *
-     * @param playerX           玩家 X
-     * @param playerZ           玩家 Z
-     * @param clientViewDistance 客户端请求的视距（区块）
-     * @param exitChunkX        出口门所在区块 X
-     * @param exitChunkZ        出口门所在区块 Z
-     */
+    /** 纯判定：同维度是否超出视距（不含跨维恒真）。 */
     public static boolean needsRemoteStreaming(double playerX, double playerZ, int clientViewDistance,
                                                int exitChunkX, int exitChunkZ) {
         return needsRemoteStreaming(playerX, playerZ, clientViewDistance, exitChunkX, exitChunkZ, false);
@@ -119,157 +140,151 @@ public final class PortalViewStreamer {
         if (crossDimension) {
             return true;
         }
-        // 原版只保证"视距内"的区块会进客户端，但**进得了 ClientChunkCache 不等于画得出来**：
-        // 离屏通道复用主相机的 ViewArea 网格，出口落在网格外时原版一个区段都取不到（中远距离盲区）。
-        // 因此提前 (viewDistance - 4) 个区块就开始推送，把 200~260 格这种"区块已同步但画不到"的距离也盖住。
-        // 下限 32 格：视距极小的客户端（或测试夹具）也要能拿到出口区块。
         double reach = Math.max(32.0, (Math.max(0, clientViewDistance) - 4) * 16.0);
         double dx = (exitChunkX << 4) + 8.0 - playerX;
         double dz = (exitChunkZ << 4) + 8.0 - playerZ;
         return dx * dx + dz * dz > reach * reach;
     }
 
-    /** 每 tick 调用：维护「谁该收哪片远端区块」的期望集合，并按限额出队发送。 */
+    /** 每 tick 调用：维护物理视区期望集合、增量释放/合并贡献者，并按限额出队发送。 */
     public static void tick(MinecraftServer server, Collection<PortalLink> links, PortalFrameProvider frames) {
         if (server == null) {
             return;
         }
-        Map<Key, Target> desired = new HashMap<>();
-        Set<Key> liveLinks = new HashSet<>();
-        for (PortalLink link : links) {
-            liveLinks.add(new Key(null, link.id()));
-            collectSide(server, link, true, frames, desired);
-            collectSide(server, link, false, frames, desired);
+        Map<RegionKey, Demand> desired = new HashMap<>();
+        if (links != null) {
+            for (PortalLink link : links) {
+                if (link == null) continue;
+                collectSide(server, link, true, frames, desired);
+                collectSide(server, link, false, frames, desired);
+            }
         }
-        // 玩家走远、换侧、出口移动或门被解链：释放旧区域，再为新的目标重新排队。
-        // Key 只含玩家与门 ID：穿门后它不变，但此时所需的对侧区块已经换了，不能只 containsKey。
+        // PlotStreamer.tick 即使 links 为空也必须照常调用：它负责给不再可见的船发送 PlotPayload.Remove。
         PlotStreamer.tick(server, links, frames, (player, link, target, center) -> {
-            Key key = new Key(player.getUUID(), link.id());
-            if (desired.containsKey(key)) return;
-            int cx = Mth.floor(center.x) >> 4, cz = Mth.floor(center.z) >> 4;
+            if (!AeroPortalsNetwork.accepts(player, PortalChunkPayload.TYPE)) return;
+            PortalGeometry farGeometry = link.b().resolveOrEmpty(frames).orElse(null);
+            if (farGeometry == null) return;
+            int cx = Mth.floor(farGeometry.origin().x) >> 4;
+            int cz = Mth.floor(farGeometry.origin().z) >> 4;
             boolean cross = target != player.serverLevel();
             if (!needsRemoteStreaming(player.getX(), player.getZ(), player.requestedViewDistance(), cx, cz, cross)) return;
-            if (cross) sendDimensionStateIfDue(server, player, link, target);
-            desired.put(key, new Target(player, target.dimension(), cx, cz, true, cross));
+            if (cross) sendDimensionStateIfDue(server, player, target);
+            RegionKey regionKey = new RegionKey(player.getUUID(), target.dimension(), cx, cz);
+            Demand demand = desired.computeIfAbsent(regionKey, k -> new Demand(player, cross));
+            demand.linkIds.add(link.id());
         });
-        for (Map.Entry<Key, Target> entry : new ArrayList<>(SENT.entrySet())) {
-            Key key = entry.getKey();
-            Target target = entry.getValue();
-            if (target.equals(desired.get(key))) {
-                continue;
+
+        // 1) 退休：desired 中已不存在的物理视区从 SENT 移除（稍后在 SENT 反映最新 desired 后统一发差集卸载）
+        List<SentRegion> retired = new ArrayList<>();
+        var sentIterator = SENT.entrySet().iterator();
+        while (sentIterator.hasNext()) {
+            Map.Entry<RegionKey, SentRegion> entry = sentIterator.next();
+            if (!desired.containsKey(entry.getKey())) {
+                retired.add(entry.getValue());
+                sentIterator.remove();
             }
-            SENT.remove(key);
-            // Pending 也按同一个 key 归属；旧队列必须丢掉，否则它会占住新目标的 queued 标记。
-            QUEUE.removeIf(pending -> pending.key().equals(key));
-            ServerPlayer player = target.player();
-            if (player == null || player.isRemoved() || player.connection == null) {
-                continue;
+        }
+        // 2) 保留与新增：保留的视区原地更新贡献者集合（中心不变绝不重新入队重推！），新增的建 Pending 入队。
+        for (Map.Entry<RegionKey, Demand> entry : desired.entrySet()) {
+            RegionKey key = entry.getKey();
+            Demand demand = entry.getValue();
+            SentRegion existing = SENT.get(key);
+            if (existing != null) {
+                existing.replaceContributors(demand.player, demand.linkIds);
+            } else {
+                SentRegion created = new SentRegion(key, demand.player, demand.crossDimension, demand.linkIds);
+                SENT.put(key, created);
+                QUEUE.addLast(new Pending(created,
+                        new ArrayDeque<>(orderedChunks(key.centerChunkX(), key.centerChunkZ(), STREAM_RADIUS_CHUNKS))));
             }
-            unloadUnused(target, desired.values());
         }
-        // 新出现的需求：入队（同一个 key 已在队列里就不重复入队）。
-        Set<Key> queued = new HashSet<>();
-        for (Pending pending : QUEUE) {
-            queued.add(pending.key());
+        // 丢弃已退休视区在队列里的残留 Pending（正在出队中的条目也会按 SENT 身份再校验一次）
+        QUEUE.removeIf(pending -> SENT.get(pending.region().key) != pending.region());
+
+        // 3) 卸载退休区域：此时 SENT.values() 与最新 desired 完全一致，差集不会误伤新目标或共享目标
+        for (SentRegion old : retired) {
+            unloadUnused(old, SENT.values());
         }
-        for (Map.Entry<Key, Target> entry : desired.entrySet()) {
-            Key key = entry.getKey();
-            Target target = entry.getValue();
-            if (SENT.containsKey(key) || queued.contains(key)) {
-                continue;
-            }
-            SENT.put(key, target);
-            QUEUE.add(new Pending(target.player(), key, target.dimension(),
-                    target.centerChunkX(), target.centerChunkZ(), target.crossDimension(),
-                    target.streamChunks()
-                            ? orderedChunks(target.centerChunkX(), target.centerChunkZ(), STREAM_RADIUS_CHUNKS)
-                            : List.of()));
+
+        Set<StateKey> liveStateKeys = new HashSet<>();
+        for (RegionKey key : desired.keySet()) {
+            liveStateKeys.add(new StateKey(key.playerId(), key.dimension()));
         }
-        LAST_STATE_SENT.keySet().removeIf(key -> !desired.containsKey(key));
+        LAST_STATE_SENT.keySet().retainAll(liveStateKeys);
+        rebuildSubscribedIndex();
         drain(server);
     }
 
     /**
-     * 门被清除时立刻停掉它的推送，并归还它独占的远端区块。
-     *
-     * <p><b>为什么不能只等下一 tick 的差分：</b>{@link #tick} 是按"门列表里还有没有它"重算的，
-     * 记录删掉后它确实会在下一 tick 被回收，但那一步只会发<b>区块卸载包</b>；
-     * 客户端此时已经拿到了"门被移除"的通知，需要的是"哪些远端区块该留、哪些该丢"的确定答案。
-     * 早一步把服务端的发送状态清干净，客户端那边的引用计数才不会和仍在排队的包打架
-     * （排队中的区块包会让刚被清掉的区域又长回来）。
-     *
-     * <p>仍然共享给同一玩家其它门的区域<b>不会</b>被卸载：回收走 {@link #unloadUnused}，
-     * 它按剩余目标求差集，只发真正的差集。
-     *
-     * @return 被停掉的「玩家 × 门」目标数量
+     * 门被清除时从所有物理视区的贡献者集合中移除该 link，贡献清空才停视区推送并发差集卸载。
      */
     public static int releasePortal(UUID linkId) {
         if (linkId == null) {
             return 0;
         }
-        // 先清排队与状态戳：否则排队中的区块包会在卸载之后又把同一片区域推回来
-        QUEUE.removeIf(pending -> linkId.equals(pending.key().link()));
-        LAST_STATE_SENT.keySet().removeIf(key -> linkId.equals(key.link()));
-        List<Key> keys = new ArrayList<>();
-        for (Key key : SENT.keySet()) {
-            if (linkId.equals(key.link())) {
-                keys.add(key);
+        List<SentRegion> retired = new ArrayList<>();
+        var iterator = SENT.entrySet().iterator();
+        while (iterator.hasNext()) {
+            SentRegion region = iterator.next().getValue();
+            if (region.contributingLinkIds.remove(linkId)) {
+                if (region.contributingLinkIds.isEmpty()) {
+                    retired.add(region);
+                    iterator.remove();
+                } else if (linkId.equals(region.primaryLinkId)) {
+                    region.primaryLinkId = region.contributingLinkIds.iterator().next();
+                }
             }
         }
-        if (keys.isEmpty()) {
-            return 0;
+        QUEUE.removeIf(pending -> SENT.get(pending.region().key) != pending.region());
+        for (SentRegion old : retired) {
+            unloadUnused(old, SENT.values());
         }
-        // 剩余目标必须在移除之前快照：unloadUnused 的差集判定要看"还有谁需要这片区块"
-        Map<Key, Target> remaining = new HashMap<>(SENT);
-        List<Target> released = new ArrayList<>();
-        for (Key key : keys) {
-            Target target = SENT.remove(key);
-            remaining.remove(key);
-            if (target != null) {
-                released.add(target);
+        if (!retired.isEmpty()) {
+            Set<StateKey> liveStateKeys = new HashSet<>();
+            for (RegionKey key : SENT.keySet()) {
+                liveStateKeys.add(new StateKey(key.playerId(), key.dimension()));
             }
+            LAST_STATE_SENT.keySet().retainAll(liveStateKeys);
+            rebuildSubscribedIndex();
         }
-        for (Target target : released) {
-            ServerPlayer player = target.player();
-            if (player == null || player.isRemoved() || player.connection == null) {
-                continue;
-            }
-            unloadUnused(target, remaining.values());
-        }
-        return keys.size();
+        return retired.size();
     }
 
-    /** 客户端缓存按区块共享；一个门退休时不能清掉其它门（或新目标）仍持有的区域。 */
-    private static void unloadUnused(Target old, Collection<Target> desired) {
-        if (!old.streamChunks()) {
+    /** 只释放已退休区域独占的区块，仍被剩余目标引用的区块绝不卸载。 */
+    private static void unloadUnused(SentRegion old, Collection<SentRegion> remaining) {
+        ServerPlayer player = old.player;
+        // 卸载会清掉客户端对应缓存：同时清掉外部直发标记，防止后续重推把已卸载块误判为“已有同版本”而跳过
+        ExternalMarks.removeDimension(old.key.playerId(), old.key.dimension());
+        if (player == null || player.isRemoved() || player.connection == null
+                || !AeroPortalsNetwork.accepts(player, PortalChunkUnloadPayload.TYPE)) {
             return;
         }
         int radius = STREAM_RADIUS_CHUNKS;
-        List<Target> overlapping = desired.stream().filter(target -> target.streamChunks()
-                && target.player().getUUID().equals(old.player().getUUID())
-                && target.dimension().equals(old.dimension())
-                && Math.abs(target.centerChunkX() - old.centerChunkX()) <= radius * 2
-                && Math.abs(target.centerChunkZ() - old.centerChunkZ()) <= radius * 2).toList();
+        List<SentRegion> overlapping = remaining.stream()
+                .filter(target -> target.key.playerId().equals(old.key.playerId())
+                        && target.key.dimension().equals(old.key.dimension())
+                        && Math.abs(target.key.centerChunkX() - old.key.centerChunkX()) <= radius * 2
+                        && Math.abs(target.key.centerChunkZ() - old.key.centerChunkZ()) <= radius * 2)
+                .toList();
         if (overlapping.isEmpty()) {
-            PacketDistributor.sendToPlayer(old.player(), new PortalChunkUnloadPayload(
-                    old.dimension().location().toString(), old.centerChunkX(), old.centerChunkZ(), radius));
+            PacketDistributor.sendToPlayer(player, new PortalChunkUnloadPayload(
+                    old.key.dimension().location().toString(), old.key.centerChunkX(), old.key.centerChunkZ(), radius));
             return;
         }
-        // 协议支持 radius=0：只释放差集，无需重传未变化门的整片区块，也不会留下永久空洞。
-        for (ChunkPos chunk : orderedChunks(old.centerChunkX(), old.centerChunkZ(), radius)) {
+        for (ChunkPos chunk : orderedChunks(old.key.centerChunkX(), old.key.centerChunkZ(), radius)) {
             boolean retained = overlapping.stream().anyMatch(target ->
-                    Math.abs(chunk.x - target.centerChunkX()) <= radius
-                            && Math.abs(chunk.z - target.centerChunkZ()) <= radius);
+                    Math.abs(chunk.x - target.key.centerChunkX()) <= radius
+                            && Math.abs(chunk.z - target.key.centerChunkZ()) <= radius);
             if (!retained) {
-                PacketDistributor.sendToPlayer(old.player(), new PortalChunkUnloadPayload(
-                        old.dimension().location().toString(), chunk.x, chunk.z, 0));
+                PacketDistributor.sendToPlayer(player, new PortalChunkUnloadPayload(
+                        old.key.dimension().location().toString(), chunk.x, chunk.z, 0));
             }
         }
     }
 
-    /** 玩家站在某一侧门口时，把另一侧门所在区块登记为需求。 */
+    /** 站在某一侧门口时登记对侧物理视区需求。 */
     private static void collectSide(MinecraftServer server, PortalLink link, boolean sideA,
-                                    PortalFrameProvider frames, Map<Key, Target> desired) {
+                                    PortalFrameProvider frames, Map<RegionKey, Demand> desired) {
         PortalEndpoint near = sideA ? link.a() : link.b();
         PortalEndpoint far = sideA ? link.b() : link.a();
         ResourceKey<Level> nearDim = sideA ? link.dimA() : link.dimB();
@@ -302,23 +317,25 @@ public final class PortalViewStreamer {
                     exitChunk.x, exitChunk.z, crossDimension)) {
                 continue;
             }
+            if (!AeroPortalsNetwork.accepts(player, PortalChunkPayload.TYPE)) continue;
             if (crossDimension) {
-                sendDimensionStateIfDue(server, player, link, farLevel);
+                sendDimensionStateIfDue(server, player, farLevel);
             }
-            desired.put(new Key(player.getUUID(), link.id()),
-                    new Target(player, farDim, exitChunk.x, exitChunk.z, true, crossDimension));
+            RegionKey regionKey = new RegionKey(player.getUUID(), farDim, exitChunk.x, exitChunk.z);
+            Demand demand = desired.computeIfAbsent(regionKey, k -> new Demand(player, crossDimension));
+            demand.linkIds.add(link.id());
         }
     }
 
-    private static void sendDimensionStateIfDue(MinecraftServer server, ServerPlayer player, PortalLink link,
-                                                ServerLevel target) {
-        Key key = new Key(player.getUUID(), link.id());
+    private static void sendDimensionStateIfDue(MinecraftServer server, ServerPlayer player, ServerLevel target) {
+        StateKey key = new StateKey(player.getUUID(), target.dimension());
         long gameTime = target.getGameTime();
         StateStamp previous = LAST_STATE_SENT.get(key);
         if (previous != null && previous.dimension().equals(target.dimension())
                 && gameTime - previous.gameTime() < 20L) {
             return;
         }
+        if (!AeroPortalsNetwork.accepts(player, PortalDimensionStatePayload.TYPE)) return;
         var dimensionType = target.dimensionType();
         String dimensionTypeId = target.dimensionTypeRegistration().unwrapKey()
                 .map(typeKey -> typeKey.location().toString()).orElse("");
@@ -339,15 +356,7 @@ public final class PortalViewStreamer {
         LAST_STATE_SENT.put(key, new StateStamp(target.dimension(), gameTime));
     }
 
-    /**
-     * 按「距出口门心由近及远」排出要推送的区块（纯函数，可单测）。
-     *
-     * <p>门口核心视野必须先到：如果按行优先推送，半径 4 的 81 个区块要十几 tick 才发完，
-     * 这段时间里玩家看到的就是"只有门口一小块 + 大片虚空"。按距离排序后，前几 tick
-     * 到达的正好是视野中心那一圈。
-     *
-     * <p>距离相同（同一圈）时保持行优先的插入顺序，结果确定、可回归。
-     */
+    /** 按「距中心由近及远」排出要推送的区块（纯函数，可单测）。 */
     static List<ChunkPos> orderedChunks(int centerX, int centerZ, int radius) {
         List<ChunkPos> chunks = new ArrayList<>();
         int r = Math.max(0, radius);
@@ -362,74 +371,79 @@ public final class PortalViewStreamer {
     }
 
     private static void drain(MinecraftServer server) {
-        // 轮转出队：每 tick 从队头取一个、发一块、再放回队尾，每人另有 {@link #CHUNKS_PER_TICK} 的额度。
-        // 两个上限缺一不可：只按全局先进先出会让后入队的人饿死；只按"队列长度"轮转则单人时每 tick
-        // 只能发一块（81 个区块要 4 秒才铺满，实机表现就是"先只看到门口，其它地方慢慢长出来"）。
+        if (QUEUE.isEmpty()) {
+            return;
+        }
         int budget = GLOBAL_CHUNKS_PER_TICK;
-        Map<UUID, Integer> perPlayer = new HashMap<>();
+        Map<UUID, Integer> perPlayer = null;
         int guard = GLOBAL_CHUNKS_PER_TICK + QUEUE.size() * CHUNKS_PER_TICK;
         while (budget > 0 && !QUEUE.isEmpty() && guard-- > 0) {
-            Pending pending = QUEUE.poll();
-            ServerPlayer player = pending.player();
-            if (player == null || player.isRemoved() || player.connection == null
-                    || !SENT.containsKey(pending.key())) {
+            Pending pending = QUEUE.pollFirst();
+            SentRegion region = pending.region();
+            if (SENT.get(region.key) != region) {
                 continue;
             }
-            int used = perPlayer.getOrDefault(player.getUUID(), 0);
+            ServerPlayer player = region.player;
+            if (player == null || player.isRemoved() || player.connection == null
+                    || !AeroPortalsNetwork.accepts(player, PortalChunkPayload.TYPE)) {
+                continue;
+            }
+            if (perPlayer == null) {
+                perPlayer = new HashMap<>();
+            }
+            UUID playerId = player.getUUID();
+            int used = perPlayer.getOrDefault(playerId, 0);
             if (used >= CHUNKS_PER_TICK) {
-                // 这个玩家本 tick 的额度用完了，放回队尾让其他人先发。
                 QUEUE.addLast(pending);
                 continue;
             }
-            perPlayer.put(player.getUUID(), used + 1);
-            ServerLevel level = server.getLevel(pending.dimension());
+            ServerLevel level = server.getLevel(region.key.dimension());
             if (level == null) {
                 continue;
             }
-            if (!pending.remaining().isEmpty()) {
-                ChunkPos pos = pending.remaining().remove(0);
-                ChunkAccess chunk = level.getChunk(pos.x, pos.z, ChunkStatus.FULL, true);
-                if (chunk != null) {
-                    CompoundTag tag = net.minecraft.world.level.chunk.storage.ChunkSerializer.write(level, chunk);
-                    PacketDistributor.sendToPlayer(player, new PortalChunkPayload(
-                            pending.dimension().location().toString(), pos.x, pos.z, tag));
-                }
-                budget--;
-                if (!pending.remaining().isEmpty()) {
-                    QUEUE.addLast(pending);
-                } else {
-                    if (!pending.crossDimension()) {
-                        sendTerrain(player, level, pending);
-                    }
-                }
+            ChunkPos pos = pending.remaining().pollFirst();
+            if (pos == null) {
                 continue;
             }
+            perPlayer.put(playerId, used + 1);
+            long chunkKey = chunkKey(pos.x, pos.z);
+
+            // 外部直发（handleSubscribe 等）已发过当前 revision 且未被本地卸载时，跳过同版本重复序列化。
+            boolean skippedAsAlreadySent = false;
+            if (ExternalMarks.contains(playerId, region.key.dimension(), chunkKey)) {
+                ChunkAccess resident = level.getChunkSource().getChunkNow(pos.x, pos.z);
+                long currentRevision = resident == null ? Long.MIN_VALUE
+                        : RemoteChunkSnapshotWriter.blockRevisionOf(resident);
+                if (resident != null && ExternalMarks.consumeIfMatches(
+                        playerId, region.key.dimension(), chunkKey, currentRevision)) {
+                    skippedAsAlreadySent = true;
+                } else {
+                    // revision 已变化（真实方块修改）或标记失效：清掉旧标记走正常重发
+                    ExternalMarks.removeOne(playerId, region.key.dimension(), chunkKey);
+                }
+            }
+            if (!skippedAsAlreadySent) {
+                ChunkAccess chunk = level.getChunk(pos.x, pos.z, ChunkStatus.FULL, true);
+                if (chunk != null) {
+                    CompoundTag tag = RemoteChunkSnapshotWriter.writeCached(level, chunk);
+                    PacketDistributor.sendToPlayer(player, new PortalChunkPayload(
+                            region.key.dimension().location().toString(), pos.x, pos.z, tag));
+                }
+            }
             budget--;
+            if (!pending.remaining().isEmpty()) {
+                QUEUE.addLast(pending);
+            } else if (!region.crossDimension) {
+                sendTerrain(player, level, region.key.centerChunkX(), region.key.centerChunkZ());
+            }
         }
     }
 
     /**
-     * 把一片区块**整块**重发给某个玩家（含光照层）。
-     *
-     * <p><b>为什么需要这条路：</b>增量通道（{@code RemoteBlockUpdatePayload}）只带
-     * {@code blockStateId}，客户端的 {@code RemoteChunkData#withBlockState} 也从不触碰
-     * {@code skyLight}/{@code blockLight} 数组。于是「隔门放一支火把」会出现
-     * 「火把本体亮（{@code LevelRenderer} 会把亮度提升到 {@code getLightEmission}）、
-     * 周围地面仍旧黑」——几何变了、亮度停在快照时刻。
-     *
-     * <p>修法刻意选**整块重发**而不是新增光照增量包：
-     * ① 零新协议、零客户端改动（{@code RemoteChunkData.decode} 本来就读 SkyLight/BlockLight，
-     *    而 {@code RemoteChunkStorage.put} 会造新实例，{@code RemoteMeshCache} 按身份失效自动重烘焙）；
-     * ② 手工放置/破坏光源是低频操作，一个区块几十 KB 可接受；
-     * ③ 光照引擎的收敛是**异步**的（{@code checkBlock} 只入队，实际计算在 light mailbox 上），
-     *    增量包还得自己算「受影响区段 + 邻域」，反而更容易错。
-     *
-     * <p><b>硬约束：</b>绝不能在服务端调 {@code runLightUpdates()}——
-     * {@code ThreadedLevelLightEngine#runLightUpdates} 直接抛 {@code UnsupportedOperationException}。
-     * 这里只是「读当前状态并序列化」，光照由引擎自己在后续 tick 收敛；调用方延迟 2 tick 再发即可。
+     * 把一片区块重发给某个玩家（含光照层），走精简快照编码器避免重序列化实体与方块实体 NBT。
      */
     public static void resendChunk(ServerPlayer player, ServerLevel level, ChunkPos pos) {
-        if (player == null || level == null || pos == null) {
+        if (level == null || pos == null || !AeroPortalsNetwork.accepts(player, PortalChunkPayload.TYPE)) {
             return;
         }
         try {
@@ -437,20 +451,20 @@ public final class PortalViewStreamer {
             if (chunk == null) {
                 return;
             }
-            CompoundTag tag = net.minecraft.world.level.chunk.storage.ChunkSerializer.write(level, chunk);
+            CompoundTag tag = RemoteChunkSnapshotWriter.writeCached(level, chunk);
             PacketDistributor.sendToPlayer(player, new PortalChunkPayload(
                     level.dimension().location().toString(), pos.x, pos.z, tag));
         } catch (RuntimeException broken) {
-            // 单块重发失败不该冒回服务端 tick：光照刷新是增强项，丢了只是那一格亮度晚一点。
             AeroPortals.LOGGER.debug("{} cross-portal chunk resend failed at {} {}: {}",
                     AeroPortals.MODID, level.dimension().location(), pos, broken.toString());
         }
     }
 
-    private static void sendTerrain(ServerPlayer player, ServerLevel level, Pending pending) {
+    private static void sendTerrain(ServerPlayer player, ServerLevel level, int centerChunkX, int centerChunkZ) {
+        if (!AeroPortalsNetwork.accepts(player, PortalTerrainPayload.TYPE)) return;
         int size = 16;
-        int baseX = (pending.centerChunkX() << 4) + 8 - size / 2;
-        int baseZ = (pending.centerChunkZ() << 4) + 8 - size / 2;
+        int baseX = (centerChunkX << 4) + 8 - size / 2;
+        int baseZ = (centerChunkZ << 4) + 8 - size / 2;
         int baseY = player.getBlockY();
         byte[] heights = new byte[size * size];
         for (int i = 0; i < size; i++) {
@@ -461,17 +475,49 @@ public final class PortalViewStreamer {
             }
         }
         PacketDistributor.sendToPlayer(player, new PortalTerrainPayload(
-                pending.dimension().location().toString(), baseX, baseY, baseZ, size, heights));
+                level.dimension().location().toString(), baseX, baseY, baseZ, size, heights));
         AeroPortals.LOGGER.debug("streamed remote chunks around {} to {}",
-                new ChunkPos(pending.centerChunkX(), pending.centerChunkZ()), player.getGameProfile().getName());
+                new ChunkPos(centerChunkX, centerChunkZ), player.getGameProfile().getName());
     }
 
-    /** 服务端停止时清空排队与记录（票据由 {@link PortalChunkWarmer} 负责释放）。 */
-    /** The client discarded its entire view when leaving a level. Even identical exits need fresh snapshots. */
+    /**
+     * 声明玩家刚通过外部路径（如 {@code handleSubscribe}）收到了这些区块当前版本快照。
+     * 只按玩家 UUID 记录，不持有额外 {@code ServerPlayer} 强引用；真实方块 revision 变化后照常重发。
+     */
+    public static void markExternallySent(net.minecraft.server.level.ServerPlayer player,
+            net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension,
+            java.util.Collection<net.minecraft.world.level.ChunkPos> sentPositions) {
+        if (player == null || dimension == null || sentPositions == null || sentPositions.isEmpty()) {
+            return;
+        }
+        MinecraftServer server = player.getServer();
+        if (server == null) {
+            return;
+        }
+        ServerLevel level = server.getLevel(dimension);
+        if (level == null) {
+            return;
+        }
+        for (ChunkPos pos : sentPositions) {
+            if (pos == null) continue;
+            ChunkAccess chunk = level.getChunkSource().getChunkNow(pos.x, pos.z);
+            if (chunk == null) continue;
+            long revision = RemoteChunkSnapshotWriter.blockRevisionOf(chunk);
+            ExternalMarks.record(player.getUUID(), dimension, chunkKey(pos.x, pos.z), revision);
+        }
+    }
+
+    /** 客户端离开世界/断线时丢弃该玩家的流式追踪（客户端同时自行清空远端缓存，故不发卸载包）。 */
     public static void forget(ServerPlayer player) {
-        SENT.keySet().removeIf(key -> player.getUUID().equals(key.player()));
-        QUEUE.removeIf(pending -> pending.player() == player);
-        LAST_STATE_SENT.keySet().removeIf(key -> player.getUUID().equals(key.player()));
+        if (player == null) {
+            return;
+        }
+        UUID playerId = player.getUUID();
+        SENT.entrySet().removeIf(entry -> entry.getKey().playerId().equals(playerId));
+        QUEUE.removeIf(pending -> pending.region().key.playerId().equals(playerId));
+        LAST_STATE_SENT.keySet().removeIf(key -> key.playerId().equals(playerId));
+        ExternalMarks.forget(playerId);
+        rebuildSubscribedIndex();
         PlotStreamer.forget(player);
         RemoteEntityStreamer.forget(player);
     }
@@ -481,46 +527,135 @@ public final class PortalViewStreamer {
         SENT.clear();
         QUEUE.clear();
         LAST_STATE_SENT.clear();
+        SUBSCRIBED_CHUNKS.clear();
+        ExternalMarks.clear();
+        RemoteChunkSnapshotWriter.clearCache();
     }
 
-    /** 诊断/测试：当前有多少个「已推送」的区域。 */
+    /** 诊断/测试：当前有多少个活跃物理视区目标。 */
     public static int trackedRegions() {
         return SENT.size();
     }
 
     /**
-     * 一条「玩家 × 门」的远端视区订阅快照：谁、正在看哪个维度、以哪个区块为中心、半径多大。
-     *
-     * <p><b>为什么把 {@link ServerPlayer} 也带出来：</b>{@link RemoteViewBlockWatcher} 要用
-     * {@code PacketDistributor.sendToPlayer} 发包；按 UUID 回查 {@code PlayerList} 会丢掉
-     * GameTest 夹具里的玩家（他们只挂在 level 上，不在 PlayerList 中），理由与 {@link Target} 相同。
+     * 当前所有订阅的快照（供方块/实体监听判断发包对象）。
+     * 组件与 record 签名保持不变；物理视区去重后每个玩家同一区域只返回一条订阅。
      */
+    public static List<Subscription> subscriptions() {
+        List<Subscription> out = new ArrayList<>(SENT.size());
+        for (SentRegion region : SENT.values()) {
+            ServerPlayer player = region.player;
+            if (player == null || player.isRemoved() || player.connection == null) {
+                continue;
+            }
+            UUID linkId = region.primaryLinkId != null
+                    ? region.primaryLinkId : region.contributingLinkIds.iterator().next();
+            out.add(new Subscription(region.key.playerId(), linkId, region.key.dimension(),
+                    region.key.centerChunkX(), region.key.centerChunkZ(), STREAM_RADIUS_CHUNKS, player));
+        }
+        return List.copyOf(out);
+    }
+
+    /** 供方块变更监听器在入表前 O(1) 判断区块是否落在任何订阅的推送范围内（仅服务端主线程调用）。 */
+    static boolean isSubscribedChunk(ResourceKey<Level> dimension, int chunkX, int chunkZ) {
+        LongOpenHashSet set = SUBSCRIBED_CHUNKS.get(dimension);
+        long key = chunkKey(chunkX, chunkZ);
+        if (set != null && set.contains(key)) {
+            return true;
+        }
+        if (set == null && SENT.isEmpty()) {
+            return false;
+        }
+        // 兜底扫描（SENT 刚被外部/测试路径修改而索引尚未重建时）
+        for (SentRegion region : SENT.values()) {
+            if (region.key.dimension().equals(dimension)
+                    && Math.abs(region.key.centerChunkX() - chunkX) <= STREAM_RADIUS_CHUNKS
+                    && Math.abs(region.key.centerChunkZ() - chunkZ) <= STREAM_RADIUS_CHUNKS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void rebuildSubscribedIndex() {
+        SUBSCRIBED_CHUNKS.clear();
+        int radius = STREAM_RADIUS_CHUNKS;
+        for (SentRegion region : SENT.values()) {
+            LongOpenHashSet set = SUBSCRIBED_CHUNKS.computeIfAbsent(
+                    region.key.dimension(), ignored -> new LongOpenHashSet(256));
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    set.add(chunkKey(region.key.centerChunkX() + dx, region.key.centerChunkZ() + dz));
+                }
+            }
+        }
+    }
+
+    private static long chunkKey(int chunkX, int chunkZ) {
+        return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
+    }
+
     public record Subscription(UUID playerId, UUID linkId, ResourceKey<Level> dimension,
                                int centerChunkX, int centerChunkZ, int radiusChunks, ServerPlayer player) {
     }
 
     /**
-     * 当前所有订阅的快照（供方块变更监听判断"这个方块该发给谁"）。
-     *
-     * <p>过滤掉已失效的玩家：{@code isRemoved()} 或断线的记录还留在 {@link #SENT} 里时发包会抛异常，
-     * 而它们的清理要等到下一 tick 的差分——中间这一 tick 正好是方块更新可能命中的窗口。
-     *
-     * <p>返回新的不可变列表而不是暴露 {@link #SENT}：调用方每 tick 都会读它，
-     * 不应该拿到可写的内部集合；订阅数是几十条量级，拷贝代价可忽略。
-     *
-     * <p>只能在服务端主线程调用（{@link #SENT} 是普通 {@link HashMap}）。
+     * 外部直发区块的版本标记纯逻辑（包级静态内部类，供纯无头 JUnit 直接验证去重与失效语义）。
+     * 键只含 UUID 与维度/区块值对象，不含任何 {@code ServerPlayer} 引用。
      */
-    public static List<Subscription> subscriptions() {
-        List<Subscription> out = new ArrayList<>(SENT.size());
-        for (Map.Entry<Key, Target> entry : SENT.entrySet()) {
-            Target target = entry.getValue();
-            ServerPlayer player = target.player();
-            if (player == null || player.isRemoved() || player.connection == null) {
-                continue;
-            }
-            out.add(new Subscription(entry.getKey().player(), entry.getKey().link(), target.dimension(),
-                    target.centerChunkX(), target.centerChunkZ(), STREAM_RADIUS_CHUNKS, player));
+    static final class ExternalMarks {
+        private static final int MAX_MARKS = 16384;
+
+        private record MarkKey(UUID playerId, ResourceKey<Level> dimension, long chunkKey) {
         }
-        return List.copyOf(out);
+
+        private static final Map<MarkKey, Long> MARKS = new LinkedHashMap<>(256, 0.75F, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<MarkKey, Long> eldest) {
+                return size() > MAX_MARKS;
+            }
+        };
+
+        private ExternalMarks() {
+        }
+
+        static void record(UUID playerId, ResourceKey<Level> dimension, long chunkKey, long revision) {
+            MARKS.put(new MarkKey(playerId, dimension, chunkKey), revision);
+        }
+
+        static boolean contains(UUID playerId, ResourceKey<Level> dimension, long chunkKey) {
+            return MARKS.containsKey(new MarkKey(playerId, dimension, chunkKey));
+        }
+
+        /**
+         * 仅当标记版本与当前版本一致时消费标记并返回 true（可以安全跳过重复快照）；
+         * 版本不一致（区块已发生真实修改）时移除陈旧标记并返回 false（必须重发）。
+         */
+        static boolean consumeIfMatches(UUID playerId, ResourceKey<Level> dimension, long chunkKey,
+                                        long currentRevision) {
+            MarkKey key = new MarkKey(playerId, dimension, chunkKey);
+            Long marked = MARKS.remove(key);
+            return marked != null && marked.longValue() == currentRevision;
+        }
+
+        static void removeOne(UUID playerId, ResourceKey<Level> dimension, long chunkKey) {
+            MARKS.remove(new MarkKey(playerId, dimension, chunkKey));
+        }
+
+        static void removeDimension(UUID playerId, ResourceKey<Level> dimension) {
+            MARKS.keySet().removeIf(key -> key.playerId().equals(playerId) && key.dimension().equals(dimension));
+        }
+
+        static void forget(UUID playerId) {
+            MARKS.keySet().removeIf(key -> key.playerId().equals(playerId));
+        }
+
+        static void clear() {
+            MARKS.clear();
+        }
+
+        static int size() {
+            return MARKS.size();
+        }
     }
 }

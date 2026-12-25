@@ -8,8 +8,10 @@ import com.simibubi.create.content.fluids.pump.PumpBlock;
 import com.simibubi.create.content.fluids.pump.PumpBlockEntity;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.neoforged.neoforge.capabilities.Capabilities;
@@ -32,16 +34,79 @@ final class PortalFluidHandler implements IFluidHandler {
             return true;
         }
     }
-    private record Target(IFluidHandler handler, Step route) {}
+
+    /**
+     * 目标句柄缓存的是拓扑路由与定位信息，而不是永久绑定旧 BlockEntity：
+     * 每次真正读写字段前经 {@link #resolve()} 重新向当前世界解析活的目标 handler，
+     * 避免同 tick 内拆罐/改管后写入已移除 BlockEntity 的旧 capability 实例。
+     */
+    private record Target(Face face, int mode, PipeLinks.Adapter adapter, Step route) {
+        IFluidHandler resolve() {
+            return switch (mode) {
+                case 0 -> {
+                    // 跨门直连的 FLUID 对端：先确认 portal peer 关系仍然有效，再经对端 adapter 现取当前 capability
+                    var peer = PipeLinks.peer(face);
+                    yield peer != null ? adapter.fluid(face) : null;
+                }
+                case 1 -> face.level().getCapability(Capabilities.FluidHandler.BLOCK, face.pos(), face.side());
+                default -> {
+                    // 远端开口 outlet：重新确认承载管道方块仍在同一格且仍为 Outlet
+                    BlockEntity tile = face.tile();
+                    var pipe = CreatePipes.pipe(tile);
+                    if (pipe != null && pipe.getConnection(face.side()) instanceof CreatePipes.Outlet outlet) {
+                        yield outlet.aeroportal$openOutlet();
+                    }
+                    yield null;
+                }
+            };
+        }
+    }
+
+    private record CacheKey(Face origin, boolean filling) {}
+
+    /** 同一 server tick 内共享的拓扑搜索结果（供本 tick 内新建的 handler 实例复用），跨 tick 即清空重算。 */
+    private static final Map<CacheKey, List<Target>> TICK_TARGETS = new HashMap<>();
+    private static long tickTargetsTick = Long.MIN_VALUE;
+
     private final Face origin;
+    private long instanceTick = Long.MIN_VALUE;
+    private List<Target> instanceFill = List.of();
+    private List<Target> instanceDrain = List.of();
+
     PortalFluidHandler(Face origin) { this.origin = origin; }
 
     private List<Target> targets(boolean filling) {
+        var server = origin.level().getServer();
+        if (server == null || !server.isSameThread()) {
+            return computeTargets(filling);
+        }
+        long now = server.getTickCount();
+        if (now == instanceTick) {
+            return filling ? instanceFill : instanceDrain;
+        }
+        if (tickTargetsTick != now) {
+            TICK_TARGETS.clear();
+            tickTargetsTick = now;
+        }
+        CacheKey key = new CacheKey(origin, filling);
+        List<Target> cached = TICK_TARGETS.get(key);
+        if (cached == null) {
+            cached = List.copyOf(computeTargets(filling));
+            TICK_TARGETS.put(key, cached);
+        }
+        instanceTick = now;
+        if (filling) instanceFill = cached;
+        else instanceDrain = cached;
+        return cached;
+    }
+
+    private List<Target> computeTargets(boolean filling) {
         var first = PipeLinks.peer(origin);
         if (first == null) return List.of();
         if (first.kind() == Kind.FLUID) {
             var handler = first.adapter().fluid(first.face());
-            return handler == null ? List.of() : List.of(new Target(handler, new Step(first.face(), 0, null)));
+            return handler == null ? List.of()
+                    : List.of(new Target(first.face(), 0, first.adapter(), new Step(first.face(), 0, null)));
         }
         if (first.kind() != Kind.CREATE) return List.of();
         int range = FluidPropagator.getPumpRange();
@@ -67,7 +132,9 @@ final class PortalFluidHandler implements IFluidHandler {
                 var remote = PipeLinks.peer(exit);
                 if (remote != null && remote.kind() == Kind.FLUID) {
                     var handler = remote.adapter().fluid(remote.face());
-                    if (handler != null && !seen.contains(remote.tile())) result.add(new Target(handler, route));
+                    if (handler != null && !seen.contains(remote.tile())) {
+                        result.add(new Target(remote.face(), 0, remote.adapter(), route));
+                    }
                     continue;
                 }
                 if (remote == null && PipeLinks.reserved(face.level(), face.pos(), side)) continue;
@@ -78,7 +145,7 @@ final class PortalFluidHandler implements IFluidHandler {
                     if (remote == null && face.level().hasChunkAt(next.pos())
                             && pipe.getConnection(side) instanceof CreatePipes.Outlet outlet) {
                         var handler = outlet.aeroportal$openOutlet();
-                        if (handler != null) result.add(new Target(handler, route));
+                        if (handler != null) result.add(new Target(exit, 2, null, route));
                     }
                     continue;
                 }
@@ -87,7 +154,7 @@ final class PortalFluidHandler implements IFluidHandler {
                     if (step.distance() < range) queue.addLast(new Step(next, step.distance() + 1, step));
                 } else {
                     var handler = next.level().getCapability(Capabilities.FluidHandler.BLOCK, next.pos(), next.side());
-                    if (handler != null) result.add(new Target(handler, route));
+                    if (handler != null) result.add(new Target(next, 1, null, route));
                 }
             }
         }
@@ -96,15 +163,20 @@ final class PortalFluidHandler implements IFluidHandler {
 
     @Override public int getTanks() {
         int count = 0;
-        for (var t : targets(false)) count += t.handler.getTanks();
+        for (var t : targets(false)) {
+            IFluidHandler h = t.resolve();
+            if (h != null) count += h.getTanks();
+        }
         return count;
     }
 
     @Override public FluidStack getFluidInTank(int tank) {
         for (var t : targets(false)) {
-            int count = t.handler.getTanks();
+            IFluidHandler h = t.resolve();
+            if (h == null) continue;
+            int count = h.getTanks();
             if (tank < count) {
-                var fluid = t.handler.getFluidInTank(tank);
+                var fluid = h.getFluidInTank(tank);
                 return t.route.allows(fluid, false) ? fluid : FluidStack.EMPTY;
             }
             tank -= count;
@@ -114,8 +186,10 @@ final class PortalFluidHandler implements IFluidHandler {
 
     @Override public int getTankCapacity(int tank) {
         for (var t : targets(true)) {
-            int count = t.handler.getTanks();
-            if (tank < count) return t.handler.getTankCapacity(tank);
+            IFluidHandler h = t.resolve();
+            if (h == null) continue;
+            int count = h.getTanks();
+            if (tank < count) return h.getTankCapacity(tank);
             tank -= count;
         }
         return 0;
@@ -123,8 +197,10 @@ final class PortalFluidHandler implements IFluidHandler {
 
     @Override public boolean isFluidValid(int tank, FluidStack stack) {
         for (var t : targets(true)) {
-            int count = t.handler.getTanks();
-            if (tank < count) return t.route.allows(stack, true) && t.handler.isFluidValid(tank, stack);
+            IFluidHandler h = t.resolve();
+            if (h == null) continue;
+            int count = h.getTanks();
+            if (tank < count) return t.route.allows(stack, true) && h.isFluidValid(tank, stack);
             tank -= count;
         }
         return false;
@@ -134,7 +210,9 @@ final class PortalFluidHandler implements IFluidHandler {
         if (resource.isEmpty()) return 0;
         for (var t : targets(true)) {
             if (!t.route.allows(resource, true)) continue;
-            int accepted = t.handler.fill(resource.copy(), action);
+            IFluidHandler h = t.resolve();
+            if (h == null) continue;
+            int accepted = h.fill(resource.copy(), action);
             if (accepted > 0) return accepted;
         }
         return 0;
@@ -144,7 +222,9 @@ final class PortalFluidHandler implements IFluidHandler {
         if (resource.isEmpty()) return FluidStack.EMPTY;
         for (var t : targets(false)) {
             if (!t.route.allows(resource, false)) continue;
-            var drained = t.handler.drain(resource.copy(), action);
+            IFluidHandler h = t.resolve();
+            if (h == null) continue;
+            var drained = h.drain(resource.copy(), action);
             if (!drained.isEmpty()) return drained;
         }
         return FluidStack.EMPTY;
@@ -153,9 +233,15 @@ final class PortalFluidHandler implements IFluidHandler {
     @Override public FluidStack drain(int max, FluidAction action) {
         if (max <= 0) return FluidStack.EMPTY;
         for (var t : targets(false)) {
-            var fluid = t.handler.drain(max, FluidAction.SIMULATE);
+            IFluidHandler h = t.resolve();
+            if (h == null) continue;
+            var fluid = h.drain(max, FluidAction.SIMULATE);
             if (!fluid.isEmpty() && t.route.allows(fluid, false)) {
-                return action.simulate() ? fluid : t.handler.drain(fluid, action);
+                if (!action.simulate()) {
+                    h = t.resolve();
+                    if (h == null) return FluidStack.EMPTY;
+                }
+                return action.simulate() ? fluid : h.drain(fluid, action);
             }
         }
         return FluidStack.EMPTY;

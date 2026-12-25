@@ -137,7 +137,7 @@ public final class AnchorInput {
         Minecraft mc = Minecraft.getInstance();
         if (hand() == null || mc.level == null || mc.getConnection() == null) return;
         selectSlot(mc);
-        if (!mc.getConnection().hasChannel(AnchorRequest.TYPE)) {
+        if (!mc.getConnection().hasChannel(AnchorRequest.TYPE) || !mc.getConnection().hasChannel(AnchorRequest.Reply.TYPE)) {
             warn(Issue.UNSUPPORTED);
             return;
         }

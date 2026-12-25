@@ -111,6 +111,7 @@ public final class PortalRenderContext {
     public static void push(PortalGeometry source, PortalGeometry destination, Vec3 virtualCameraPos,
                             Frustum standardFrustum, Matrix4f standardProjection,
                             PortalScreenBounds.Bounds scissorBounds, boolean sameDimension) {
+        invalidateLocalPlayerDecisionCache();
         STACK.push(new Layer(source, destination, virtualCameraPos, standardFrustum,
                 standardProjection == null ? null : new Matrix4f(standardProjection), scissorBounds,
                 new AtomicBoolean(false), sameDimension));
@@ -134,13 +135,19 @@ public final class PortalRenderContext {
         return layer == null ? null : layer.virtualCameraPos();
     }
 
-    /** 当前离屏通道的标准对称投影矩阵（嵌套通道复用，避免把斜裁剪投影再传进视锥构造）。 */
+    /**
+     * 当前离屏通道的标准对称投影矩阵（嵌套通道复用，避免把斜裁剪投影再传进视锥构造）。
+     *
+     * <p>{@code push} 时已经做过一次防御性 {@link Matrix4f} 拷贝存入 {@link Layer}，栈内实例只读；
+     * 这里直接返回该只读引用，避免每次调用（含三元式判空后的二次调用）重复分配矩阵。
+     */
     public static Matrix4f standardProjection() {
         Layer layer = current();
-        return layer == null || layer.standardProjection() == null ? null : new Matrix4f(layer.standardProjection());
+        return layer == null ? null : layer.standardProjection();
     }
 
     public static void pop() {
+        invalidateLocalPlayerDecisionCache();
         if (!STACK.isEmpty()) {
             STACK.pop();
         }
@@ -148,6 +155,7 @@ public final class PortalRenderContext {
 
     /** 清空残留栈帧（仅异常兜底）。 */
     public static void clear() {
+        invalidateLocalPlayerDecisionCache();
         STACK.clear();
     }
 
@@ -189,13 +197,60 @@ public final class PortalRenderContext {
         return shouldRenderEntityWithEpsilon(destination, entityBox, entityPos, LOCAL_PLAYER_BACKSIDE_CULL_EPSILON);
     }
 
-    private static boolean shouldRenderEntityWithEpsilon(PortalGeometry destination,
-                                                         AABB entityBox,
-                                                         Vec3 entityPos,
-                                                         double epsilon) {
+    /**
+     * 距阈值 {@code -epsilon} 的精确回退带：支撑点公式与旧 8 角循环数学上严格等价，
+     * 带外两者的差值远小于本带宽（最坏浮点舍入差 ~1e-7 量级，即便坐标到 ±3e7 也远小于 1e-4）；
+     * 落入窄带的极少数情况直接走原始 8 角公式，保证保留/剔除布尔判定 100% 与旧实现一致。
+     */
+    private static final double PLANE_BOUNDARY_SLAB = 1.0e-4;
+
+    static boolean shouldRenderEntityWithEpsilon(PortalGeometry destination,
+                                                 AABB entityBox,
+                                                 Vec3 entityPos,
+                                                 double epsilon) {
         if (destination == null) {
             return true;
         }
+        // 法向只求一次（旧实现 8 个角每角重算一次 normal()/cross/sqrt），单点距离与 signedDistance 同源。
+        Vector3d normal = destination.normal();
+        Vector3d origin = destination.origin();
+        double bound = -epsilon;
+        if (entityBox != null) {
+            // 线性函数在 AABB 上的最大值必在支撑角 (n.x>=0?maxX:minX, ...) 取得。
+            double px = normal.x >= 0.0 ? entityBox.maxX : entityBox.minX;
+            double py = normal.y >= 0.0 ? entityBox.maxY : entityBox.minY;
+            double pz = normal.z >= 0.0 ? entityBox.maxZ : entityBox.minZ;
+            double maxSigned = signedDistanceScalars(px, py, pz, origin, normal);
+            if (Math.abs(maxSigned - bound) <= PLANE_BOUNDARY_SLAB) {
+                return referenceShouldRenderEntityWithEpsilon(destination, entityBox, entityPos, epsilon);
+            }
+            if (maxSigned >= bound) {
+                return true;
+            }
+        }
+        if (entityPos != null) {
+            double posDistance = signedDistanceScalars(entityPos.x, entityPos.y, entityPos.z, origin, normal);
+            if (Math.abs(posDistance - bound) <= PLANE_BOUNDARY_SLAB) {
+                return referenceShouldRenderEntityWithEpsilon(destination, entityBox, entityPos, epsilon);
+            }
+            return posDistance >= bound;
+        }
+        return false;
+    }
+
+    /** 与 {@code new Vector3d(x,y,z).sub(origin).dot(normal)} 完全相同的 JOML dot 求值顺序（JOML 1.10 用两次 fma）。 */
+    private static double signedDistanceScalars(double x, double y, double z, Vector3d origin, Vector3d normal) {
+        double dx = x - origin.x;
+        double dy = y - origin.y;
+        double dz = z - origin.z;
+        return org.joml.Math.fma(dx, normal.x, org.joml.Math.fma(dy, normal.y, dz * normal.z));
+    }
+
+    /** 基线原版 8 角判定公式原样保留，供极窄边界带回退与单测对拍共用。 */
+    private static boolean referenceShouldRenderEntityWithEpsilon(PortalGeometry destination,
+                                                                  AABB entityBox,
+                                                                  Vec3 entityPos,
+                                                                  double epsilon) {
         if (entityBox != null) {
             double maxSigned = Double.NEGATIVE_INFINITY;
             for (int ix = 0; ix <= 1; ix++) {
@@ -316,6 +371,38 @@ public final class PortalRenderContext {
         return new LocalPlayerDecision(
                 shouldRender, defaultOk, normallyOk, inSource, inDest, frustumOk,
                 virtCamDist, srcSigned, dstSigned);
+    }
+
+    /** 仅在当前 {@link Layer} 内有效的 LocalPlayer 判定缓存（渲染线程专用；push/pop/clear 时失效）。 */
+    private static Layer cachedLocalPlayerLayer;
+    private static Entity cachedLocalPlayerEntity;
+    private static LocalPlayerDecision cachedLocalPlayerDecision;
+
+    private static void invalidateLocalPlayerDecisionCache() {
+        cachedLocalPlayerLayer = null;
+        cachedLocalPlayerEntity = null;
+        cachedLocalPlayerDecision = null;
+    }
+
+    /**
+     * 带当前层缓存的 {@link #evaluateCurrentLocalPlayer(Entity)}：
+     * 供同一离屏 pass 内 {@code EntityRenderDispatcher#shouldRender} 与层末补画共用一次计算，
+     * 避免同一层重复做两次半空间与视锥判定并分配两份 {@link LocalPlayerDecision}。
+     * 仅对当前栈顶 LocalPlayer 走缓存；其它实体或未进入离屏通道时直接委托原方法（返回 null 语义不变）。
+     */
+    public static LocalPlayerDecision evaluateCurrentLocalPlayerCached(Entity entity) {
+        Layer layer = current();
+        Minecraft minecraft = Minecraft.getInstance();
+        if (layer == null || entity == null || entity != minecraft.player) {
+            return evaluateCurrentLocalPlayer(entity);
+        }
+        if (cachedLocalPlayerLayer != layer || cachedLocalPlayerEntity != entity) {
+            LocalPlayerDecision decision = evaluateCurrentLocalPlayer(entity);
+            cachedLocalPlayerDecision = decision;
+            cachedLocalPlayerEntity = entity;
+            cachedLocalPlayerLayer = layer;
+        }
+        return cachedLocalPlayerDecision;
     }
 
     /** 评估当前离屏通道栈顶下的本地玩家过滤判定（运行期便捷入口）。 */

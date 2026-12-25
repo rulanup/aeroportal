@@ -114,8 +114,17 @@ public final class FrameLight {
         if (l == null || tick % 20 == 0) {
             if (e.width() > 64 || e.height() > 64 || e.width() != Math.rint(e.width())
                     || e.height() != Math.rint(e.height())) return;
-            var n = e.axisW().cross(e.axisH(), new Vector3d());
-            int sign = mounted(e, n, -0.5) ? -1 : mounted(e, n, 0.5) ? 1 : 0;
+            // SubLevel 端点的 localOrigin 是船局部坐标而非主世界坐标：在主世界按它查 PortalFrameBlock
+            // 必然失败（sign/depth 恒为 0、render 中 l.depth==0 恒跳过），只会每 20 tick 白扫外圈并
+            // 在船局部 plot 坐标处查询主世界方块。保持 depth=0 的可见性结果逐位不变，只跳过该扫描。
+            int sign;
+            Vector3d n = null;
+            if (e.space() instanceof FrameSpace.SubLevel) {
+                sign = 0;
+            } else {
+                n = e.axisW().cross(e.axisH(), new Vector3d());
+                sign = mounted(e, n, -0.5) ? -1 : mounted(e, n, 0.5) ? 1 : 0;
+            }
 
             if (l == null) {
                 l = new FrameLight();

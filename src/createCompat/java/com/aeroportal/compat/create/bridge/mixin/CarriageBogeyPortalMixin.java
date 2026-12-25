@@ -1,6 +1,7 @@
 package com.aeroportal.compat.create.bridge.mixin;
 
 import com.aeroportal.compat.create.bridge.CarriageSlots;
+import com.aeroportal.compat.create.bridge.CreateRailPortals;
 import com.aeroportal.compat.create.bridge.PortalBogey;
 import com.simibubi.create.content.trains.bogey.AbstractBogeyBlock;
 import com.simibubi.create.content.trains.entity.CarriageBogey;
@@ -28,6 +29,7 @@ abstract class CarriageBogeyPortalMixin implements PortalBogey {
     private void aeroportal$splitAxle(CallbackInfoReturnable<ResourceKey<Level>> cir) {
         CarriageBogey bogey = (CarriageBogey) (Object) this;
         if (cir.getReturnValue() != null && bogey.carriage != null && bogey.carriage.train != null
+                && CreateRailPortals.INSTANCE.hasCrossings()
                 && CarriageSlots.between(bogey.carriage.train.graph, bogey.trailing(), bogey.leading(),
                         type.getWheelPointSpacing() + 1) != null) {
             cir.setReturnValue(null);

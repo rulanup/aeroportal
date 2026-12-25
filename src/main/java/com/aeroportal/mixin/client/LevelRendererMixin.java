@@ -2,14 +2,17 @@ package com.aeroportal.mixin.client;
 
 import com.aeroportal.client.PortalLevelRendererState;
 import com.aeroportal.client.PortalRenderContext;
+import com.aeroportal.client.PortalRenderDebugLogger;
 import com.aeroportal.client.PortalRenderHook;
 import com.aeroportal.client.PortalSectionProbe;
 import com.aeroportal.client.SectionListLock;
 import com.aeroportal.client.PortalTerrainBridge;
+import com.aeroportal.compat.iris.IrisPortal;
 import com.aeroportal.compat.sodium.SodiumCompat;
 import com.mojang.blaze3d.vertex.PoseStack;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import javax.annotation.Nullable;
 import net.minecraft.client.Camera;
@@ -20,8 +23,10 @@ import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ViewArea;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.client.renderer.culling.Frustum;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector3d;
@@ -29,8 +34,10 @@ import org.joml.Vector4f;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
@@ -135,7 +142,9 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
                     PortalRenderHook.probeViewAreaSections = this.viewArea.sections.length;
                     PortalRenderHook.probeSectionsInFrustum = 0;
                 }
-                PortalSectionProbe.recordCollection(depth, 0, 0, 0, 0);
+                if (PortalRenderDebugLogger.wantsSnapshot()) {
+                    PortalSectionProbe.recordCollection(depth, 0, 0, 0, 0);
+                }
                 // captureSnapshot 对空列表直接早退（见其注释），不会覆盖掉上一帧遗留的非空快照；
                 // 必须显式标记"这一层本次收集就是空的"，否则 applyFrustum/绘制期兜底会把这份
                 // 空判定当成"还没收集"，转头又用主相机自己的视锥把列表重新填满。
@@ -143,6 +152,7 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
             }
             return 0;
         }
+        boolean diag = PortalRenderDebugLogger.wantsSnapshot();
         this.visibleSections.clear();
         int total = 0;
         int count = 0;
@@ -157,14 +167,18 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
             if (activeFrustum.isVisible(section.getBoundingBox())) {
                 this.visibleSections.add(section);
                 count++;
-                if (!section.isDirty()) {
-                    compiled++;
-                }
-                if (aeroportal$hasAnyTerrainLayer(section)) {
-                    drawableAny++;
-                }
-                if (!section.getCompiled().isEmpty(RenderType.solid())) {
-                    drawableSolid++;
+                // compiled/drawable* 只供 wantsSnapshot() 的诊断快照使用；probeSectionsInFrustum
+                // 参与 applyFrustum 拦截判据，因此 count 与快照捕获始终照常维护。
+                if (diag) {
+                    if (!section.isDirty()) {
+                        compiled++;
+                    }
+                    if (aeroportal$hasAnyTerrainLayer(section)) {
+                        drawableAny++;
+                    }
+                    if (!section.getCompiled().isEmpty(RenderType.solid())) {
+                        drawableSolid++;
+                    }
                 }
             }
         }
@@ -192,11 +206,19 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
                 PortalRenderHook.probeViewAreaSections = total;
                 PortalRenderHook.probeSectionsInFrustum = count;
             }
-            PortalSectionProbe.recordCollection(depth, count, compiled, drawableSolid, drawableAny);
-            SectionListLock.captureSnapshot(true, depth, this.visibleSections);
-            // 本次是正常收集（走完了完整扫描），清掉可能残留的"显式空"标记，
-            // 否则下一次 applyFrustum/绘制期检查会把这次真实收集误判成仍处于强制清空状态。
-            SectionListLock.clearForcedEmpty(depth);
+            if (diag) {
+                PortalSectionProbe.recordCollection(depth, count, compiled, drawableSolid, drawableAny);
+            }
+            if (count == 0) {
+                // 完整扫描结果确定为 0：显式锁定空结果，阻止 reuseCollection/applyFrustum 因
+                // "空列表不进快照" 而用主相机/重复视锥再全表扫 2 遍。退出本层时 PortalRenderHook
+                // 内层 finally 的 SectionListLock.clearDepth(renderDepth) 必清理本标记，不串下一门。
+                SectionListLock.markForcedEmpty(depth);
+            } else {
+                SectionListLock.captureSnapshot(true, depth, this.visibleSections);
+                // 本次是正常非空收集，清掉可能残留的"显式空"标记。
+                SectionListLock.clearForcedEmpty(depth);
+            }
         }
         return count;
     }
@@ -342,25 +364,33 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
             return;
         }
         int depth = PortalRenderHook.currentRenderDepth();
+        boolean diag = PortalRenderDebugLogger.wantsSnapshot();
         if (SectionListLock.isForcedEmpty(depth)) {
-            // 虚拟相机在 ViewArea 外的这一层本就该是空：不重填，也不让任何中途改动的列表
+            // 虚拟相机在 ViewArea 外或显式空收集的这一层本就该是空：不重填，也不让任何中途改动的列表
             // 蒙混过关进入绘制统计。
             this.visibleSections.clear();
-            if (depth == 1) {
-                PortalRenderHook.probeVisibleAtDraw = 0;
-                PortalRenderHook.probeDrawableSections = 0;
-                PortalRenderHook.probeDrawnCenter = "none";
+            if (diag) {
+                if (depth == 1) {
+                    PortalRenderHook.probeVisibleAtDraw = 0;
+                    PortalRenderHook.probeDrawableSections = 0;
+                    PortalRenderHook.probeDrawnCenter = "none";
+                }
+                PortalSectionProbe.recordDraw(depth, 0, 0, "none");
             }
-            PortalSectionProbe.recordDraw(depth, 0, 0, "none");
             return;
         }
-        // 兜底：若快照未命中且长度仍与收集数不一致，按虚拟视锥重填
-        int expected = SectionListLock.snapshotSize(depth) > 0
-                ? SectionListLock.snapshotSize(depth)
-                : PortalRenderHook.probeSectionsInFrustum;
-        if (!SectionListLock.restoreSnapshot(true, depth, this.visibleSections)
-                && SectionListLock.needsRefill(true, expected, this.visibleSections.size())) {
-            aeroportal$collectPortalSections();
+        // 兜底：HEAD 已经还原过快照；只有长度偏离期望（被外部路径改动）时才重扫恢复，
+        // 正常一致时省掉每次 solid RETURN 再做的 O(N) sameElements 比对。
+        int snapshotSize = SectionListLock.snapshotSize(depth);
+        int expected = snapshotSize > 0 ? snapshotSize : PortalRenderHook.probeSectionsInFrustum;
+        if (SectionListLock.needsRefill(true, expected, this.visibleSections.size())
+                && !SectionListLock.restoreSnapshot(true, depth, this.visibleSections)) {
+            if (SectionListLock.needsRefill(true, expected, this.visibleSections.size())) {
+                aeroportal$collectPortalSections();
+            }
+        }
+        if (!diag) {
+            return;
         }
         if (depth == 1) {
             PortalRenderHook.probeVisibleAtDraw = this.visibleSections.size();
@@ -387,8 +417,40 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
             PortalRenderHook.probeDrawnCenter = center;
         }
         // 按递归深度隔离写入：每个离屏通道（含嵌套）各占一个槽位。
-        // 这是"857 → 13"那对假读数的根治点——两个数从此不可能再来自不同通道。
         PortalSectionProbe.recordDraw(depth, this.visibleSections.size(), drawable, center);
+    }
+
+    /** 主 pass 本帧是否已完成过 runLightUpdates（只由渲染线程读写）。 */
+    @Unique
+    private boolean aeroportal$mainLightDrained;
+
+    private boolean aeroportal$shouldSkipPortalLightDrain() {
+        // 仅当主 pass 已在本帧完成过光照 drain 且非 Iris 活动管线时跳过内层重复 drain。
+        // 非 Iris 挂载点在 AFTER_TRANSLUCENT_BLOCKS，Iris 无光影挂载点也在主 renderLevel 的该阶段，
+        // 均位于主 renderLevel 的 light_update_queue / light_updates 之后。
+        return this.aeroportal$mainLightDrained
+                && PortalRenderHook.isRenderingPortalView()
+                && !IrisPortal.active();
+    }
+
+    @Redirect(method = "renderLevel", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/multiplayer/ClientLevel;pollLightUpdates()V"))
+    private void aeroportal$dedupePortalLightPoll(ClientLevel level) {
+        if (!aeroportal$shouldSkipPortalLightDrain()) {
+            level.pollLightUpdates();
+        }
+    }
+
+    @Redirect(method = "renderLevel", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/level/lighting/LevelLightEngine;runLightUpdates()I"))
+    private int aeroportal$dedupePortalLightRun(LevelLightEngine lightEngine) {
+        if (aeroportal$shouldSkipPortalLightDrain()) {
+            // 原版 renderLevel 在调用 runLightUpdates 后紧跟 pop 丢弃返回值（javap 已核实）。
+            return 0;
+        }
+        int result = lightEngine.runLightUpdates();
+        this.aeroportal$mainLightDrained = true;
+        return result;
     }
 
     @Inject(method = "renderLevel", at = @At(value = "INVOKE", shift = At.Shift.AFTER,
@@ -415,17 +477,15 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
 
     @Override
     public Snapshot aeroportal$pushPortalRenderState() {
-        Vector4f[] pointsCopy = new Vector4f[this.frustumPoints.length];
-        for (int i = 0; i < this.frustumPoints.length; i++) {
-            Vector4f p = this.frustumPoints[i];
-            pointsCopy[i] = p == null ? null : new Vector4f(p);
-        }
+        // frustumPos/frustumPoints 只在 captureFrustum(...) 中写入；重入期间 push 已将
+        // captureFrustum 置 false、capturedFrustum 置 null（renderLevel 也不读它们），
+        // 无需深拷贝数组与 8 个 Vector4f，直接存引用占位即可（pop 不回写它们）。
         Snapshot snapshot = new Snapshot(
                 this.cullingFrustum,
                 this.capturedFrustum,
                 this.captureFrustum,
-                new Vector3d(this.frustumPos),
-                pointsCopy,
+                this.frustumPos,
+                this.frustumPoints,
                 new ArrayList<>(this.visibleSections),
                 this.prevCamX,
                 this.prevCamY,
@@ -453,19 +513,11 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
         this.cullingFrustum = snapshot.cullingFrustum();
         this.capturedFrustum = snapshot.capturedFrustum();
         this.captureFrustum = snapshot.captureFrustum();
-        this.frustumPos.set(snapshot.frustumPos());
-        Vector4f[] savedPoints = snapshot.frustumPoints();
-        for (int i = 0; i < this.frustumPoints.length && i < savedPoints.length; i++) {
-            if (savedPoints[i] == null) {
-                this.frustumPoints[i] = null;
-            } else if (this.frustumPoints[i] != null) {
-                this.frustumPoints[i].set(savedPoints[i]);
-            } else {
-                this.frustumPoints[i] = new Vector4f(savedPoints[i]);
-            }
+        // frustumPos / frustumPoints 在离屏期间不会被改写（captureFrustum=false），无需重写回。
+        if (!aeroportal$sameSectionElements(this.visibleSections, snapshot.visibleSections())) {
+            this.visibleSections.clear();
+            this.visibleSections.addAll(snapshot.visibleSections());
         }
-        this.visibleSections.clear();
-        this.visibleSections.addAll(snapshot.visibleSections());
         this.prevCamX = snapshot.prevCamX();
         this.prevCamY = snapshot.prevCamY();
         this.prevCamZ = snapshot.prevCamZ();
@@ -479,5 +531,22 @@ public abstract class LevelRendererMixin implements PortalLevelRendererState {
         this.zTransparentOld = snapshot.zTransparentOld();
         this.renderedEntities = snapshot.renderedEntities();
         this.culledEntities = snapshot.culledEntities();
+    }
+
+    private static boolean aeroportal$sameSectionElements(
+            List<SectionRenderDispatcher.RenderSection> current,
+            List<SectionRenderDispatcher.RenderSection> saved) {
+        if (current == saved) {
+            return true;
+        }
+        if (current == null || saved == null || current.size() != saved.size()) {
+            return false;
+        }
+        for (int i = 0; i < current.size(); i++) {
+            if (current.get(i) != saved.get(i)) {
+                return false;
+            }
+        }
+        return true;
     }
 }

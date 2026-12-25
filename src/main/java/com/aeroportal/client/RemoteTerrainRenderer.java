@@ -1,5 +1,6 @@
 package com.aeroportal.client;
 
+import com.aeroportal.compat.iris.IrisPortal;
 import com.aeroportal.compat.sodium.SodiumView;
 import com.aeroportal.compat.sodium.SodiumCompat;
 import com.aeroportal.portal.PortalGeometry;
@@ -66,7 +67,10 @@ final class RemoteTerrainRenderer {
     }
 
     private static final boolean DIAGNOSTICS = Boolean.getBoolean("aeroportal.renderDiagnostics");
-    private static boolean disabled;
+    private static volatile boolean disabled;
+    private static long disabledUntilNanos;
+    private static long backoffDurationNanos = 2_000_000_000L;
+    private static long lastFailureLogNanos;
     private static int lastDrawnChunks;
     private static int lastDrawnQuads;
     /**
@@ -146,7 +150,7 @@ final class RemoteTerrainRenderer {
     /** 只有"原版通道保证画得到"时才走原版渲染；其余情况一律远端层。 */
     static boolean shouldDrawRemote(Minecraft minecraft, PortalGeometry exit, Vector3d virtualCamera,
                                     Vector3d mainCamera, boolean virtualCameraInsideGrid) {
-        if (disabled || exit == null || minecraft.level == null) {
+        if (isDisabledNow() || exit == null || minecraft.level == null) {
             return false;
         }
         BlockPos pos = BlockPos.containing(exit.origin().x, exit.origin().y, exit.origin().z);
@@ -157,7 +161,19 @@ final class RemoteTerrainRenderer {
     }
 
     static boolean canRenderRemote(ResourceKey<Level> dimension, RemoteDimensionState state) {
-        return dimension != null && state != null && dimension.equals(state.dimension()) && !disabled;
+        return dimension != null && state != null && dimension.equals(state.dimension()) && !isDisabledNow();
+    }
+
+    /** 熔断退避到点自动恢复尝试（不是一次异常永久锁死整个远端层）。 */
+    private static boolean isDisabledNow() {
+        if (!disabled) {
+            return false;
+        }
+        if (System.nanoTime() >= disabledUntilNanos) {
+            disabled = false;
+            return false;
+        }
+        return true;
     }
 
     static RemoteDimensionState stateForRender(ResourceKey<Level> currentDimension,
@@ -225,20 +241,24 @@ final class RemoteTerrainRenderer {
         int centerY = Mth.floor(center.y);
         int exitChunkX = Mth.floor(center.x) >> 4;
         int exitChunkZ = Mth.floor(center.z) >> 4;
-        int minY = remoteOnly
-                ? Math.max(state.minBuildHeight(), centerY - VERTICAL_HALF_RANGE)
-                : Math.max(minecraft.level.getMinBuildHeight(), centerY - VERTICAL_HALF_RANGE);
-        int maxY = remoteOnly
-                ? Math.min(state.minBuildHeight() + state.height(), centerY + VERTICAL_HALF_RANGE)
-                : Math.min(minecraft.level.getMaxBuildHeight(), centerY + VERTICAL_HALF_RANGE);
+        int minBuild = remoteOnly ? state.minBuildHeight() : minecraft.level.getMinBuildHeight();
+        int maxBuild = remoteOnly ? state.minBuildHeight() + state.height() : minecraft.level.getMaxBuildHeight();
+        // 竖直烘焙窗口按 16 格 section 量化：只作内部缓存分桶与覆盖 y 范围，顶点仍以真实几何中心为锚点编码，
+        // 消除移动门（船门/升降机门）每漂 1 格就产生新 Window 键导致的重复烘焙与多份窗口并存。
+        int minY = Math.max(minBuild, (centerY - VERTICAL_HALF_RANGE) & ~15);
+        int maxY = Math.min(maxBuild, (centerY + VERTICAL_HALF_RANGE + 15) & ~15);
         RemoteBlockView blocks = remoteOnly
                 ? new RemoteBlockView(chunks, minecraft.level.registryAccess(), state)
                 : new RemoteBlockView(chunks, minecraft.level, minY, maxY);
-        // 两个视锥都来自当前出口虚拟姿态。标准视锥与门投影分别计数，避免把缺数据误记成误剔除。
         Frustum frustum = new Frustum(view, baseProjection);
         frustum.prepare(eye.x, eye.y, eye.z);
-        Frustum portalFrustum = new Frustum(view, projection);
-        portalFrustum.prepare(eye.x, eye.y, eye.z);
+        // projection 与 baseProjection 内容相同时两个视锥完全相同：复用同一 Frustum，跳过一半视锥构造与列测试
+        boolean sameFrustumProjection = projection == baseProjection || projection.equals(baseProjection);
+        Frustum portalFrustum = frustum;
+        if (!sameFrustumProjection) {
+            portalFrustum = new Frustum(view, projection);
+            portalFrustum.prepare(eye.x, eye.y, eye.z);
+        }
         long tick = remoteOnly ? state.gameTime() : minecraft.level.getGameTime();
         BlockRenderDispatcher dispatcher = minecraft.getBlockRenderer();
         int drawnChunks = 0;
@@ -263,85 +283,107 @@ final class RemoteTerrainRenderer {
             PortalRenderHook.ProjectionState portalProjection = PortalRenderHook.ProjectionState.capture(
                     projection, com.mojang.blaze3d.vertex.VertexSorting.DISTANCE_TO_ORIGIN);
             // Remote layers own their buffers so a flush cannot submit pending source-world geometry.
+            boolean independent = remoteOnly || IrisPortal.inView();
             try (PortalRenderHook.ProjectionScope ignored =
                          PortalRenderHook.ProjectionScope.renderSystem(portalProjection);
-                 var remoteBacking = remoteOnly
-                        ? new com.mojang.blaze3d.vertex.ByteBufferBuilder(net.minecraft.client.renderer.RenderType.SMALL_BUFFER_SIZE)
-                        : null;
                  var ignoredLightmap = remoteOnly ? RemoteDimensionLightmap.activate(state,
                              minecraft.options.gamma().get().floatValue()) : null) {
-                var buffers = remoteOnly
-                        ? net.minecraft.client.renderer.MultiBufferSource.immediate(remoteBacking)
-                        : minecraft.renderBuffers().bufferSource();
-                net.minecraft.client.renderer.MultiBufferSource destinationBuffers = remoteOnly
-                        ? layer -> buffers.getBuffer(RemoteRenderTypes.forLayer(layer)) : buffers;
-                boolean useGpuCache = SodiumCompat.supported();
-                List<RemoteGpuMesh.Draw> draws = new ArrayList<>();
-                for (Offset offset : REGION) {
-                    int cx = exitChunkX + offset.x();
-                    int cz = exitChunkZ + offset.z();
-                    AABB bounds = new AABB(cx << 4, minY, cz << 4, (cx << 4) + 16, maxY, (cz << 4) + 16);
-                    if (!frustum.isVisible(bounds)) {
-                        frustumRejected++;
-                        continue;
+                // 借用/归还池化的 ByteBufferBuilder：正常路径 endBatch() 后游标归零归还复用（绝不 close 池成员），
+                // 异常路径直接 close 丢弃不池化，保证下次借出的 builder 一定干净。render backing 与 upload scratch 由池借用隔离。
+                com.mojang.blaze3d.vertex.ByteBufferBuilder remoteBacking =
+                        independent ? RemoteGpuMesh.borrowScratch() : null;
+                boolean backingClean = false;
+                try {
+                    var buffers = independent
+                            ? net.minecraft.client.renderer.MultiBufferSource.immediate(remoteBacking)
+                            : minecraft.renderBuffers().bufferSource();
+                    net.minecraft.client.renderer.MultiBufferSource destinationBuffers = remoteOnly
+                            ? layer -> buffers.getBuffer(RemoteRenderTypes.forLayer(layer)) : buffers;
+                    // 静态 opaque/cutout 层本来就是原版 BLOCK 格式 VertexBuffer：
+                    // 无 Sodium 且无 Iris 时同样走 GPU 静态缓冲回放（JFR 头号热点 drawLayer CPU 回放消除），
+                    // 透明层仍走 drawRemaining 的 CPU 排序回放，水面/玻璃混合排序不受损。
+                    // Iris 非 Sodium 或 Iris 半透明路径维持原有开关，绝不冒 Iris 顶点 stride 风险。
+                    boolean useGpuCache = !(IrisPortal.inView()
+                            && (IrisPortal.translucent() || !SodiumCompat.supported()));
+                    boolean allowBake = !IrisPortal.shadow();
+                    List<RemoteGpuMesh.Draw> draws = new ArrayList<>();
+                    for (Offset offset : REGION) {
+                        int cx = exitChunkX + offset.x();
+                        int cz = exitChunkZ + offset.z();
+                        AABB bounds = new AABB(cx << 4, minY, cz << 4, (cx << 4) + 16, maxY, (cz << 4) + 16);
+                        if (!frustum.isVisible(bounds)) {
+                            frustumRejected++;
+                            continue;
+                        }
+                        if (portalFrustum != frustum && !portalFrustum.isVisible(bounds)) {
+                            portalRejected++;
+                            continue;
+                        }
+                        if (nativeView != null && nativeView.covers(cx, cz, minY, maxY)) continue;
+                        RemoteChunkData data = chunks.get(((long) cx << 32) ^ (cz & 0xFFFFFFFFL));
+                        RemoteChunkMesh mesh;
+                        if (data != null) {
+                            streamed++;
+                            mesh = RemoteMeshCache.meshFor(dimension, data, blocks, minY, maxY, dispatcher,
+                                    center.x, center.y, center.z, allowBake);
+                        } else if (!remoteOnly && RemoteBlockView.loaded(minecraft.level, cx, cz)) {
+                            local++;
+                            mesh = RemoteMeshCache.localMeshFor(dimension, cx, cz, blocks, minY, maxY, dispatcher,
+                                    center.x, center.y, center.z, tick, allowBake, blocks.localChunkRevision(cx, cz));
+                        } else {
+                            missing++;
+                            continue;
+                        }
+                        if (mesh == null) {
+                            deferred++;
+                            continue;
+                        }
+                        if (mesh.isEmpty()) {
+                            empty++;
+                            continue;
+                        }
+                        if (drawnChunks == 0 && DIAGNOSTICS) {
+                            lastClipSample = sampleClipSpace(bounds, view, projection, eye);
+                            lastVertexSample = mesh.describeFirstVertex();
+                        }
+                        // 阴影 pass（allowBake=false）若返回了已烘缓存 mesh，照常投影参与阴影绘制。
+                        if (nativeView != null && mesh.allSectionsBuilt(nativeView, cx, cz)) {
+                            continue;
+                        }
+                        draws.add(new RemoteGpuMesh.Draw(mesh, useGpuCache ? mesh.uploaded() : null, cx, cz));
+                        drawnChunks++;
                     }
-                    if (!portalFrustum.isVisible(bounds)) {
-                        portalRejected++;
-                        continue;
+                    if (useGpuCache && !draws.isEmpty()) {
+                        drawnQuads += RemoteGpuMesh.draw(draws, remoteOnly, nativeView, eye, view, projection);
                     }
-                    // Skip baking a complete local column. A built empty section also owns its space.
-                    if (nativeView != null && nativeView.covers(cx, cz, minY, maxY)) continue;
-                    RemoteChunkData data = chunks.get(((long) cx << 32) ^ (cz & 0xFFFFFFFFL));
-                    RemoteChunkMesh mesh;
-                    if (data != null) {
-                        streamed++;
-                        mesh = RemoteMeshCache.meshFor(dimension, data, blocks, minY, maxY, dispatcher,
-                                center.x, center.y, center.z);
-                    } else if (!remoteOnly && RemoteBlockView.loaded(minecraft.level, cx, cz)) {
-                        local++;
-                        mesh = RemoteMeshCache.localMeshFor(dimension, cx, cz, blocks, minY, maxY, dispatcher,
-                                center.x, center.y, center.z, tick);
-                    } else {
-                        missing++;
-                        continue;
+                    drawnQuads += RemoteChunkMesh.drawRemaining(draws, destinationBuffers, nativeView,
+                            eye.x, eye.y, eye.z, buffers);
+                    buffers.endBatch();
+                    backingClean = true;
+                } finally {
+                    if (remoteBacking != null) {
+                        RemoteGpuMesh.recycleScratch(remoteBacking, backingClean);
                     }
-                    if (mesh == null) {
-                        deferred++;
-                        continue;
-                    }
-                    if (mesh.isEmpty()) {
-                        empty++;
-                        continue;
-                    }
-                    if (drawnChunks == 0 && DIAGNOSTICS) {
-                        // 只采样第一个真正要画的区块：这足以回答"这批几何到底落在裁剪空间哪里"、
-                        // "烘焙出来的真实顶点数值到底是什么"，不需要对全部命中区块都算一遍
-                        // （那只是重复同一结论）。
-                        lastClipSample = sampleClipSpace(bounds, view, projection, eye);
-                        lastVertexSample = mesh.describeFirstVertex();
-                    }
-                    // 顶点是"相对锚点"的，这里按虚拟相机位置再减一次，得到原版区块那套"相对相机"坐标。
-                    if (nativeView != null && mesh.batches().stream().allMatch(b -> nativeView.built(cx, b.sectionY(), cz))) {
-                        continue;
-                    }
-                    draws.add(new RemoteGpuMesh.Draw(mesh, useGpuCache ? mesh.uploaded() : null, cx, cz));
-                    drawnChunks++;
                 }
-                if (useGpuCache && !draws.isEmpty()) {
-                    drawnQuads += RemoteGpuMesh.draw(draws, remoteOnly, nativeView, eye, view, projection);
-                }
-                drawnQuads += RemoteChunkMesh.drawRemaining(draws, destinationBuffers, nativeView, eye.x, eye.y, eye.z);
-                buffers.endBatch();
             } finally {
                 modelView.popMatrix();
                 RenderSystem.applyModelViewMatrix();
             }
         } catch (Throwable failure) {
-            // 远端层是"有更好、没有也能玩"的可选层：一次失败就整体关掉，绝不打断门面合成。
+            // 有界退避熔断替代一次异常永久锁死：保留完整异常堆栈限频日志，冷却到期自动重试，绝不吞错误。
+            long nowNanos = System.nanoTime();
             disabled = true;
+            disabledUntilNanos = nowNanos + backoffDurationNanos;
+            backoffDurationNanos = Math.min(30_000_000_000L, backoffDurationNanos * 2L);
             lastDrawnChunks = 0;
             lastDrawnQuads = 0;
-            LOGGER.error("remote terrain rendering disabled after failure", failure);
+            if (lastFailureLogNanos == 0L || nowNanos - lastFailureLogNanos >= 5_000_000_000L) {
+                lastFailureLogNanos = nowNanos;
+                LOGGER.error("remote terrain rendering failed; backing off with cooldown instead of permanent disable",
+                        failure);
+            } else {
+                LOGGER.warn("remote terrain rendering failed during backoff cooldown: {}", failure.toString());
+            }
             return false;
         }
         lastDrawnChunks = drawnChunks;
@@ -353,6 +395,9 @@ final class RemoteTerrainRenderer {
 
     static void reset() {
         disabled = false;
+        disabledUntilNanos = 0L;
+        backoffDurationNanos = 2_000_000_000L;
+        lastFailureLogNanos = 0L;
         lastDrawnChunks = 0;
         lastDrawnQuads = 0;
         lastGlState = "unsampled";
@@ -361,6 +406,7 @@ final class RemoteTerrainRenderer {
         lastSkip = "unsampled";
         lastSelection = null;
         RemoteMeshCache.clear();
+        RemoteGpuMesh.releaseScratchPool();
         RemoteDimensionLightmap.clear();
         PortalTerrainBridge.reset();
     }

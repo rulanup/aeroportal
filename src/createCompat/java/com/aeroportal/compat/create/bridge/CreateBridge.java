@@ -2,6 +2,7 @@ package com.aeroportal.compat.create.bridge;
 
 import com.aeroportal.compat.create.CreateCompat;
 import com.aeroportal.compat.create.PortalKineticIndex;
+import com.simibubi.create.content.contraptions.AbstractContraptionEntity;
 import com.simibubi.create.content.kinetics.base.IRotate;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
 import com.simibubi.create.content.trains.entity.CarriageContraptionEntity;
@@ -66,6 +67,21 @@ final class CreateBridge implements CreateCompat.Bridge {
     @Override
     public boolean handlesLift(Entity entity) {
         return LiftRiders.handles(entity);
+    }
+
+    /**
+     * Create 全部 Contraption 实体（AbstractContraptionEntity 直接继承 Entity；普通矿车/船/玩家均不继承它）
+     * 在远端实体镜像中由 EntityType.create(level) 构造时 contraption 为 null、initialized 为 false。
+     * javap 核对 Create 注册的 3 种 contraption 渲染器（ContraptionEntityRenderer、
+     * OrientedContraptionEntityRenderer、CarriageContraptionEntityRenderer）：shouldRender 在
+     * contraption==null 或 !initialized/!validForRender 时返回 false，render 在绘制前直接 return，
+     * 远端镜像画 0 个顶点却仍每 tick 同步坐标。只过滤这类空 contraption 实体；getContraption()!=null 时不过滤，
+     * 普通生物/矿车/船/座椅/乘客一律返回 true。
+     */
+    @Override
+    public boolean shouldStreamEntityMirror(Entity entity) {
+        return !(entity instanceof AbstractContraptionEntity contraptionEntity)
+                || contraptionEntity.getContraption() != null;
     }
 
     @Override

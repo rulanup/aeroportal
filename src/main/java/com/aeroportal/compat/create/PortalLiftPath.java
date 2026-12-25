@@ -74,22 +74,40 @@ public record PortalLiftPath(PortalLink link, BlockPos motor, BlockPos projected
         return PortalEndpoint.world(face.origin(), face.axisW(), face.axisH(), face.width(), face.height());
     }
 
+    /** 纯数值预筛法向 y 分量：与 PortalGeometry 的 axisW × axisH 再 normalize 同一数学式，零对象分配。 */
+    private static double normalYOf(Vector3d w, Vector3d h) {
+        double cx = w.y * h.z - w.z * h.y;
+        double cy = w.z * h.x - w.x * h.z;
+        double cz = w.x * h.y - w.y * h.x;
+        double len = Math.sqrt(cx * cx + cy * cy + cz * cz);
+        return len == 0.0 ? 0.0 : cy / len;
+    }
+
     private static PortalLiftPath findFrom(PortalLink link, BlockPos motor, boolean sourceB) {
-        var source = (sourceB ? link.b() : link.a()).resolveOrEmpty(null).orElseThrow();
-        var target = (sourceB ? link.a() : link.b()).resolveOrEmpty(null).orElseThrow();
-        if (Math.abs(source.normal().y) < 1 - EPS || Math.abs(target.normal().y) < 1 - EPS) return null;
+        var sourceEndpoint = sourceB ? link.b() : link.a();
+        var targetEndpoint = sourceB ? link.a() : link.b();
+        // 绝大多数门是竖直门（|normal.y| ≈ 0）。先用 PortalEndpoint 自带的 axisW/axisH 做纯数值法向预筛，
+        // 不为不满足水平条件的门构造 Optional、PortalGeometry、法线 Vector3d 与翻转对象。
+        double sourceNy = normalYOf(sourceEndpoint.axisW(), sourceEndpoint.axisH());
+        if (Math.abs(sourceNy) < 1 - EPS) return null;
+        double targetNy = normalYOf(targetEndpoint.axisW(), targetEndpoint.axisH());
+        if (Math.abs(targetNy) < 1 - EPS) return null;
+
+        var source = sourceEndpoint.resolveOrEmpty(null).orElseThrow();
+        var target = targetEndpoint.resolveOrEmpty(null).orElseThrow();
         // A descending rope enters from above the source and exits below the target.
-        if (source.normal().y < 0) source = source.flipped();
-        if (target.normal().y > 0) target = target.flipped();
+        if (sourceNy < 0) source = source.flipped();
+        if (targetNy > 0) target = target.flipped();
         if (source.origin().y >= motor.getY() - .5) return null;
 
         var point = new Vector3d(motor.getX() + .5, motor.getY() + .5, motor.getZ() + .5);
-        if (!inside(source, point)) return null;
-        Vector3d mapped = PortalTransform.mapPosition(source, target, point);
+        var local = new Vector3d();
+        if (!inside(source, point, local)) return null;
+        Vector3d mapped = PortalTransform.mapPosition(source, target, point, new Vector3d());
         BlockPos exit = BlockPos.containing(mapped.x, mapped.y, mapped.z);
-        if (!inside(target, mapped)
+        if (!inside(target, mapped, local)
                 || mapped.distanceSquared(exit.getX() + .5, exit.getY() + .5, exit.getZ() + .5) > EPS * EPS
-                || PortalTransform.mapPosition(target, source, mapped).distanceSquared(point) > EPS * EPS) {
+                || PortalTransform.mapPosition(target, source, mapped, local).distanceSquared(point) > EPS * EPS) {
             return null;
         }
         Vector3d east = PortalTransform.rotateDirection(source, target, new Vector3d(1, 0, 0));
@@ -98,8 +116,8 @@ public record PortalLiftPath(PortalLink link, BlockPos motor, BlockPos projected
         return new PortalLiftPath(link, motor.immutable(), exit, source.origin().y, yaw, sourceB);
     }
 
-    private static boolean inside(PortalGeometry aperture, Vector3d point) {
-        Vector3d local = aperture.toLocal(point);
+    private static boolean inside(PortalGeometry aperture, Vector3d point, Vector3d localDest) {
+        Vector3d local = aperture.toLocal(point, localDest);
         return local.x >= .5 - EPS && local.x <= aperture.width() - .5 + EPS
                 && local.y >= .5 - EPS && local.y <= aperture.height() - .5 + EPS;
     }
@@ -107,12 +125,16 @@ public record PortalLiftPath(PortalLink link, BlockPos motor, BlockPos projected
     public boolean fits(Collection<BlockPos> blocks) {
         var source = sourceGeometry();
         var target = targetGeometry();
+        var point = new Vector3d();
+        var local = new Vector3d();
+        double targetY = target.origin().y;
         for (BlockPos p : blocks) {
             BlockPos first = motor.offset(p);
             BlockPos second = mapBlock(first);
-            if (!inside(source, new Vector3d(first.getX() + .5, plane, first.getZ() + .5))
-                    || !inside(target, new Vector3d(second.getX() + .5, target.origin().y,
-                    second.getZ() + .5))) return false;
+            point.set(first.getX() + .5, plane, first.getZ() + .5);
+            if (!inside(source, point, local)) return false;
+            point.set(second.getX() + .5, targetY, second.getZ() + .5);
+            if (!inside(target, point, local)) return false;
         }
         return true;
     }

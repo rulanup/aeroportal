@@ -5,18 +5,22 @@ import org.joml.Vector3d;
 /**
  * 门的一侧在世界（或某个刚体坐标系）中的矩形几何。
  *
- * <p>局部坐标定义为 {@code (u, v, d)}：{@code u} 沿 {@code axisW}，{@code v} 沿 {@code axisH}，
- * {@code d} 为沿法向的有符号距离。法向 {@code axisW × axisH} 指向"进入侧"。
- *
- * <p>不变量：{@code axisW} 与 {@code axisH} 必须已归一化且互相垂直；{@code width}/{@code height} 为正。
+ * <p>由 record 改为等价 final class（保持相同的组件访问器、equals/hashCode/toString 语义），
+ * 以便在构造时缓存一次单位法向 {@code normal}（与 {@code axisW × axisH} 归一化逐位一致）。
  */
-public record PortalGeometry(Vector3d origin, Vector3d axisW, Vector3d axisH, double width, double height) {
+public final class PortalGeometry {
 
     private static final double EPS = 1e-6;
+    private static final double BOUNDS_EPSILON = 1e-12;
 
-    public PortalGeometry {
-        // 全部写成**肯定式**（!(x <= EPS) 而不是 x > EPS）：NaN 参与任何比较都是 false，
-        // 用 ">" 时 NaN 会让校验整体放行 —— 本仓库实测过 NaN 尺寸/NaN 轴能一路通过校验。
+    private final Vector3d origin;
+    private final Vector3d axisW;
+    private final Vector3d axisH;
+    private final double width;
+    private final double height;
+    private final Vector3d normal;
+
+    public PortalGeometry(Vector3d origin, Vector3d axisW, Vector3d axisH, double width, double height) {
         if (!(Math.abs(axisW.length() - 1.0) <= EPS)) {
             throw new IllegalArgumentException("axisW must be normalized, got length " + axisW.length());
         }
@@ -29,52 +33,93 @@ public record PortalGeometry(Vector3d origin, Vector3d axisW, Vector3d axisH, do
         if (!(width > 0) || !(height > 0)) {
             throw new IllegalArgumentException("width/height must be positive");
         }
-        // 防御性拷贝：记录组件是可变对象
-        origin = new Vector3d(origin);
-        axisW = new Vector3d(axisW);
-        axisH = new Vector3d(axisH);
+        this.origin = new Vector3d(origin);
+        this.axisW = new Vector3d(axisW);
+        this.axisH = new Vector3d(axisH);
+        this.width = width;
+        this.height = height;
+        this.normal = new Vector3d(this.axisW).cross(this.axisH, new Vector3d()).normalize();
     }
 
-    /** 单位法向，指向进入侧。每次返回新对象，避免调用方改动内部状态。 */
+    public Vector3d origin() { return origin; }
+    public Vector3d axisW() { return axisW; }
+    public Vector3d axisH() { return axisH; }
+    public double width() { return width; }
+    public double height() { return height; }
+
+    @Override
+    public int hashCode() {
+        int h = origin.hashCode();
+        h = 31 * h + axisW.hashCode();
+        h = 31 * h + axisH.hashCode();
+        long wb = Double.doubleToLongBits(width);
+        h = 31 * h + (int) (wb ^ (wb >>> 32));
+        long hb = Double.doubleToLongBits(height);
+        h = 31 * h + (int) (hb ^ (hb >>> 32));
+        return h;
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+        if (this == obj) return true;
+        if (!(obj instanceof PortalGeometry other)) return false;
+        return width == other.width && height == other.height
+                && origin.equals(other.origin) && axisW.equals(other.axisW) && axisH.equals(other.axisH);
+    }
+
+    @Override
+    public String toString() {
+        return "PortalGeometry[origin=" + origin + ", axisW=" + axisW + ", axisH=" + axisH
+                + ", width=" + width + ", height=" + height + "]";
+    }
+
     public Vector3d normal() {
-        return new Vector3d(axisW).cross(axisH, new Vector3d()).normalize();
+        return new Vector3d(normal);
     }
 
-    /** 点沿法向的有符号距离：进入侧为正，背面为负。 */
+    public Vector3d normalInto(Vector3d dest) {
+        return dest.set(normal);
+    }
+
+    /** 包内只读视图：仅供 com.aeroportal.portal 内部计算读取，调用方严禁修改。 */
+    Vector3d normalRef() {
+        return normal;
+    }
+
     public double signedDistance(Vector3d p) {
-        return new Vector3d(p).sub(origin).dot(normal());
+        return normal.dot(p.x - origin.x, p.y - origin.y, p.z - origin.z);
     }
 
-    /** 世界点 → 局部坐标 {@code (u, v, d)}。 */
     public Vector3d toLocal(Vector3d p) {
-        Vector3d rel = new Vector3d(p).sub(origin);
-        return new Vector3d(rel.dot(axisW), rel.dot(axisH), rel.dot(normal()));
+        return toLocal(p, new Vector3d());
     }
 
-    /** 局部坐标 {@code (u, v, d)} → 世界点。 */
+    public Vector3d toLocal(Vector3d p, Vector3d dest) {
+        double dx = p.x - origin.x, dy = p.y - origin.y, dz = p.z - origin.z;
+        return dest.set(axisW.dot(dx, dy, dz), axisH.dot(dx, dy, dz), normal.dot(dx, dy, dz));
+    }
+
     public Vector3d fromLocal(Vector3d local) {
-        return new Vector3d(origin)
-                .fma(local.x, axisW)
-                .fma(local.y, axisH)
-                .fma(local.z, normal());
+        return new Vector3d(origin).fma(local.x, axisW).fma(local.y, axisH).fma(local.z, normal);
     }
 
-    /**
-     * 浮点容差：门被旋转后 {@code toLocal} 的点积会有 ~1e-16 量级的误差，
-     * 精确比较会把"正好落在边界上"的点判成框外。方块尺度下 1e-12 完全可忽略。
-     */
-    private static final double BOUNDS_EPSILON = 1e-12;
+    public Vector3d fromLocal(Vector3d local, Vector3d dest) {
+        return dest.set(origin).fma(local.x, axisW).fma(local.y, axisH).fma(local.z, normal);
+    }
 
-    /** 局部 {@code (u, v)} 是否落在门面矩形内（含边界，容差 {@link #BOUNDS_EPSILON}）。 */
+    public Vector3d fromLocal(double u, double v, double d) {
+        return new Vector3d(origin).fma(u, axisW).fma(v, axisH).fma(d, normal);
+    }
+
+    public Vector3d fromLocal(double u, double v, double d, Vector3d dest) {
+        return dest.set(origin).fma(u, axisW).fma(v, axisH).fma(d, normal);
+    }
+
     public boolean containsLocal(double u, double v) {
         return u >= -BOUNDS_EPSILON && u <= width + BOUNDS_EPSILON
                 && v >= -BOUNDS_EPSILON && v <= height + BOUNDS_EPSILON;
     }
 
-    /**
-     * 返回同一物理矩形但法向翻转 180°（指向原背面）的等效门面几何，
-     * 供双面自适应渲染在背面观察时保持正面绕序与正确的进入侧朝向。
-     */
     public PortalGeometry flipped() {
         return new PortalGeometry(
                 new Vector3d(origin).fma(width, axisW),
@@ -84,9 +129,6 @@ public record PortalGeometry(Vector3d origin, Vector3d axisW, Vector3d axisH, do
                 height);
     }
 
-    /**
-     * 双面自适应：根据观察者位置处于门面的正侧还是背侧，返回法向朝向观察者的等效门面。
-     */
     public PortalGeometry facing(Vector3d observerPos) {
         if (observerPos == null || signedDistance(observerPos) >= 0.0) {
             return this;

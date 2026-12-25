@@ -32,7 +32,8 @@ public final class PortalMouthTracks {
     public static List<DiscoveredLocation> blockedFaces(BlockGetter world, BlockPos pos, BlockState state,
                                                          @Nullable TrackNodeLocation connectedTo) {
         TrackShape shape = state.getOptionalValue(TrackBlock.SHAPE).orElse(null);
-        if (!(world instanceof ServerLevel current) || (shape != TrackShape.XO && shape != TrackShape.ZO)) {
+        if (!(world instanceof ServerLevel current) || (shape != TrackShape.XO && shape != TrackShape.ZO)
+                || !CreateRailPortals.INSTANCE.hasStraightCrossings()) {
             return List.of();
         }
         ServerLevel level = connectedTo == null || current.dimension().equals(connectedTo.dimension)
@@ -43,7 +44,8 @@ public final class PortalMouthTracks {
 
         Direction along = shape == TrackShape.XO ? Direction.EAST : Direction.SOUTH;
         List<DiscoveredLocation> blocked = new ArrayList<>(2);
-        for (Direction towardRail : List.of(along, along.getOpposite())) {
+        for (int i = 0; i < 2; i++) {
+            Direction towardRail = i == 0 ? along : along.getOpposite();
             BlockPos rail = pos.relative(towardRail);
             if (isBoundMouth(level, rail, towardRail.getOpposite())) {
                 blocked.add(face(level, pos, state, towardRail));

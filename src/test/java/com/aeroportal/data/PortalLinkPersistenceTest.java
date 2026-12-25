@@ -4,6 +4,7 @@ import com.aeroportal.portal.PortalEndpoint;
 import com.aeroportal.portal.PortalFrameProvider;
 import com.aeroportal.portal.PortalLink;
 import com.aeroportal.portal.PortalLinkManager;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import net.minecraft.core.HolderLookup;
@@ -63,6 +64,66 @@ class PortalLinkPersistenceTest {
 
     private static CompoundTag saveToTag(PortalSavedData data) {
         return data.save(new CompoundTag(), NO_REGISTRIES);
+    }
+
+    @Test
+    void privateNamesFollowEachDirectionThroughRebindReloadRemovalAndUndo() {
+        var a = worldDoor(0, 64, 0, 3, 4);
+        var b = worldDoor(10, 30, 20, 3, 4);
+        var pair = UUID.randomUUID();
+        var owner = UUID.randomUUID();
+        var forward = new PortalLink(UUID.randomUUID(), pair, a, b, OVERWORLD, NETHER);
+        var reverse = new PortalLink(UUID.randomUUID(), pair, b, a, NETHER, OVERWORLD);
+        var data = new PortalSavedData();
+        data.put(forward);
+        data.put(reverse);
+        data.setOwner(forward.id(), owner);
+        assertEquals("", data.name(forward.id()));
+        assertTrue(data.rename(forward.id(), "基地北门"));
+        assertTrue(data.rename(reverse.id(), "Nether return"));
+        assertFalse(forward.toTag().contains("portalName"));
+        var moved = PortalLinkManager.rebindLink(forward, a, worldDoor(3, 64, 0, 3, 4));
+        data.put(moved);
+        var loaded = PortalSavedData.load(saveToTag(data), NO_REGISTRIES);
+        assertEquals("基地北门", loaded.name(forward.id()));
+        assertEquals("Nether return", loaded.name(reverse.id()));
+        var batch = List.of(loaded.snapshot(moved), loaded.snapshot(reverse));
+        assertTrue(loaded.remove(forward.id()));
+        assertEquals("", loaded.name(forward.id()));
+        assertFalse(loaded.restore(batch)); // Reverse link still exists, no partial restore.
+        assertFalse(loaded.links().containsKey(forward.id()));
+        assertEquals("Nether return", loaded.name(reverse.id()));
+        assertEquals(1, loaded.removeByPairId(pair));
+        assertEquals("", loaded.name(reverse.id()));
+        assertTrue(loaded.restore(batch));
+        assertEquals(batch, List.of(loaded.snapshot(moved), loaded.snapshot(reverse)));
+        assertTrue(loaded.editable(moved.id(), owner, false));
+        assertFalse(loaded.editable(reverse.id(), owner, false));
+    }
+
+    @Test
+    void badNamesDoNotInvalidateGeometryOrPersistAsClientText() {
+        var link = PortalLink.of(UUID.randomUUID(), worldDoor(0, 64, 0, 2, 3),
+                worldDoor(10, 64, 10, 2, 3), OVERWORLD, OVERWORLD);
+        var data = new PortalSavedData();
+        assertFalse(data.rename(link.id(), "Unknown"));
+        data.put(link);
+        var loaded = PortalSavedData.load(saveToTag(data), NO_REGISTRIES);
+        assertEquals("", loaded.name(link.id()));
+        assertTrue(loaded.rename(link.id(), "Spawn"));
+        assertTrue(loaded.isDirty());
+        loaded.setDirty(false);
+        assertTrue(loaded.rename(link.id(), "Spawn"));
+        for (var invalid : List.of("", "\n", "a\tb", "x".repeat(33))) {
+            assertFalse(loaded.rename(link.id(), invalid));
+        }
+        assertFalse(loaded.isDirty());
+        assertEquals("Spawn", loaded.name(link.id()));
+        var tag = saveToTag(loaded);
+        tag.getList("links", Tag.TAG_COMPOUND).getCompound(0).putString("portalName", "bad\nname");
+        var recovered = PortalSavedData.load(tag, NO_REGISTRIES);
+        assertEquals("", recovered.name(link.id()));
+        assertEquals(link, recovered.links().get(link.id()));
     }
 
     @Test

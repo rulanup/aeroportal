@@ -56,6 +56,7 @@ public record PortalLiftRoute(List<PortalLiftPath> hops, List<Shaft> shafts) {
 
     public static Optional<PortalLiftRoute> find(Collection<PortalLink> links, ResourceKey<Level> level,
                                                  BlockPos motor, int maxLength) {
+        if (links == null || links.isEmpty()) return Optional.empty();
         var hops = new ArrayList<PortalLiftPath>();
         var visited = new HashSet<UUID>();
         double ceiling = Double.POSITIVE_INFINITY;
@@ -80,7 +81,9 @@ public record PortalLiftRoute(List<PortalLiftPath> hops, List<Shaft> shafts) {
     public PortalLiftRoute fitting(Collection<BlockPos> blocks) {
         for (int i = 1; i < hops.size(); i++) {
             int angle = shafts.get(i).angle();
-            if (!hops.get(i).fits(blocks.stream().map(p -> PortalLiftPath.rotateLocal(p, angle)).toList())) {
+            List<BlockPos> rotated = new ArrayList<>(blocks.size());
+            for (BlockPos p : blocks) rotated.add(PortalLiftPath.rotateLocal(p, angle));
+            if (!hops.get(i).fits(rotated)) {
                 return prefix(i);
             }
         }

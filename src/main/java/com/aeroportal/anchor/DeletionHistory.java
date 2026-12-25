@@ -3,6 +3,7 @@ package com.aeroportal.anchor;
 import com.aeroportal.AeroPortals;
 import com.aeroportal.anchor.AnchorMath.Issue;
 import com.aeroportal.anchor.AnchorPlan.Side;
+import com.aeroportal.data.PortalSavedData;
 import com.aeroportal.data.PortalSavedData.OwnedLink;
 import com.aeroportal.net.FrameGlow;
 import com.aeroportal.portal.PortalLink;
@@ -50,8 +51,14 @@ public final class DeletionHistory {
             player.displayClientMessage(Component.translatable("anchor.aeroportal.delete." + key), true);
     }
 
-    static Issue remove(ServerPlayer player, PortalLinkManager links, PortalLink target, boolean single) {
+    private static boolean mayEdit(ServerPlayer player) {
+        return player.isAlive() && !player.isSpectator() && player.mayBuild();
+    }
+
+    public static Issue remove(ServerPlayer player, PortalLinkManager links, PortalLink target, boolean single) {
+        if (!mayEdit(player)) return Issue.DENIED;
         var store = links.data();
+        if (target == null || !target.equals(store.links().get(target.id()))) return Issue.STALE;
         UUID user = player.getUUID();
         boolean op = player.hasPermissions(2);
         var group = PortalRemovalService.samePair(target, links.all());
@@ -90,25 +97,45 @@ public final class DeletionHistory {
         return Issue.OK;
     }
 
-    static Issue restore(ServerPlayer player, PortalLinkManager links) {
+    /** Cheap UI hint. Never load chunks just to populate the undo button. */
+    public static boolean canUndo(ServerPlayer player) {
+        Entry entry = history.get(player.getUUID());
+        var links = AeroPortals.links();
+        return entry != null && now(player) < entry.until && links != null && mayEdit(player)
+                && checkRecords(links.data(), player.getUUID(), player.hasPermissions(2),
+                        entry.removed, entry.survivors) == Issue.OK;
+    }
+
+    static Issue checkRecords(PortalSavedData store, UUID user, boolean op,
+                              List<OwnedLink> removed, List<OwnedLink> survivors) {
+        for (var r : removed) {
+            if (!op && !user.equals(r.owner())) return Issue.DENIED;
+            if (store.links().containsKey(r.link().id())) return Issue.STALE;
+        }
+        // A renamed return link keeps its current name. Moving, reassigning, removing or
+        // replacing it invalidates the transaction, as does adding a new link to the pair.
+        var pair = removed.getFirst().link().pairId();
+        var live = store.links().values().stream().filter(l -> pair.equals(l.pairId())).toList();
+        if (live.size() != survivors.size()) return Issue.STALE;
+        for (int i = 0; i < live.size(); i++) {
+            var expected = survivors.get(i);
+            if (!expected.link().equals(live.get(i))
+                    || !Objects.equals(expected.owner(), store.snapshot(live.get(i)).owner())) return Issue.STALE;
+        }
+        return Issue.OK;
+    }
+
+    public static Issue restore(ServerPlayer player, PortalLinkManager links) {
         UUID user = player.getUUID();
         Entry entry = history.get(user);
         if (entry == null || now(player) >= entry.until) {
             history.remove(user);
             return Issue.NO_DELETION;
         }
-        if (!player.mayBuild() || player.isSpectator()) return Issue.DENIED;
-        boolean op = player.hasPermissions(2);
-        var store = links.data();
+        if (!mayEdit(player)) return Issue.DENIED;
+        Issue admission = checkRecords(links.data(), user, player.hasPermissions(2), entry.removed, entry.survivors);
+        if (admission != Issue.OK) return admission;
         var pair = entry.removed.getFirst().link().pairId();
-        for (var r : entry.removed) {
-            if (!op && !user.equals(r.owner())) return Issue.DENIED;
-            if (links.get(r.link().id()).isPresent()) return Issue.STALE;
-        }
-        // In particular, never resurrect a deleted half if its peer was removed, moved,
-        // reassigned, rebound, or replaced in the meantime.
-        var live = links.all().stream().filter(l -> pair.equals(l.pairId())).map(store::snapshot).toList();
-        if (!live.equals(entry.survivors)) return Issue.STALE;
         for (var site : entry.sites) {
             Issue issue = site.validate(player, links, pair);
             if (issue != Issue.OK) return issue;

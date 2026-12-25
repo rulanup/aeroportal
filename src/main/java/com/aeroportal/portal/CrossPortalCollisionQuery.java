@@ -52,44 +52,61 @@ public final class CrossPortalCollisionQuery {
         if (!(movement.lengthSqr() > MIN_MOVEMENT_SQR)) {
             return List.of();
         }
-        if (IN_QUERY.get()) {
+        // 保存进入前的重入标志；空门列表在任何 ThreadLocal.set 或对象分配之前提前返回。
+        boolean prev = IN_QUERY.get();
+        if (prev) {
+            return List.of();
+        }
+        Level level = entity.level();
+        boolean clientSide = level.isClientSide();
+        Collection<PortalLink> links = CrossPortalCollisionSources.linkView(clientSide);
+        if (links == null || links.isEmpty()) {
             return List.of();
         }
         IN_QUERY.set(Boolean.TRUE);
         try {
-            Level level = entity.level();
-            boolean clientSide = level.isClientSide();
-            Collection<PortalLink> links = CrossPortalCollisionSources.linkView(clientSide);
-            if (links.isEmpty()) {
-                return List.of();
-            }
-            double centerX = (box.minX + box.maxX) * 0.5;
-            double centerY = (box.minY + box.maxY) * 0.5;
-            double centerZ = (box.minZ + box.maxZ) * 0.5;
-            PortalFrameProvider provider = null;
-            List<VoxelShape> shapes = null;
-            for (PortalLink link : links) {
-                if (link == null) {
-                    continue;
-                }
-                if (!coarseHit(link.a(), centerX, centerY, centerZ, movement)
-                        && !coarseHit(link.b(), centerX, centerY, centerZ, movement)) {
-                    continue;
-                }
-                if (provider == null) {
-                    provider = CrossPortalCollisionSources.provider(clientSide);
-                    shapes = new ArrayList<>();
-                }
-                add(level, provider, link.a(), link.b(), box, centerX, centerY, centerZ, movement, shapes);
-                add(level, provider, link.b(), link.a(), box, centerX, centerY, centerZ, movement, shapes);
-                if (shapes.size() >= CrossPortalCollision.MAX_SHAPES) {
-                    break;
-                }
-            }
-            return shapes == null ? List.of() : shapes;
+            PortalFrameProvider provider = CrossPortalCollisionSources.provider(clientSide);
+            // 整次查询只建一次采样器（循环与 add 内均不再分配 lambda）。
+            CrossPortalCollision.BlockBoxSampler sampler = (pos, sink) -> sampleCollisionBoxes(level, pos, sink);
+            return collectShapes(links, provider, sampler, box, movement);
         } finally {
-            IN_QUERY.remove();
+            IN_QUERY.set(prev);
         }
+    }
+
+    /**
+     * 纯循环投影汇总（包级可见供纯 JUnit 与差分测试直接驱动，无需构造 {@link Entity}/{@link Level}）。
+     *
+     * <p>遍历顺序、两侧 {@code add} 顺序、{@code MAX_SHAPES} 提前终止位置、采样器调用语义与
+     * {@link #shapesFor} 完全一致；只把每条 link 已算好的 {@code coarseHit} 布尔结果传给 {@code add} 复用，
+     * 不再在循环或 {@code add} 内重复粗筛或新建 lambda。
+     */
+    static List<VoxelShape> collectShapes(Collection<PortalLink> links, PortalFrameProvider provider,
+                                          CrossPortalCollision.BlockBoxSampler sampler,
+                                          AABB box, Vec3 movement) {
+        double centerX = (box.minX + box.maxX) * 0.5;
+        double centerY = (box.minY + box.maxY) * 0.5;
+        double centerZ = (box.minZ + box.maxZ) * 0.5;
+        List<VoxelShape> shapes = null;
+        for (PortalLink link : links) {
+            if (link == null) {
+                continue;
+            }
+            boolean hitA = coarseHit(link.a(), centerX, centerY, centerZ, movement);
+            boolean hitB = coarseHit(link.b(), centerX, centerY, centerZ, movement);
+            if (!hitA && !hitB) {
+                continue;
+            }
+            if (shapes == null) {
+                shapes = new ArrayList<>();
+            }
+            add(provider, sampler, link.a(), link.b(), hitA, box, shapes);
+            add(provider, sampler, link.b(), link.a(), hitB, box, shapes);
+            if (shapes.size() >= CrossPortalCollision.MAX_SHAPES) {
+                break;
+            }
+        }
+        return shapes == null ? List.of() : shapes;
     }
 
     /**
@@ -161,23 +178,23 @@ public final class CrossPortalCollisionQuery {
         return Math.abs(extra) < Math.abs(base) ? extra : base;
     }
 
-    private static void add(Level level, PortalFrameProvider provider,
+    private static void add(PortalFrameProvider provider,
+                            CrossPortalCollision.BlockBoxSampler sampler,
                             PortalEndpoint sourceEndpoint, PortalEndpoint targetEndpoint,
-                            AABB box, double centerX, double centerY, double centerZ,
-                            Vec3 movement, List<VoxelShape> out) {
-        if (!coarseHit(sourceEndpoint, centerX, centerY, centerZ, movement)
+                            boolean sourceCoarseHit, AABB box, List<VoxelShape> out) {
+        if (!sourceCoarseHit || targetEndpoint == null
                 || !(targetEndpoint.space() instanceof FrameSpace.World)) {
             return;
         }
         PortalGeometry source = sourceEndpoint.resolve(provider);
+        // 粗筛通过后再做精确孔径带检查（当前补丁版 isWithinEntryBand 零分配），避免为框外实体解析 target。
         if (!CrossPortalCollision.isWithinEntryBand(source, box)) {
             return;
         }
         PortalGeometry target = targetEndpoint.resolve(provider);
-        List<AABB> projected = CrossPortalCollision.project(source, target, box,
-                (pos, sink) -> sampleCollisionBoxes(level, pos, sink));
-        for (AABB shape : projected) {
-            out.add(Shapes.create(shape));
+        List<AABB> projected = CrossPortalCollision.project(source, target, box, sampler);
+        for (int i = 0; i < projected.size(); i++) {
+            out.add(Shapes.create(projected.get(i)));
         }
     }
 

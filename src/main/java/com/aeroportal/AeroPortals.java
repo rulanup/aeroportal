@@ -220,8 +220,11 @@ public class AeroPortals {
         // **优先级必须留在默认（NORMAL）**：它是整个服务端唯一一处子层级姿态刷新，
         // PortalTeleportService 的传送/区块流式都排在它后面读这份索引。
         // 曾经把它一起挪到 LOWEST，结果是载具移动时门几何晚一 tick，实机表现为门抖一格。
-        com.aeroportal.compat.SableCompat.refresh(
-                event.getServer().overworld(), event.getServer().getTickCount());
+        // 未装 Sable 时不进入 refresh 内部（避免每 tick 拿两次 synchronized 锁并清空 5 张静态表）。
+        if (com.aeroportal.compat.SableCompat.isAvailable()) {
+            com.aeroportal.compat.SableCompat.refresh(
+                    event.getServer().overworld(), event.getServer().getTickCount());
+        }
         // 物理化重绑：门先建在世界里、之后 Sable 才把门框搬进子层级时，端点里冻结的 World
         // 坐标系已经过期。放在 refresh 之后（本 tick 的 access 已在索引里）、CreateCompat.tick
         // 之前（重绑触发的 onLinksChanged 能在同一 tick 的索引重建里被消费）。
@@ -261,6 +264,7 @@ public class AeroPortals {
     public void onPlayerLoggedOut(net.neoforged.neoforge.event.entity.player.PlayerEvent.PlayerLoggedOutEvent event) {
         if (event.getEntity() instanceof net.minecraft.server.level.ServerPlayer player) {
             com.aeroportal.teleport.PortalViewStreamer.forget(player);
+            AeroPortalsNetwork.forgetPlayerSubscribe(player.getUUID());
             com.aeroportal.server.CrossPortalDiggingService.onPlayerRemoved(player);
             com.aeroportal.server.CrossPortalContainerSession.forget(player);
         }
@@ -275,6 +279,7 @@ public class AeroPortals {
                 com.aeroportal.compat.SablePlots.leaveDimension(previous, player.getUUID());
             }
             com.aeroportal.teleport.PortalViewStreamer.forget(player);
+            AeroPortalsNetwork.forgetPlayerSubscribe(player.getUUID());
             com.aeroportal.server.CrossPortalDiggingService.onPlayerRemoved(player);
             com.aeroportal.server.CrossPortalContainerSession.forget(player);
         }
@@ -292,6 +297,8 @@ public class AeroPortals {
         com.aeroportal.teleport.RemoteEntityStreamer.reset();
         com.aeroportal.server.CrossPortalDiggingService.reset();
         com.aeroportal.server.CrossPortalContainerSession.reset();
+        com.aeroportal.server.CrossPortalInteractionService.reset();
+        AeroPortalsNetwork.resetServerState();
         com.aeroportal.server.CrossPortalSoundForwarder.reset();
     }
 

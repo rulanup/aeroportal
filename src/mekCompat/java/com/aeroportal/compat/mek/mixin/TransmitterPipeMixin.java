@@ -31,7 +31,7 @@ abstract class TransmitterPipeMixin {
         if (cir.getReturnValue() != null || !(tx.getLevel() instanceof ServerLevel level)) return;
         var other = PipeLinks.peer(level, tx.getBlockPos(), side);
         if (other == null) return;
-        if (tx instanceof LogisticalTransporterBase && MekPipes.compatible(tx, side)) {
+        if (tx instanceof LogisticalTransporterBase && MekPipes.compatible(tx, other)) {
             cir.setReturnValue(new PortalInventory(new PipeLinks.Face(level, tx.getBlockPos(), side)));
         } else if (tx instanceof MechanicalPipe && other.kind() == PipeLinks.Kind.CREATE) {
             cir.setReturnValue(other.adapter().fluid(other.face()));

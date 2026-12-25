@@ -23,8 +23,11 @@ import org.joml.Vector3d;
  * 见 {@code docs/FRAME-VELOCITY.md} 第 2 节。本类的价值是在拿不到直供速度时给出一个
  * 可测试、可替换的退化实现。
  *
- * <p><b>线程模型：单线程。</b>内部无锁，只在服务端 tick 线程使用。客户端渲染帧若也要速度，
- * 必须另建实例，否则会与服务端采样互相覆盖（表现是速度偶尔归零，见 {@link #observe} 的 dt 约定）。
+ * <p><b>线程模型：实例级 {@code synchronized} 保护内部 Map。</b>公开实例方法（{@link #observe}、
+ * {@link #forget}、{@link #clear}、{@link #lastKnown}、{@link #prune}）均在实例监视器上互斥执行，
+ * 防止多线程并发采样与 {@code forget}/{@code prune} 造成 {@code HashMap}/{@code LinkedHashMap} 结构破坏或 CME。
+ * 同一实例被不同侧共享时，{@code tick} 计数器仍应由调用方保证一致（不同侧独立计数时请各自持有实例，
+ * 否则跨来源的乱序 tick 会按 {@code dt <= 0} 规则返回 ZERO 且不覆盖基准样本）。
  *
  * <p>行为约定（每一条都有对应测试）：
  * <ul>
@@ -101,7 +104,7 @@ public final class PoseDiffVelocityTracker {
      * @param tick 调用方的单调 tick 计数
      * @return 速度场；首次采样、dt 非法、数据退化时均为 {@link FrameVelocity#ZERO}
      */
-    public FrameVelocity observe(UUID id, Pose pose, long tick) {
+    public synchronized FrameVelocity observe(UUID id, Pose pose, long tick) {
         if (id == null || pose == null) {
             return FrameVelocity.ZERO;
         }
@@ -121,14 +124,14 @@ public final class PoseDiffVelocityTracker {
     }
 
     /** 丢弃某个参考系的历史。船被销毁/子层级卸载时调用，避免条目一直占着容量。 */
-    public void forget(UUID id) {
+    public synchronized void forget(UUID id) {
         if (id != null) {
             samples.remove(id);
             lastVelocity.remove(id);
         }
     }
 
-    public void clear() {
+    public synchronized void clear() {
         samples.clear();
         lastVelocity.clear();
     }
@@ -138,7 +141,7 @@ public final class PoseDiffVelocityTracker {
      *
      * <p>语义是"已知为零"而不是"不知道"——调用方按零速度处理即可，不需要 Optional。
      */
-    public FrameVelocity lastKnown(UUID id) {
+    public synchronized FrameVelocity lastKnown(UUID id) {
         if (id == null) {
             return FrameVelocity.ZERO;
         }
@@ -154,27 +157,33 @@ public final class PoseDiffVelocityTracker {
      *
      * @param maxEntries 新的上限；负数按 0 处理，0 表示清空
      */
-    public void prune(int maxEntries) {
+    public synchronized void prune(int maxEntries) {
         this.maxEntries = Math.max(0, maxEntries);
-        trim();
+        trim(true);
     }
 
     /** 记录样本并刷新它的"最近采样"位置。 */
     private void remember(UUID id, Pose pose, long tick) {
         samples.remove(id);
         samples.put(id, new Sample(pose, tick));
-        trim();
+        trim(false);
     }
 
-    /** 从头部（最久未采样）淘汰，直到不超过上限。 */
-    private void trim() {
-        Iterator<Map.Entry<UUID, Sample>> it = samples.entrySet().iterator();
-        while (samples.size() > maxEntries && it.hasNext()) {
-            it.next();
-            it.remove();
+    /** 从头部（最久未采样）淘汰，直到不超过上限。forceClean 用于 prune，保证 lastVelocity 与 samples 键集严格同步。 */
+    private void trim(boolean forceClean) {
+        boolean evicted = false;
+        if (samples.size() > maxEntries) {
+            Iterator<Map.Entry<UUID, Sample>> it = samples.entrySet().iterator();
+            while (samples.size() > maxEntries && it.hasNext()) {
+                it.next();
+                it.remove();
+                evicted = true;
+            }
         }
-        // 速度缓存跟着样本一起淘汰，否则被裁掉的参考系还会留一条永远不会更新的速度
-        lastVelocity.keySet().retainAll(samples.keySet());
+        // 仅在真的淘汰了样本或显式 prune 时才同步清理速度缓存（热路径平时 O(1) 跳过 retainAll）
+        if (evicted || forceClean) {
+            lastVelocity.keySet().retainAll(samples.keySet());
+        }
     }
 
     /** 由两次采样与 tick 差算出速度场。 */

@@ -21,9 +21,9 @@ package com.aeroportal.frame;
  *       否则一旦调用方开始声明范围，漏掉的船就再也没机会被索引到——门会永远停在
  *       上一帧的位置。间隔 {@link #DEFAULT_FORCED_SCAN_INTERVAL_TICKS} 是防抖：
  *       一条指向已销毁子层级的陈旧门链会每帧都 miss，不能让它把回扫变成每帧一次。</li>
+ *   <li><b>索引为空 → 按周期节流的全量</b>。首帧（从未做过全量）立即全量建立索引；
+ *       若索引一直为空（例如世界本来就没有子层级），则每 {@code fullScanInterval} tick 最多补扫一次。</li>
  *   <li><b>有声明范围 → 只查范围</b>。这是主路径，也是收益来源。</li>
- *   <li><b>索引为空 → 必须全量</b>。首帧、切换维度、Sable 刚装上都属于这种情况；
- *       没有这条，声明了范围的调用方在第一个 tick 会拿到一个空索引。</li>
  *   <li><b>周期全量回扫</b>：没人声明范围时（现有两个调用点就是这种），
  *       保留每 {@link #DEFAULT_FULL_SCAN_INTERVAL_TICKS} tick 一次的保守路径。
  *       这是本次改动的下限保证：即使调用方一行都不改，枚举频率也从"每 tick"降到"每 N tick"。</li>
@@ -116,13 +116,14 @@ public final class SubLevelRefreshPolicy {
         if (missPending && elapsedSinceFullScan(tick) >= forcedScanInterval) {
             return record(Mode.FULL, tick);
         }
-        // 2) 主路径：调用方声明了范围，就只查范围
+        // 2) 索引为空：首帧立即全量建立索引；若世界本就没有子层级（索引保持为空），
+        //    后续补扫受 fullScanInterval 节流，避免每个 tick 都对全世界做一次空扫。
+        if (indexEmpty && (lastFullScanTick == Long.MIN_VALUE || elapsedSinceFullScan(tick) >= fullScanInterval)) {
+            return record(Mode.FULL, tick);
+        }
+        // 3) 主路径：调用方声明了范围，就只查范围
         if (hasDeclaredRanges) {
             return record(Mode.RANGED, tick);
-        }
-        // 3) 索引为空：首帧/换维度/Sable 刚就绪，必须建立一次索引
-        if (indexEmpty) {
-            return record(Mode.FULL, tick);
         }
         // 4) 无人声明范围时的周期回扫（现有调用点的兜底下限）
         if (elapsedSinceFullScan(tick) >= fullScanInterval) {

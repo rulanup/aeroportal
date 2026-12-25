@@ -1,5 +1,6 @@
 package com.aeroportal.client;
 
+import com.aeroportal.compat.iris.IrisPortal;
 import com.aeroportal.compat.sodium.SodiumView;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
@@ -10,6 +11,7 @@ import net.minecraft.client.renderer.ItemBlockRenderTypes;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.block.BlockRenderDispatcher;
+import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.RenderShape;
@@ -34,6 +36,7 @@ final class RemoteChunkMesh {
     static final int VERTICES_PER_QUAD = 4;
 
     private final Map<Batch, float[]> groups;
+    private final Map<Batch, int[]> materials;
     private final int quads;
     private RemoteGpuMesh uploaded;
     /** 烘焙时减掉的锚点（世界坐标）。顶点存的是「相对锚点」的坐标，避免大世界坐标在 float 里抖。 */
@@ -43,7 +46,13 @@ final class RemoteChunkMesh {
 
     private RemoteChunkMesh(Map<Batch, float[]> groups, int quads,
                             double anchorX, double anchorY, double anchorZ) {
+        this(groups, quads, anchorX, anchorY, anchorZ, Map.of());
+    }
+
+    private RemoteChunkMesh(Map<Batch, float[]> groups, int quads,
+                            double anchorX, double anchorY, double anchorZ, Map<Batch, int[]> materials) {
         this.groups = groups;
+        this.materials = materials;
         this.quads = quads;
         this.anchorX = anchorX;
         this.anchorY = anchorY;
@@ -64,8 +73,26 @@ final class RemoteChunkMesh {
         return quads;
     }
 
+    private boolean hasFailedUpload;
+    private long lastFailedUploadFrame;
+
     RemoteGpuMesh uploaded() {
-        if (uploaded == null) uploaded = RemoteGpuMesh.upload(this, groups, anchorX, anchorY, anchorZ);
+        if (uploaded != null) {
+            return uploaded;
+        }
+        // GPU 96 MiB 预算满导致 upload 返回 null 时，同一帧内后续 pass 不再重复空跑 upload；
+        // 下一帧 frameId 变化后自然重试（预算或缓存状态可能已释放），绝不永久禁用 GPU 缓存。
+        long currentFrame = RemoteMeshCache.frameId();
+        if (hasFailedUpload && lastFailedUploadFrame == currentFrame) {
+            return null;
+        }
+        uploaded = RemoteGpuMesh.upload(this, groups, anchorX, anchorY, anchorZ);
+        if (uploaded == null) {
+            hasFailedUpload = true;
+            lastFailedUploadFrame = currentFrame;
+        } else {
+            hasFailedUpload = false;
+        }
         return uploaded;
     }
 
@@ -74,6 +101,7 @@ final class RemoteChunkMesh {
             uploaded.close();
             uploaded = null;
         }
+        hasFailedUpload = false;
     }
 
     boolean isEmpty() {
@@ -179,49 +207,92 @@ final class RemoteChunkMesh {
         RandomSource random = RandomSource.create();
         int baseX = chunkX << 4;
         int baseZ = chunkZ << 4;
-        for (int section = 0; section < sectionCount; section++) {
-            if (!sectionHasBlocks.test(section)) {
-                continue;
-            }
-            int sectionY = sectionBaseY.applyAsInt(section);
-            for (int dy = 0; dy < 16; dy++) {
-                int y = sectionY + dy;
-                if (y < minY || y >= maxY) {
+        boolean iris = IrisPortal.inView();
+        var ids = iris ? IrisMaterials.ids() : null;
+        boolean separateAo = iris && IrisMaterials.separateAo();
+        if (iris) {
+            // Match the section coordinate frame of Iris's mid-block encoder, including on plots.
+            anchorX = baseX;
+            anchorY = minY;
+            anchorZ = baseZ;
+        }
+        // 整个烘焙只 push 一次外层基准姿态，循环内原地写 last.pose 平移（等价于原每次 push+translate+pop 的矩阵值），
+        // finally 成对 pop 保证异常路径也平衡。MutableBlockPos 循环复用，避免每格 new BlockPos 与 6 邻 relative 分配。
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos neighbor = new BlockPos.MutableBlockPos();
+        poseStack.pushPose();
+        try {
+            for (int section = 0; section < sectionCount; section++) {
+                if (!sectionHasBlocks.test(section)) {
                     continue;
                 }
-                for (int dz = 0; dz < 16; dz++) {
-                    for (int dx = 0; dx < 16; dx++) {
-                        BlockPos pos = new BlockPos(baseX + dx, y, baseZ + dz);
-                        BlockState state = view.getBlockState(pos);
-                        if (state.isAir() || state.getRenderShape() == RenderShape.INVISIBLE) {
-                            continue;
+                int sectionY = sectionBaseY.applyAsInt(section);
+                // 每 section 内复用 RenderType -> Capture/Batch：同一 section 内同 layer 共享同一 Batch 键对象，
+                // 外层 captures（LinkedHashMap）仅在每 (layer, sectionY) 首次遇到时按原顺序插入 -> groups 顺序与原先完全一致。
+                Map<RenderType, Capture> sectionCaptures = new java.util.HashMap<>(4);
+                for (int dy = 0; dy < 16; dy++) {
+                    int y = sectionY + dy;
+                    if (y < minY || y >= maxY) {
+                        continue;
+                    }
+                    for (int dz = 0; dz < 16; dz++) {
+                        for (int dx = 0; dx < 16; dx++) {
+                            pos.set(baseX + dx, y, baseZ + dz);
+                            BlockState state = view.getBlockState(pos);
+                            if (iris && !state.getFluidState().isEmpty()) {
+                                var fluid = state.getFluidState();
+                                var layer = ItemBlockRenderTypes.getRenderLayer(fluid);
+                                var capture = sectionCaptures.get(layer);
+                                if (capture == null) {
+                                    Batch batch = new Batch(layer, sectionY >> 4);
+                                    capture = new Capture(iris, separateAo);
+                                    sectionCaptures.put(layer, capture);
+                                    captures.put(batch, capture);
+                                }
+                                int id = ids == null ? -1 : ids.getOrDefault(fluid.createLegacyBlock(), -1);
+                                capture.material = IrisMaterials.pack(id, true, dx, y, dz);
+                                capture.offsetY = sectionY - minY;
+                                dispatcher.renderLiquid(pos, view, capture, state, fluid);
+                                capture.offsetY = 0;
+                            }
+                            if (state.isAir() || state.getRenderShape() == RenderShape.INVISIBLE) {
+                                continue;
+                            }
+                            if (state.canOcclude() && occludedOnAllSides(view, pos, neighbor)) {
+                                continue;
+                            }
+                            RenderType type = ItemBlockRenderTypes.getChunkRenderType(state);
+                            Capture capture = sectionCaptures.get(type);
+                            if (capture == null) {
+                                Batch batch = new Batch(type, sectionY >> 4);
+                                capture = new Capture(iris, separateAo);
+                                sectionCaptures.put(type, capture);
+                                captures.put(batch, capture);
+                            }
+                            if (iris) capture.material = IrisMaterials.pack(ids == null ? -1 : ids.getOrDefault(state, -1),
+                                    false, dx, y, dz);
+                            var stackPose = poseStack.last();
+                            var mat = stackPose.pose();
+                            mat.identity();
+                            // PoseStack.translate(double...) 内部先转 float 再在 identity 矩阵上做平移：结果完全一致
+                            mat.m30((float) (pos.getX() - anchorX));
+                            mat.m31((float) (pos.getY() - anchorY));
+                            mat.m32((float) (pos.getZ() - anchorZ));
+                            stackPose.normal().identity();
+                            dispatcher.renderBatched(state, pos, view, poseStack, capture, true, random);
                         }
-                        if (state.canOcclude() && occludedOnAllSides(view, pos)) {
-                            continue;
-                        }
-                        RenderType type = ItemBlockRenderTypes.getChunkRenderType(state);
-                        Batch batch = new Batch(type, sectionY >> 4);
-                        Capture capture = captures.computeIfAbsent(batch, ignored -> new Capture());
-                        // 每个方块必须先平移到自己在世界坐标里的位置（与顶层 -anchor 平移叠加后
-                        // 得到「世界坐标 - 锚点」），再烘焙，结束后立刻弹栈还原到区块基准姿态；
-                        // 之前这里漏了逐方块的 pushPose/translate/popPose，导致整区块方块全部
-                        // 叠在同一个锚点附近的同一个点上。
-                        poseStack.pushPose();
-                        // Subtract before conversion to float. Sable plots lie beyond exact float integers.
-                        poseStack.translate(pos.getX() - anchorX, pos.getY() - anchorY, pos.getZ() - anchorZ);
-                        // Use the model's own side-occlusion rules. In particular, a surface block in
-                        // a solid wall needs no internal faces. Unknown neighbours read as air.
-                        dispatcher.renderBatched(state, pos, view, poseStack, capture, true, random);
-                        poseStack.popPose();
                     }
                 }
             }
+        } finally {
+            poseStack.popPose();
         }
         if (captures.isEmpty()) {
             return new RemoteChunkMesh(Map.of(), 0, anchorX, anchorY, anchorZ);
         }
         // 本地烘焙没有区段级空判据，整段空气会白扫，但不影响正确性
         Map<Batch, float[]> groups = new LinkedHashMap<>();
+        Map<Batch, int[]> materials = iris ? new LinkedHashMap<>() : Map.of();
         int quads = 0;
         for (Map.Entry<Batch, Capture> entry : captures.entrySet()) {
             float[] data = entry.getValue().toArray();
@@ -229,14 +300,21 @@ final class RemoteChunkMesh {
                 continue;
             }
             groups.put(entry.getKey(), data);
+            if (iris) materials.put(entry.getKey(), java.util.Arrays.copyOf(entry.getValue().materials,
+                    data.length / FLOATS_PER_VERTEX / VERTICES_PER_QUAD));
             quads += data.length / FLOATS_PER_VERTEX / VERTICES_PER_QUAD;
         }
-        return new RemoteChunkMesh(groups, quads, anchorX, anchorY, anchorZ);
+        return new RemoteChunkMesh(groups, quads, anchorX, anchorY, anchorZ, materials);
     }
 
-    private static boolean occludedOnAllSides(RemoteBlockView view, BlockPos pos) {
-        for (net.minecraft.core.Direction direction : net.minecraft.core.Direction.values()) {
-            if (!view.getBlockState(pos.relative(direction)).canOcclude()) {
+    private static final net.minecraft.core.Direction[] BAKE_DIRECTIONS = net.minecraft.core.Direction.values();
+
+    private static boolean occludedOnAllSides(RemoteBlockView view, BlockPos pos,
+                                               BlockPos.MutableBlockPos neighbor) {
+        for (net.minecraft.core.Direction direction : BAKE_DIRECTIONS) {
+            neighbor.set(pos.getX() + direction.getStepX(),
+                    pos.getY() + direction.getStepY(), pos.getZ() + direction.getStepZ());
+            if (!view.getBlockState(neighbor).canOcclude()) {
                 return false;
             }
         }
@@ -253,22 +331,48 @@ final class RemoteChunkMesh {
      */
     static int drawRemaining(List<RemoteGpuMesh.Draw> draws, MultiBufferSource buffers, SodiumView view,
                              double cameraX, double cameraY, double cameraZ) {
+        return drawRemaining(draws, buffers, view, cameraX, cameraY, cameraZ, null);
+    }
+
+    static int drawRemaining(List<RemoteGpuMesh.Draw> draws, MultiBufferSource buffers, SodiumView view,
+                             double cameraX, double cameraY, double cameraZ, MultiBufferSource.BufferSource owner) {
         // An immediate buffer flushes on layer changes. Finish opaque geometry for ALL columns
         // before sorting glass so it blends against the actual scenery, even on the CPU fallback.
         if (draws.isEmpty()) return 0;
         int drawn = 0;
-        for (RenderType layer : RenderType.chunkBufferLayers()) {
-            VertexConsumer consumer = null;
-            for (var draw : draws) {
-                if (draw.mesh() != null && RemoteGpuMesh.opaque(layer)) continue;
-                var mesh = draw.source();
-                for (Batch batch : mesh.groups.keySet()) {
-                    if (batch.layer() != layer) continue;
-                    if (consumer == null) consumer = buffers.getBuffer(layer);
-                    drawn += mesh.drawLayer(layer, view == null ? sy -> true
-                            : sy -> !view.built(draw.cx(), sy, draw.cz()), consumer, cameraX, cameraY, cameraZ);
-                    break;
+        boolean iris = owner != null && IrisPortal.inView();
+        String previous = iris ? IrisPortal.phase() : null;
+        String appliedPhase = previous;
+        try {
+            for (RenderType layer : RenderType.chunkBufferLayers()) {
+                if (iris && !IrisMaterials.accepts(layer)) continue;
+                VertexConsumer consumer = null;
+                for (var draw : draws) {
+                    if (draw.mesh() != null && RemoteGpuMesh.opaque(layer)) continue;
+                    var mesh = draw.source();
+                    for (Batch batch : mesh.groups.keySet()) {
+                        if (batch.layer() != layer) continue;
+                        if (consumer == null) {
+                            if (iris) {
+                                String nextPhase = IrisMaterials.phase(layer);
+                                if (nextPhase != null && !nextPhase.equals(appliedPhase)) {
+                                    IrisPortal.phase(nextPhase);
+                                    appliedPhase = nextPhase;
+                                }
+                            }
+                            consumer = buffers.getBuffer(layer);
+                        }
+                        drawn += mesh.drawLayer(layer, view == null ? sy -> true
+                                : sy -> !view.built(draw.cx(), sy, draw.cz()), consumer, cameraX, cameraY, cameraZ);
+                        break;
+                    }
                 }
+                // Select the shader at flush time, before switching to the next layer.
+                if (iris && consumer != null) owner.endBatch();
+            }
+        } finally {
+            if (iris && appliedPhase != null && !appliedPhase.equals(previous) && previous != null) {
+                IrisPortal.phase(previous);
             }
         }
         return drawn;
@@ -278,6 +382,16 @@ final class RemoteChunkMesh {
         return java.util.Collections.unmodifiableSet(groups.keySet());
     }
 
+    /** 所有批次所在区段均已被 Sodium 原生列表构建（普通 for 循环，替代 stream/allMatch 管道分配）。 */
+    boolean allSectionsBuilt(SodiumView view, int cx, int cz) {
+        for (Batch batch : groups.keySet()) {
+            if (!view.built(cx, batch.sectionY(), cz)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** Reuse the exact cached vertices; selection is by source section, never by a face's Y. */
     int drawLayer(RenderType layer, java.util.function.IntPredicate missingSection, VertexConsumer consumer,
                   double cameraX, double cameraY, double cameraZ) {
@@ -285,7 +399,14 @@ final class RemoteChunkMesh {
         for (Map.Entry<Batch, float[]> entry : groups.entrySet()) {
             if (entry.getKey().layer() != layer || !missingSection.test(entry.getKey().sectionY())) continue;
             float[] data = entry.getValue();
+            int[] material = materials.get(entry.getKey());
+            int ox = (int) Math.round(anchorX - cameraX);
+            int oy = (int) Math.round((entry.getKey().sectionY() << 4) - cameraY);
+            int oz = (int) Math.round(anchorZ - cameraZ);
             for (int i = 0; i + FLOATS_PER_VERTEX <= data.length; i += FLOATS_PER_VERTEX) {
+                if (material != null && i % (FLOATS_PER_VERTEX * VERTICES_PER_QUAD) == 0) {
+                    IrisMaterials.begin(consumer, material[i / (FLOATS_PER_VERTEX * VERTICES_PER_QUAD)], ox, oy, oz);
+                }
                 consumer.addVertex(
                                 cameraRelative(data[i], cameraX, anchorX),
                                 cameraRelative(data[i + 1], cameraY, anchorY),
@@ -295,6 +416,7 @@ final class RemoteChunkMesh {
                         .setColor((int) data[i + 7], (int) data[i + 8], (int) data[i + 9], (int) data[i + 10])
                         .setNormal(data[i + 11], data[i + 12], data[i + 13]);
             }
+            if (material != null) IrisMaterials.end(consumer);
             drawnQuads += data.length / FLOATS_PER_VERTEX / VERTICES_PER_QUAD;
         }
         return drawnQuads;
@@ -310,10 +432,38 @@ final class RemoteChunkMesh {
         // A dense array avoids one allocation per captured vertex during a remote rebuild.
         private float[] data = new float[64 * FLOATS_PER_VERTEX];
         private int base = -FLOATS_PER_VERTEX;
+        private int[] materials;
+        private int material, offsetY;
+        private final boolean separateAo;
+        private static final float[] WHITE = {1, 1, 1, 1};
+
+        private Capture(boolean iris, boolean separateAo) {
+            if (iris) materials = new int[16];
+            this.separateAo = separateAo;
+        }
+
+        @Override
+        public void putBulkData(PoseStack.Pose pose, BakedQuad quad, float[] brightness,
+                                float r, float g, float b, float a, int[] lights, int overlay, boolean readColor) {
+            int start = base + FLOATS_PER_VERTEX;
+            VertexConsumer.super.putBulkData(pose, quad, separateAo ? WHITE : brightness,
+                    r, g, b, a, lights, overlay, readColor);
+            if (!separateAo) return;
+            // The shader pack applies AO after material lighting. Keep the tint unshaded in RGB.
+            for (int i = 0; i < 4; i++) {
+                int alpha = start + i * FLOATS_PER_VERTEX + 10;
+                data[alpha] = Math.round(data[alpha] * brightness[i]);
+            }
+        }
 
         private void begin() {
             base += FLOATS_PER_VERTEX;
             if (base + FLOATS_PER_VERTEX > data.length) data = java.util.Arrays.copyOf(data, data.length * 2);
+            if (materials != null && base % (FLOATS_PER_VERTEX * VERTICES_PER_QUAD) == 0) {
+                int index = base / (FLOATS_PER_VERTEX * VERTICES_PER_QUAD);
+                if (index == materials.length) materials = java.util.Arrays.copyOf(materials, index * 2);
+                materials[index] = material;
+            }
         }
 
         private void ensureVertex() {
@@ -324,7 +474,7 @@ final class RemoteChunkMesh {
         public VertexConsumer addVertex(float x, float y, float z) {
             begin();
             data[base] = x;
-            data[base + 1] = y;
+            data[base + 1] = y + offsetY;
             data[base + 2] = z;
             data[base + 5] = 0.0F;
             data[base + 6] = 0.0F;

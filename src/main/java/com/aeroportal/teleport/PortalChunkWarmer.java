@@ -53,11 +53,13 @@ public final class PortalChunkWarmer {
     /**
      * 预热票据的有效期（tick）。
      *
-     * <p><b>不能是 0（永不过期）：</b>{@code MinecraftServer#stopServer} 在存世界前有一个
-     * {@code while (...hasWork())} 循环，而 {@code ChunkMap#hasWork()} 包含
-     * {@code distanceManager.hasTickets()}；{@code removeTicketsOnClosing()} 只清
-     * UNKNOWN/POST_TELEPORT。于是"永不过期"的票据会让停服循环永远转下去（实测挂死 20 分钟）。
-     * 这里给一个有界有效期，由 {@link #REFRESH_INTERVAL_TICKS} 定期续期。
+     * <p><b>保持有界正超时 + 显式释放：</b>{@code Ticket#timedOut} 对 timeout=0 永不判超时
+     * （运行时 {@code DistanceManager#purgeStaleTickets} 不会回收 timeout=0 的票，只有显式
+     * {@code removeRegionTicket} 才移除）。另经 NeoForge 21.1.249 源码核对，
+     * {@code removeTicketsOnClosing()} 在停服 drain 循环中移除的是除 {@code UNKNOWN} 与
+     * {@code POST_TELEPORT} <b>以外</b>的所有票据（保留这两种，而非只清这两种）。
+     * 有界正超时由 {@link #REFRESH_INTERVAL_TICKS} 定期续期，能在异常停推/漏释放时自动过期回收；
+     * 停服前再通过 {@link #releaseAll} 提前分批归还票据，避免停服 drain 首圈一次性集中掉票。
      */
     static final int TICKET_TIMEOUT_TICKS = 60;
 

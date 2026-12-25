@@ -84,7 +84,7 @@ public final class CrossPortalContainerSession {
      * 让「续期」有机会发生，避免边界上出现一 tick 的空档把菜单踢掉。
      */
     public static boolean matches(Player player, Level level, BlockPos pos) {
-        if (player == null || level == null || pos == null) {
+        if (player == null || level == null || pos == null || SESSIONS.isEmpty()) {
             return false;
         }
         Session session = SESSIONS.get(player.getUUID());

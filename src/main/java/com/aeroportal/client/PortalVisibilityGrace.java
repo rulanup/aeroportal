@@ -63,9 +63,15 @@ public final class PortalVisibilityGrace {
         boolean occludes(UUID candidatePair, PortalEndpoint candidate, PortalGeometry rendered,
                          Vector3d eye, Vector3fc look) {
             if (!pair.equals(candidatePair) || !endpoint.equals(candidate)) return false;
-            var local = rendered.toLocal(eye);
-            if (sign * local.z >= 0 || !rendered.containsLocal(local.x, local.y)) return false;
-            return sign * rendered.normal().dot(look.x(), look.y(), look.z()) > 0;
+            Vector3d w = rendered.axisW(), h = rendered.axisH(), o = rendered.origin();
+            // cross(h, dest) 只写 dest 不改 w；一次算好单位法向供局部 z 与视线点积共用，
+            // 避免 toLocal + normal() 合计 6 个 Vector3d 分配（现仅 1 个法向局部向量）。
+            Vector3d n = w.cross(h, new Vector3d()).normalize();
+            double dx = eye.x - o.x, dy = eye.y - o.y, dz = eye.z - o.z;
+            double localZ = n.dot(dx, dy, dz);
+            double localX = w.dot(dx, dy, dz), localY = h.dot(dx, dy, dz);
+            if (sign * localZ >= 0 || !rendered.containsLocal(localX, localY)) return false;
+            return sign * n.dot(look.x(), look.y(), look.z()) > 0;
         }
     }
 

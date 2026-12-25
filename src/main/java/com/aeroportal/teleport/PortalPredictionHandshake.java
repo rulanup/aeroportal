@@ -56,15 +56,21 @@ public final class PortalPredictionHandshake {
     }
     /** Returns expired owners once; only the service may decide whether a real witness remains safe. */
     public Set<UUID> expire(long gameTime) {
+        if (pending.isEmpty() && confirmed.isEmpty() && recovered.isEmpty()) return Set.of();
         Set<UUID> expired=new HashSet<>();
         pending.entrySet().removeIf(e->{
             boolean remove=gameTime>e.getValue().expiresAt();
             if(remove)expired.add(e.getKey());
             return remove;
         });
-        confirmed.entrySet().removeIf(e->gameTime>e.getValue().expiresAt());
-        recovered.entrySet().removeIf(e->gameTime>e.getValue().expiresAt());
-        return Set.copyOf(expired);
+        if(!confirmed.isEmpty())confirmed.entrySet().removeIf(e->gameTime>e.getValue().expiresAt());
+        if(!recovered.isEmpty())recovered.entrySet().removeIf(e->gameTime>e.getValue().expiresAt());
+        return expired.isEmpty() ? Set.of() : Set.copyOf(expired);
+    }
+
+    /** O(1) 判断握手内部是否还有任何状态（供零门 tick 早退判断使用）。 */
+    public boolean isEmpty() {
+        return pending.isEmpty() && confirmed.isEmpty() && recovered.isEmpty() && lastSequence.isEmpty();
     }
     /** Call before sending a fallback packet so reentrant/late confirmations cannot apply it again. */
     public void onFallbackApplied(UUID player,UUID portalId,boolean sideA,long gameTime) {

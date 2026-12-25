@@ -1,6 +1,7 @@
 package com.aeroportal.client;
 
 import com.aeroportal.compat.sodium.SodiumCompat;
+import com.aeroportal.compat.iris.IrisPortal;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
@@ -43,7 +44,7 @@ public final class PortalTerrainBridge {
     private static List<Replay> pending = List.of();
     private static Object world;
     private static Vector3d exit;
-    private static boolean frameActive;
+    private static boolean frameActive, shaderHandoff;
     private static ByteBufferBuilder scratch;
     private static MultiBufferSource.BufferSource buffers;
     private static int frames, quads, missingSections;
@@ -76,6 +77,7 @@ public final class PortalTerrainBridge {
         }
         world = mc.level;
         exit = new Vector3d(feet);
+        shaderHandoff = IrisPortal.active();
         STATE.begin(world, tick, nanos);
         outcome = "armed";
     }
@@ -91,7 +93,14 @@ public final class PortalTerrainBridge {
             stop("world-or-position-changed");
             return;
         }
+        // Shader construction can stall across several simulation ticks before the first
+        // destination frame. Start the short replay window at its first color pass without
+        // extending the main occlusion graph grace or counting shadow layers as frames.
+        if (IrisPortal.shadow()) return;
         if (layer == RenderType.solid()) {
+            if (shaderHandoff && frames == 0) {
+                STATE.begin(world, mc.level.getGameTime(), System.nanoTime());
+            }
             mainSections.clear();
             if (!SodiumCompat.installed()) {
                 for (var section : renderer.aeroportal$terrainSections()) {
@@ -127,7 +136,7 @@ public final class PortalTerrainBridge {
             outcome = "drawing";
         }
         if (!frameActive) return;
-        if (!PortalVisibilityGrace.GLOBAL.isActive(world, mc.level.getGameTime(), System.nanoTime())) {
+        if (!shaderHandoff && !PortalVisibilityGrace.GLOBAL.isActive(world, mc.level.getGameTime(), System.nanoTime())) {
             stop("grace-expired");
             return;
         }
@@ -214,6 +223,7 @@ public final class PortalTerrainBridge {
         pending = List.of();
         world = null;
         exit = null;
+        shaderHandoff = false;
         frameActive = false;
         STATE.reset();
         if (scratch != null) scratch.close();

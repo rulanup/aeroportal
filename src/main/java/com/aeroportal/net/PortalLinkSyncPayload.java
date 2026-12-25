@@ -28,7 +28,12 @@ public record PortalLinkSyncPayload(List<PortalLink> links) implements CustomPac
                 @Override
                 public PortalLinkSyncPayload decode(ByteBuf buf) {
                     int count = ByteBufCodecs.VAR_INT.decode(buf);
-                    List<PortalLink> links = new ArrayList<>(count);
+                    // 每条 link 线上最小 212B（2×89B endpoint + 32B UUID + ≥2B 维度串）。
+                    // 必须在 new ArrayList(count) 前拦截负数/超大声明，避免未读包先分配巨量数组触发 OOM Error。
+                    if (count < 0 || count > buf.readableBytes() / 212) {
+                        throw new IllegalArgumentException("Invalid link sync count " + count);
+                    }
+                    List<PortalLink> links = new ArrayList<>(Math.min(count, 1024));
                     for (int i = 0; i < count; i++) {
                         links.add(readLink(buf));
                     }

@@ -104,7 +104,9 @@ public final class PipeLinks {
     public static void invalidate() { rebuild = true; }
 
     public static void changed(ServerLevel level, BlockPos pos) {
-        if (level.getServer().isSameThread() && !dirty) {
+        // 没有任何被监视管口时 O(1) 直接返回，避免每次邻块方块变化都进入线程判断与 HashMap 查询。
+        if (watched.isEmpty() || dirty) return;
+        if (level.getServer().isSameThread()) {
             var cells = watched.get(level);
             if (cells != null && cells.contains(pos)) dirty = true;
         }
@@ -115,9 +117,11 @@ public final class PipeLinks {
     }
 
     public static End peer(Face face) {
-        if (rebuild) return null;
+        if (rebuild || ports.isEmpty()) return null;
+        End local = ports.get(face);
+        if (local == null) return null;
         End remote = peers.get(face);
-        return remote != null && ports.get(face).valid() && remote.valid() ? remote : null;
+        return remote != null && local.valid() && remote.valid() ? remote : null;
     }
 
     public static End peer(Level level, BlockPos pos, Direction side) {

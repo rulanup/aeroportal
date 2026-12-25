@@ -86,6 +86,16 @@ public final class RemoteChunkData {
 
     public static RemoteChunkData decode(int chunkX, int chunkZ, CompoundTag tag,
                                          int minBuildHeight, int height) {
+        // 快照自带高度基准时优先按快照真实高度解（与 RemoteChunkSnapshotWriter 的键一致）：
+        // 防止维度状态包晚到或缺失时把自定义高度维度按默认 -64/384 解丢区段。
+        if (tag.contains("aeroportalMinY", Tag.TAG_INT) && tag.contains("aeroportalHeight", Tag.TAG_INT)) {
+            int tagMin = tag.getInt("aeroportalMinY");
+            int tagHeight = tag.getInt("aeroportalHeight");
+            if (tagHeight > 0) {
+                minBuildHeight = tagMin;
+                height = tagHeight;
+            }
+        }
         RemoteChunkData data = new RemoteChunkData(chunkX, chunkZ, minBuildHeight, height);
         ListTag sectionsTag = tag.getList("sections", Tag.TAG_COMPOUND);
         for (int i = 0; i < sectionsTag.size(); i++) {
@@ -95,13 +105,15 @@ public final class RemoteChunkData {
                 continue;
             }
             data.present[index] = true;
-            data.sections[index] = decodeStates(section.getCompound("block_states"));
-            data.biomes[index] = decodeBiomes(section.getCompound("biomes"));
+            data.sections[index] = section.get("block_states") instanceof CompoundTag blockStates
+                    ? decodeStates(blockStates) : null;
+            data.biomes[index] = section.get("biomes") instanceof CompoundTag biomeTag
+                    ? decodeBiomes(biomeTag) : null;
             data.nonEmpty[index] = hasNonAir(data.sections[index]);
-            data.skyLight[index] = section.contains("SkyLight", Tag.TAG_BYTE_ARRAY)
-                    ? section.getByteArray("SkyLight") : null;
-            data.blockLight[index] = section.contains("BlockLight", Tag.TAG_BYTE_ARRAY)
-                    ? section.getByteArray("BlockLight") : null;
+            data.skyLight[index] = section.get("SkyLight") instanceof net.minecraft.nbt.ByteArrayTag skyTag
+                    ? skyTag.getAsByteArray() : null;
+            data.blockLight[index] = section.get("BlockLight") instanceof net.minecraft.nbt.ByteArrayTag blockTag
+                    ? blockTag.getAsByteArray() : null;
         }
         return data;
     }
@@ -201,22 +213,37 @@ public final class RemoteChunkData {
     }
 
     private static BlockState[] decodeStates(CompoundTag blockStates) {
-        BlockState[] states = new BlockState[BLOCKS_PER_SECTION];
         ListTag paletteTag = blockStates.getList("palette", Tag.TAG_COMPOUND);
         if (paletteTag.isEmpty()) {
-            return states;
+            // 缺调色板等价于整段空气：sections[index] 为 null 时 stateAt 返回空气、hasNonAir 返回 false、
+            // withBlockState 也有 original == null 分支，公开行为与全 null 的 4096 数组完全一致但零分配。
+            return null;
         }
         BlockState[] palette = new BlockState[paletteTag.size()];
         for (int i = 0; i < paletteTag.size(); i++) {
             palette[i] = resolveState(paletteTag.getCompound(i));
         }
-        if (blockStates.contains("data", Tag.TAG_LONG_ARRAY)) {
-            long[] packed = ((LongArrayTag) blockStates.get("data")).getAsLongArray();
+        BlockState[] states = new BlockState[BLOCKS_PER_SECTION];
+        if (blockStates.get("data") instanceof LongArrayTag longArrayTag) {
+            long[] packed = longArrayTag.getAsLongArray();
             int bits = bitsFor(palette.length);
-            int[] indices = unpackIndices(packed, bits, BLOCKS_PER_SECTION);
-            for (int i = 0; i < BLOCKS_PER_SECTION; i++) {
-                int paletteIndex = indices[i];
-                states[i] = paletteIndex >= 0 && paletteIndex < palette.length ? palette[paletteIndex] : palette[0];
+            int perLong = 64 / bits;
+            long mask = (1L << bits) - 1L;
+            BlockState fallback = palette[0];
+            // 直接解包到 BlockState[]：不走 int[4096] 中转数组（原版打包按 long 对齐不跨 long）。
+            int i = 0;
+            for (int longIndex = 0; longIndex < packed.length && i < BLOCKS_PER_SECTION; longIndex++) {
+                long word = packed[longIndex];
+                int shift = 0;
+                for (int k = 0; k < perLong && i < BLOCKS_PER_SECTION; k++) {
+                    int paletteIndex = (int) ((word >>> shift) & mask);
+                    states[i++] = paletteIndex >= 0 && paletteIndex < palette.length
+                            ? palette[paletteIndex] : fallback;
+                    shift += bits;
+                }
+            }
+            if (i < BLOCKS_PER_SECTION) {
+                java.util.Arrays.fill(states, i, BLOCKS_PER_SECTION, fallback);
             }
         } else {
             // 单一调色板（整段同一种方块）时写入端不写 data
@@ -265,8 +292,7 @@ public final class RemoteChunkData {
         Block block = id == null ? null : BuiltInRegistries.BLOCK.get(id);
         BlockState state = block == null ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
                 : block.defaultBlockState();
-        CompoundTag properties = entry.getCompound("Properties");
-        if (!properties.isEmpty()) {
+        if (entry.get("Properties") instanceof CompoundTag properties && !properties.isEmpty()) {
             for (String key : properties.getAllKeys()) {
                 state = withProperty(state, key, properties.getString(key));
             }
@@ -288,6 +314,38 @@ public final class RemoteChunkData {
     private static <T extends Comparable<T>> BlockState applyValue(BlockState state, Property<T> property,
                                                                    String value) {
         return property.getValue(value).map(parsed -> state.setValue(property, parsed)).orElse(state);
+    }
+
+    /**
+     * 内容完全等价判定（包级，供 {@link RemoteChunkStorage#put} 在收到重复快照时保留原实例免重烘）。
+     * 返回 true 时本对象与 other 的所有公开读取方法（stateAt/光照/biomeAt/hasSection/sectionHasBlocks）结果完全一致。
+     */
+    boolean sameContentAs(RemoteChunkData other) {
+        if (other == this) {
+            return true;
+        }
+        if (other == null || chunkX != other.chunkX || chunkZ != other.chunkZ
+                || minSectionY != other.minSectionY || sections.length != other.sections.length) {
+            return false;
+        }
+        for (int s = 0; s < sections.length; s++) {
+            if (present[s] != other.present[s] || nonEmpty[s] != other.nonEmpty[s]) {
+                return false;
+            }
+            BlockState[] a = sections[s];
+            BlockState[] b = other.sections[s];
+            if (a != b && !java.util.Arrays.equals(a, b)) {
+                return false;
+            }
+            if (!java.util.Arrays.equals(skyLight[s], other.skyLight[s])
+                    || !java.util.Arrays.equals(blockLight[s], other.blockLight[s])) {
+                return false;
+            }
+            if (biomes[s] != other.biomes[s] && !java.util.Arrays.equals(biomes[s], other.biomes[s])) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** 局部坐标（0..15）取方块；区块外或区段缺失返回空气。 */

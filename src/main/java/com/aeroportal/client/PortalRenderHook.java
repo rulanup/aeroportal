@@ -1,6 +1,11 @@
 package com.aeroportal.client;
 
 import com.aeroportal.AeroPortals;
+import com.aeroportal.compat.iris.IrisPipelines;
+import com.aeroportal.compat.iris.IrisPortal;
+import com.aeroportal.compat.iris.PortalClip;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.LightLayer;
 import com.aeroportal.compat.sodium.SodiumCompat;
 import com.aeroportal.compat.create.PortalLiftCamera;
 import com.aeroportal.compat.sodium.SodiumView;
@@ -220,9 +225,50 @@ public final class PortalRenderHook {
     /** 本次离屏通道是否拦住了原版 {@code applyFrustum} 的清空（{@link SectionListLock}）。 */
     public static volatile boolean probeApplyFrustumBlocked;
     private static boolean reentrancySupported = true;
+    // Consecutive-failure render backoff (5s -> 30s -> 120s cap). Never permanently disables reentry;
+    // F3+T (releaseRenderResources) and pack switch reset it. Full stack traces are logged rate-limited.
+    private static int viewFailureStreak;
+    private static long viewFailureRetryAtNanos;
+    private static long lastViewFailureLogNanos = Long.MIN_VALUE / 2;
+    private static long suppressedViewFailureLogs;
+
+    private static void resetRenderFailureBackoff() {
+        viewFailureStreak = 0;
+        viewFailureRetryAtNanos = 0L;
+        suppressedViewFailureLogs = 0L;
+        lastViewFailureLogNanos = Long.MIN_VALUE / 2;
+    }
+
+    private static boolean renderViewInFailureCooldown() {
+        return viewFailureRetryAtNanos != 0L && System.nanoTime() < viewFailureRetryAtNanos;
+    }
+
+    private static void noteRenderViewFailure(Throwable t) {
+        viewFailureStreak++;
+        long delayMillis = viewFailureStreak <= 1 ? 5000L : (viewFailureStreak == 2 ? 30000L : 120000L);
+        viewFailureRetryAtNanos = System.nanoTime() + delayMillis * 1_000_000L;
+        lastFailure = t.toString();
+        long now = System.nanoTime();
+        if (now - lastViewFailureLogNanos >= 10_000_000_000L) {
+            long suppressed = suppressedViewFailureLogs;
+            suppressedViewFailureLogs = 0L;
+            lastViewFailureLogNanos = now;
+            // SLF4J (String, Throwable) overload: prints full stack trace; suppressed count is info-only.
+            LOGGER.error("portal view render failed (backoff=" + delayMillis + "ms, consecutiveFailures="
+                    + viewFailureStreak + ", suppressedSinceLastLog=" + suppressed + ")", t);
+        } else {
+            suppressedViewFailureLogs++;
+        }
+    }
     /** 离屏传送门渲染帧缓冲（同视口大小，带深度缓冲）。 */
     private static final PortalRenderFrameBuffer PORTAL_FRAME_BUFFER = new PortalRenderFrameBuffer();
     private static final boolean[] WORLD_MATRIX = new boolean[PortalRenderFrameBuffer.MAX_DEPTH];
+    private static final ItemEntity[] GHOST_CACHE = new ItemEntity[PortalRenderFrameBuffer.MAX_DEPTH];
+    private static final java.util.HashMap<com.aeroportal.portal.PortalEndpoint, PortalGeometry> SUBLEVEL_GEOMETRY_MEMO =
+            new java.util.HashMap<>();
+    private static final int VIEW_FAILED = -1;
+    private static final int VIEW_SKIPPED_CULLED = 0;
+    private static final int VIEW_RENDERED = 1;
 
     /** Vanilla's renderLevel has a push/pop pair without finally. Track only an active inner call. */
     public static void worldMatrixPushed(boolean pushed) {
@@ -241,6 +287,7 @@ public final class PortalRenderHook {
     public static final double OBLIQUE_CLIP_FORWARD_OFFSET = 0.02;
     /** 跨维度地形每列向下画的裙边高度（方块）。 */
     private static final double SKIRT_DEPTH = 6.0;
+    private static final boolean OBLIQUE_ENABLED = !"false".equals(System.getProperty("aeroportal.oblique"));
     private static final boolean PORTAL_VIEW_ENABLED =
             !"false".equals(System.getProperty("aeroportal.portalView"));
 
@@ -281,7 +328,24 @@ public final class PortalRenderHook {
                 && renderDepth == 0 && event.getCamera() instanceof LiftCamera lift) {
             lift.aeroportal$drawCrossing(event.getPartialTick().getGameTimeDeltaPartialTick(false));
         }
-        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
+        if (IrisPortal.installed()) {
+            // Iris emits the terrain stages for shadow maps too. Re-entering renderLevel there
+            // destroys its still-active pipeline field, even with the shader pack switched off.
+            if (renderDepth != 0) {
+                if (event.getStage() == RenderLevelStageEvent.Stage.AFTER_BLOCK_ENTITIES) IrisPortal.drawLayer(false);
+                if (event.getStage() == RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) IrisPortal.drawLayer(true);
+                return;
+            }
+            if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_LEVEL || IrisPortal.shadow()) return;
+            if (IrisPortal.beginFrame()) {
+                // Switching packs also changes vertex stride, material ids and AO conventions.
+                PlotRenderer.reload();
+                RemoteTerrainRenderer.reset();
+                ADAPTIVE_RECURSION.reset();
+                reentrancySupported = true;
+                resetRenderFailureBackoff();
+            }
+        } else if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
             return;
         }
         if (com.aeroportal.compat.IpCompat.pipelineDelegated()) {
@@ -300,6 +364,7 @@ public final class PortalRenderHook {
         List<PortalLink> links = ClientPortalCache.links();
         lastLinkCount = links.size();
         if (renderDepth == 0) {
+            SUBLEVEL_GEOMETRY_MEMO.clear();
             RemoteMeshCache.beginFrame();
             PlotRenderer.beginFrame();
         }
@@ -331,7 +396,8 @@ public final class PortalRenderHook {
         Vec3 cameraPos = event.getCamera().getPosition();
         // 渲染侧也要刷新：客户端没有服务端 tick，只能借渲染帧；
         // SableCompat 内部按 gameTime 去重，所以这里每帧调用也只是一次比较。
-        if (minecraft.level != null) {
+        if (renderDepth == 0 && minecraft.level != null) {
+            // 仅主画面通道声明兴趣与刷新索引；递归离屏层复用本轮已刷新索引，避免每层重复合并兴趣盒。
             // 声明关注范围：以相机为中心 96 格。Sable 的 getAllIntersecting 内部是对全部子层级的
             // 惰性过滤（包围盒只影响结果不影响遍历次数），所以这里的收益在于**减少枚举频率**，
             // 以及把每 tick 的姿态换算/速度差分限制在范围内的船，而不是让 Sable 内部变快。
@@ -339,11 +405,11 @@ public final class PortalRenderHook {
                     new org.joml.Vector3d(cameraPos.x, cameraPos.y, cameraPos.z), 96.0);
             com.aeroportal.compat.SableCompat.refresh(minecraft.level, minecraft.level.getGameTime());
         }
-        record PortalCandidate(PortalLink link, PortalGeometry geometry, PortalGeometry mirror,
-                               boolean useFbPortal, double distSq) {}
-        // Keep the source-side orientation with each render candidate so Create visuals do not need
-        // to infer it from the winding-flipped destination plane or virtual camera position.
-        List<PortalCandidate> viewPortals = new java.util.ArrayList<>();
+        record PortalCandidate(PortalLink link, PortalGeometry geometry,
+                               boolean useFbPortal, double distSq, boolean throughLift, boolean backSide,
+                               double opening) {}
+        record RenderEntry(PortalLink link, PortalGeometry geometry, PortalGeometry mirror) {}
+        List<RenderEntry> viewPortals = new java.util.ArrayList<>();
         List<PortalGeometry> overlayPortals = new java.util.ArrayList<>();
         List<Integer> overlayColors = new java.util.ArrayList<>();
         ShaderInstance fbShader = PortalRenderShaders.portalFbShader();
@@ -404,32 +470,25 @@ public final class PortalRenderHook {
             }
             boolean backSide = signedDistance < 0.0;
             PortalGeometry geometry = backSide ? rawGeometry.flipped() : rawGeometry;
-            boolean sameDim = link.dimB().equals(sourceDimension);
             boolean useFbPortal = fbPipelineReady && canRecurse;
             // 主画面通道用主相机视锥；离屏递归通道（renderDepth >= 1）严禁使用主相机视锥，
-            // 必须改用当前层虚拟相机的 standardFrustum，否则偏转/位移双门的第二层子门会被主视锥全数剔除！
-            if (sameDim && shouldCullCandidatePortal(renderDepth, geometry, camVec,
+            // 必须改用当前层虚拟相机的 standardFrustum。跨维门同样在候选期做视锥预筛（保留近门/相机盒豁免），
+            // 避免视野外跨维门占用 maxVisiblePortals 名额与镜像端点解析开销。
+            if (shouldCullCandidatePortal(renderDepth, geometry, camVec,
                     event.getFrustum(), PortalRenderContext.standardFrustum())) {
                 if (renderDepth >= 1) {
                     probeSkipFrustum++;
                 }
                 continue;
             }
-            PortalGeometry rawMirror = renderGeometry(link.b(), frames);
-            if (rawMirror == null) {
-                continue;
-            }
-            rawMirror = FrameLight.crop(rawMirror, opening);
-            PortalGeometry mirror = backSide ? rawMirror.flipped() : rawMirror;
             // Lift shafts always preserve vertical direction, even for clicks on matching faces.
             boolean throughLift = follow != null && follow.looksThrough(link);
-            if (throughLift && geometry.normal().dot(mirror.normal()) > 0) {
-                mirror = mirror.flipped();
-            }
             // The opening between the follow camera and its rider must fit in the same
             // per-view budget even if another portal's centre happens to be closer.
             double priority = throughLift ? -1.0 : distSq;
-            candidates.add(new PortalCandidate(link, geometry, mirror, useFbPortal, priority));
+            // 镜像端点延后到预算入选后再解析，视野外与超预算候选不再重复解析 link.b()。
+            candidates.add(new PortalCandidate(link, geometry, useFbPortal, priority,
+                    throughLift, backSide, opening));
         }
         if (candidates.size() > 1) {
             candidates.sort(java.util.Comparator.comparingDouble(PortalCandidate::distSq));
@@ -449,7 +508,16 @@ public final class PortalRenderHook {
             }
 
             if (useFbPortal) {
-                viewPortals.add(candidate);
+                PortalGeometry rawMirror = renderGeometry(candidate.link().b(), frames);
+                if (rawMirror == null) {
+                    continue;
+                }
+                rawMirror = FrameLight.crop(rawMirror, candidate.opening());
+                PortalGeometry mirror = candidate.backSide() ? rawMirror.flipped() : rawMirror;
+                if (candidate.throughLift() && geometry.normal().dot(mirror.normal()) > 0) {
+                    mirror = mirror.flipped();
+                }
+                viewPortals.add(new RenderEntry(candidate.link(), geometry, mirror));
             } else if (renderDepth >= 1) {
                 // A depth-limited opening must also mask the parent sky for cross-dimension links.
                 if (!canRecurse) {
@@ -489,11 +557,13 @@ public final class PortalRenderHook {
 
             // 同维度与跨维度门都在隔离 FBO 中渲染；跨维度分支从不重入源 LevelRenderer。
             if (canRecurse && !viewPortals.isEmpty() && fbPipelineReady) {
-                for (PortalCandidate candidate : viewPortals) {
-                    if (renderPortalView(minecraft, event, candidate.geometry(), candidate.mirror(),
-                            candidate.link(), fbShader, parentState)) {
+                for (RenderEntry candidate : viewPortals) {
+                    int outcome = renderPortalView(minecraft, event, candidate.geometry(), candidate.mirror(),
+                            candidate.link(), fbShader, parentState);
+                    if (outcome == VIEW_RENDERED) {
                         probeRenderedPortals++;
-                    } else if (renderDepth >= 1) {
+                    } else if (outcome == VIEW_FAILED && renderDepth >= 1) {
+                        // Only genuine failures fall back to the nested mask; visibility-culled portals draw nothing.
                         voidFallbackPortals.add(candidate.geometry());
                     }
                 }
@@ -549,9 +619,7 @@ public final class PortalRenderHook {
                 if (GameRenderer.getPositionColorShader() != null) {
                     Matrix4f modelView = event.getModelViewMatrix();
                     Matrix4f projection = event.getProjectionMatrix();
-                    for (PortalGeometry geometry : portals) {
-                        PortalSurfaceRenderer.renderVoidQuad(geometry, cameraPos, modelView, projection);
-                    }
+                    PortalSurfaceRenderer.renderVoidQuads(portals, cameraPos, modelView, projection);
                     return;
                 }
                 PoseStack poseStack = event.getPoseStack();
@@ -567,17 +635,53 @@ public final class PortalRenderHook {
         });
     }
 
+    private static final int[] SCISSOR_SCRATCH = new int[4];
+
     private static void withScissor(PortalScreenBounds.Bounds scissor, Runnable drawAction) {
-        if (scissor != null) {
-            RenderSystem.enableScissor(scissor.x(), scissor.y(), scissor.width(), scissor.height());
+        if (scissor == null) {
+            drawAction.run();
+            return;
         }
+        boolean hadScissor = GlStateManager.SCISSOR.mode.enabled;
+        int sx = 0, sy = 0, sw = 0, sh = 0;
+        if (hadScissor) {
+            GL11.glGetIntegerv(GL11.GL_SCISSOR_BOX, SCISSOR_SCRATCH);
+            sx = SCISSOR_SCRATCH[0];
+            sy = SCISSOR_SCRATCH[1];
+            sw = SCISSOR_SCRATCH[2];
+            sh = SCISSOR_SCRATCH[3];
+        }
+        RenderSystem.enableScissor(scissor.x(), scissor.y(), scissor.width(), scissor.height());
         try {
             drawAction.run();
         } finally {
-            if (scissor != null) {
+            if (hadScissor) {
+                RenderSystem.enableScissor(sx, sy, sw, sh);
+            } else {
                 RenderSystem.disableScissor();
             }
         }
+    }
+
+    /**
+     * Offscreen non-Iris passes sample portalFb 1:1 by gl_FragCoord inside the portal's screen window only.
+     * Restricting rasterization/scissor to that window (plus a small safety margin) never reduces resolution
+     * and cannot drop pixels sampled by renderFramebufferQuad. Pure static for unit tests; null means "no scissor".
+     */
+    static PortalScreenBounds.Bounds offscreenScissorBounds(PortalScreenBounds.Bounds parent,
+                                                           PortalScreenBounds.Bounds self,
+                                                           int fbWidth, int fbHeight, int margin) {
+        if (fbWidth <= 0 || fbHeight <= 0) return null;
+        PortalScreenBounds.Bounds base = self != null ? self : parent;
+        if (base == null || base.width() <= 0 || base.height() <= 0) return null;
+        int m = Math.max(0, margin);
+        PortalScreenBounds.Bounds expanded = new PortalScreenBounds.Bounds(
+                base.x() - m, base.y() - m, base.width() + 2 * m, base.height() + 2 * m);
+        PortalScreenBounds.Bounds clipped = PortalScreenBounds.intersect(parent, expanded);
+        PortalScreenBounds.Bounds fbBox = new PortalScreenBounds.Bounds(0, 0, fbWidth, fbHeight);
+        PortalScreenBounds.Bounds out = PortalScreenBounds.intersect(fbBox, clipped);
+        if (out.width() <= 0 || out.height() <= 0) return null;
+        return out;
     }
 
     /**
@@ -865,21 +969,29 @@ public final class PortalRenderHook {
 
     /** Match Sable's interpolated mesh. Keep simulation, selection and prediction on logical poses. */
     static PortalGeometry renderGeometry(com.aeroportal.portal.PortalEndpoint endpoint, PortalFrameProvider frames) {
-        if (endpoint.space() instanceof com.aeroportal.portal.FrameSpace.SubLevel ship
-                && com.aeroportal.compat.SableCompat.isAvailable()) {
-            var origin = endpoint.localOrigin();
-            var client = dev.ryanhcode.sable.companion.SableCompanion.INSTANCE.getContainingClient(origin.x, origin.z);
-            if (client != null && client.getUniqueId().equals(ship.id())) {
-                var render = client.renderPose();
-                var pose = Pose.fromRotatedAbout(new Vector3d(render.position()),
-                        new Quaterniond(render.orientation()), new Vector3d(render.rotationPoint()));
-                return new PortalGeometry(pose.transform(origin), pose.rotate(endpoint.axisW()),
-                        pose.rotate(endpoint.axisH()), endpoint.width(), endpoint.height());
-            }
-        }
         if (endpoint.space() instanceof com.aeroportal.portal.FrameSpace.SubLevel ship) {
-            var pose = PlotRenderer.pose(ship.id());
-            if (pose != null) return endpoint.resolve(space -> java.util.Optional.of(pose));
+            if (SUBLEVEL_GEOMETRY_MEMO.containsKey(endpoint)) {
+                return SUBLEVEL_GEOMETRY_MEMO.get(endpoint);
+            }
+            PortalGeometry result = null;
+            if (com.aeroportal.compat.SableCompat.isAvailable()) {
+                // Sable companion client renderPose() is already frame-interpolated and cached by partialTick.
+                // Do not look up by ship-local origin as a plot chunk position.
+                var interpolated = com.aeroportal.compat.SableCompat.renderPoseOfSubLevel(ship.id());
+                if (interpolated.isPresent()) {
+                    Pose pose = interpolated.get();
+                    Vector3d origin = endpoint.localOrigin();
+                    result = new PortalGeometry(pose.transform(origin), pose.rotate(endpoint.axisW()),
+                            pose.rotate(endpoint.axisH()), endpoint.width(), endpoint.height());
+                }
+            }
+            if (result == null) {
+                var pose = PlotRenderer.pose(ship.id());
+                if (pose != null) result = endpoint.resolve(space -> java.util.Optional.of(pose));
+            }
+            if (result == null) result = endpoint.resolveOrEmpty(frames).orElse(null);
+            if (SUBLEVEL_GEOMETRY_MEMO.size() < 512) SUBLEVEL_GEOMETRY_MEMO.put(endpoint, result);
+            return result;
         }
         return endpoint.resolveOrEmpty(frames).orElse(null);
     }
@@ -940,6 +1052,9 @@ public final class PortalRenderHook {
     }
 
     static void releaseRenderResources() {
+        SUBLEVEL_GEOMETRY_MEMO.clear();
+        java.util.Arrays.fill(GHOST_CACHE, null);
+        IrisPortal.release();
         PORTAL_FRAME_BUFFER.destroy();
         ADAPTIVE_RECURSION.reset();
         PortalVisibilityGrace.GLOBAL.reset();
@@ -949,6 +1064,8 @@ public final class PortalRenderHook {
         PortalRenderContext.clear();
         resetFrameProbes();
         reentrancySupported = true;
+        IrisPipelines.resetFailureBackoff();
+        resetRenderFailureBackoff();
     }
 
     static void resetFrameProbes() {
@@ -994,7 +1111,7 @@ public final class PortalRenderHook {
     }
 
     /** 探针 B：摆虚拟相机 + 离屏 FBO 重入 renderLevel + 3D 门面深度采样合成。 */
-    private static boolean renderPortalView(Minecraft minecraft, RenderLevelStageEvent event,
+    private static int renderPortalView(Minecraft minecraft, RenderLevelStageEvent event,
                                              PortalGeometry portal, PortalGeometry mirrorTarget,
                                              PortalLink link, ShaderInstance fbShader, PortalDrawState parentState) {
         // A recursive view can return from a remote dimension to the resident ClientLevel.
@@ -1003,7 +1120,10 @@ public final class PortalRenderHook {
         RemoteDimensionState targetState = crossDimension
                 ? RemoteDimensionStateCache.get(targetDimension) : null;
         if (crossDimension && !RemoteTerrainRenderer.canRenderRemote(targetDimension, targetState)) {
-            return false;
+            return VIEW_FAILED;
+        }
+        if (renderViewInFailureCooldown()) {
+            return VIEW_SKIPPED_CULLED;
         }
         renderDepth++;
         boolean isOuterDepth = renderDepth == 1;
@@ -1024,7 +1144,7 @@ public final class PortalRenderHook {
                 if (!isOuterDepth) {
                     probeSkipFrustum++;
                 }
-                return false;
+                return VIEW_SKIPPED_CULLED;
             }
 
             // 渲染门面与虚拟相机/斜裁剪/穿门平面严格保持 0.0 共面；
@@ -1039,12 +1159,13 @@ public final class PortalRenderHook {
                     portal, screenW, screenH).orElse(null);
             // 内层裁剪窗口内缩 1 像素：包围盒取整是多覆盖的（floor/ceil），直接拿它裁内层内容
             // 会让内层像素画到外层门洞之外，表现为门框边缘一条细亮边。
-            PortalScreenBounds.Bounds childScissor =
-                    PortalScreenBounds.inset(PortalScreenBounds.intersect(parentScissor, thisBounds), 1);
-            if (!isOuterDepth && childScissor != null && (childScissor.width() <= 0 || childScissor.height() <= 0)) {
+            PortalScreenBounds.Bounds rawClip = PortalScreenBounds.intersect(parentScissor, thisBounds);
+            if ((!isOuterDepth && (thisBounds == null || rawClip.width() <= 0 || rawClip.height() <= 0))
+                    || (parentScissor != null && (rawClip.width() <= 0 || rawClip.height() <= 0))) {
                 probeSkipScissorEmpty++;
-                return false;
+                return VIEW_SKIPPED_CULLED;
             }
+            PortalScreenBounds.Bounds childScissor = PortalScreenBounds.inset(rawClip, 1);
 
             if (isOuterDepth && thisBounds != null) {
                 if (thisBounds.width() > 0 && thisBounds.height() > 0
@@ -1065,7 +1186,7 @@ public final class PortalRenderHook {
                             .fma(3.0, portal.normal()), new org.joml.Quaterniond(camera.rotation()))
                     : PortalCameraMath.virtualCamera(portal, mirrorTarget, real);
             if (virtual == null) {
-                return false;
+                return VIEW_FAILED;
             }
             // 重入 renderLevel 会覆盖主相机的 cullingFrustum，退出时必须还原。
             // 注意要在动相机**之前**取：event.getCamera() 就是下面要改的那个对象。
@@ -1089,20 +1210,31 @@ public final class PortalRenderHook {
                         angles.yaw(), angles.pitch(), angles.roll(),
                         virtualForward.x, virtualForward.y, virtualForward.z);
                 // 诊断快照：源门/目标门几何 + 虚拟相机完整姿态（含 fov，用主投影反解）
-                probeSource = portal;
-                probeDestination = mirrorTarget;
-                // 离屏通道真正使用的虚拟相机坐标：网格归属判定必须用它，不能用主相机
-                probeVirtualCameraPos = new Vector3d(virtual.position());
-                probeVirtualCamera = PortalRenderDebug.camera(virtual.position(),
-                        angles.yaw(), angles.pitch(), angles.roll(), fovDegrees(savedProjection));
+                if (PortalRenderDebugLogger.wantsSnapshot()) {
+                    probeSource = portal;
+                    probeDestination = mirrorTarget;
+                    probeVirtualCameraPos = new Vector3d(virtual.position());
+                    probeVirtualCamera = PortalRenderDebug.camera(virtual.position(),
+                            angles.yaw(), angles.pitch(), angles.roll(), fovDegrees(savedProjection));
+                }
             }
 
             // ghost entity：Camera 的 setPosition/setRotation 是 protected，setup() 是唯一公开入口。
             // 它负责把 level/entity/initialized 等字段按原版语义建起来；姿态随后由
             // PortalCameraPose 精确覆盖（反射拿 protected setter，见那个类的注释）。
-            ItemEntity ghost = new ItemEntity(minecraft.level,
-                    virtual.position().x, virtual.position().y, virtual.position().z,
-                    new ItemStack(Items.STONE));
+            // Reuse one ghost per recursion depth slot: never share a slot across nested reentrant passes.
+            // Avoids per-pass ItemEntity construction (EntityConstructing bus post + global entity id increment).
+            int ghostSlot = Math.min(GHOST_CACHE.length - 1, Math.max(0, renderDepth - 1));
+            ItemEntity ghost = GHOST_CACHE[ghostSlot];
+            if (ghost == null || ghost.level() != minecraft.level) {
+                ghost = new ItemEntity(minecraft.level,
+                        virtual.position().x, virtual.position().y, virtual.position().z,
+                        new ItemStack(Items.STONE));
+                GHOST_CACHE[ghostSlot] = ghost;
+            } else {
+                ghost.setPos(virtual.position().x, virtual.position().y, virtual.position().z);
+                ghost.setDeltaMovement(0.0, 0.0, 0.0);
+            }
             ghost.setYRot(flat.yaw());
             ghost.setXRot(flat.pitch());
             ghost.setOldPosAndRot();
@@ -1147,7 +1279,7 @@ public final class PortalRenderHook {
                         : new Quaternionf(camera.rotation());
                 Vector3d forward = new Quaterniond(poseRotation).transform(new Vector3d(0, 0, -1));
                 if (!isFinite(camera.getPosition()) || !Float.isFinite(camera.rotation().x)) {
-                    return false;
+                    return VIEW_FAILED;
                 }
                 // 视图矩阵与斜裁剪面必须用**同一个**旋转：poseRotation 已按"与眼位同源"的规则选好，
                 // 这里只做一次共轭（世界→观察空间）。两者吃同一个姿态才自洽——只让其中一个用完整四元数、
@@ -1158,21 +1290,23 @@ public final class PortalRenderHook {
                 Matrix4f inheritedBase = PortalRenderContext.standardProjection();
                 Matrix4f baseProjection = inheritedBase != null ? inheritedBase : new Matrix4f(savedProjection);
                 if (!PortalFrustumGuard.isFiniteMatrix(view) || !PortalFrustumGuard.isFiniteMatrix(baseProjection)) {
-                    return false;
+                    return VIEW_FAILED;
                 }
                 // 视锥与斜裁剪面的原点取**实际**写进相机的位置：三者不一致就会裁错。
                 Vec3 eye = camera.getPosition();
                 Vector3d renderEye = new Vector3d(eye.x, eye.y, eye.z);
                 if (isOuterDepth) {
                     // 诊断快照：离屏通道视锥的真实基准点（prepareCullFrustum 用的就是这个点）
-                    probeFrustumOrigin = String.format(java.util.Locale.ROOT, "(%.3f,%.3f,%.3f)",
-                            eye.x, eye.y, eye.z);
+                    if (PortalRenderDebugLogger.wantsSnapshot()) {
+                        probeFrustumOrigin = String.format(java.util.Locale.ROOT, "(%.3f,%.3f,%.3f)",
+                                eye.x, eye.y, eye.z);
+                    }
                     probeSectionUpdateCalled = false;
                     probeFrustumApplied = false;
                     probeApplyFrustumBlocked = false;
                 }
                 // 单变量验证：系统属性 -Daeroportal.oblique=false 时关闭斜裁剪
-                boolean useOblique = !"false".equals(System.getProperty("aeroportal.oblique"));
+                boolean useOblique = !IrisPortal.active() && OBLIQUE_ENABLED;
                 LocalPlayer localPlayer = minecraft.player;
                 boolean playerInLevel = localPlayer != null && localPlayer.level() == minecraft.level;
                 Matrix4f projection = useOblique
@@ -1186,8 +1320,10 @@ public final class PortalRenderHook {
                 }
                 if (isOuterDepth) {
                     probeFarScale = useOblique ? ObliqueProjection.lastFarScale : 1.0;
-                    probeZndc20 = clipZ(projection, view, renderEye, forward, 20.0);
-                    probeZndc65 = clipZ(projection, view, renderEye, forward, 65.0);
+                    if (PortalRenderDebugLogger.wantsSnapshot()) {
+                        probeZndc20 = clipZ(projection, view, renderEye, forward, 20.0);
+                        probeZndc65 = clipZ(projection, view, renderEye, forward, 65.0);
+                    }
                 }
 
                 // 按递归深度取独立目标：嵌套门会在本层离屏通道里再开一层，
@@ -1203,6 +1339,9 @@ public final class PortalRenderHook {
                         levelRendererState != null ? levelRendererState.aeroportal$pushPortalRenderState() : null;
                 boolean contextPushed = false;
                 boolean matrixPushed = false;
+                PortalScreenBounds.Bounds passFboScissor = !IrisPortal.active()
+                        ? offscreenScissorBounds(parentScissor, thisBounds, portalFb.width, portalFb.height, 8)
+                        : null;
                 Matrix4fStack modelViewStack = RenderSystem.getModelViewStack();
                 try {
                     // 主 FBO 上尚未提交的 entity/lines 批次不能跨 FBO 带入离屏层；先在父目标完成提交。
@@ -1210,6 +1349,10 @@ public final class PortalRenderHook {
                     parentState.prepareOffscreen();
                     minecraftAccess.aeroportal$setMainRenderTarget(portalFb);
                     portalFb.bindWrite(true);
+                    if (passFboScissor != null) {
+                        RenderSystem.enableScissor(passFboScissor.x(), passFboScissor.y(),
+                                passFboScissor.width(), passFboScissor.height());
+                    }
                     GlStateManager._clearColor(0.0f, 0.0f, 0.0f, 1.0f);
                     GlStateManager._clearDepth(1.0);
                     GlStateManager._clear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX);
@@ -1252,7 +1395,63 @@ public final class PortalRenderHook {
                     try (ProjectionScope ignoredProjection = ProjectionScope.renderSystem(portalProjection);
                          SodiumView sodium = crossDimension ? null : SodiumView.open(standardFrustum, eye)) {
                         lastProjectionAligned = projectionMatricesEqual(projection, RenderSystem.getProjectionMatrix());
-                        if (crossDimension) {
+                        try {
+                        if (IrisPortal.active()) {
+                            float margin = (float) LocalPlayerPortalClip.forwardOffset(
+                                    effectiveObliqueForwardOffset(mirrorTarget, Math.abs(mirrorTarget.signedDistance(renderEye))),
+                                    portal, mirrorTarget, playerInLevel ? localPlayer.getBoundingBox() : null,
+                                    playerInLevel ? new Vector3d(localPlayer.getX(), localPlayer.getY(), localPlayer.getZ()) : null,
+                                    renderEye);
+                            var plane = ObliqueProjection.ensureForwardHalfSpace(
+                                    ObliqueProjection.destinationClipPlane(mirrorTarget, renderEye, viewRotation, margin));
+                            var clip = PortalClip.windowPlane(baseProjection, plane, screenW, screenH);
+                            try (var pass = IrisPortal.open(targetDimension, link.id(), renderDepth, clip, targetState)) {
+                                if (pass != null) {
+                                    portalFb.bindWrite(true);
+                                    renderShaderView(minecraft, event, pass, link, targetState, mirrorTarget, camera,
+                                            renderEye, view, baseProjection, standardFrustum, partialTick, sodium, cameraPos);
+                                } else {
+                                    // Pipeline not open this frame (per-frame creation budget, failure backoff or all slots busy):
+                                    // draw REAL non-reentrant destination geometry into portalFb. Never call bare renderLevel under Iris
+                                    // (would bind Iris main G-buffer / finalize main pipeline instead of drawing into portalFb).
+                                    // Do NOT return here: fall through to renderFramebufferQuad composition below.
+                                    portalFb.bindWrite(true);
+                                    RenderSystem.enableDepthTest();
+                                    RenderSystem.depthMask(true);
+                                    Vector3d targetCenter = new Vector3d(mirrorTarget.origin())
+                                            .fma(mirrorTarget.width() * 0.5, mirrorTarget.axisW())
+                                            .fma(mirrorTarget.height() * 0.5, mirrorTarget.axisH());
+                                    var targetBlocks = RemoteViewFactory.create(targetDimension);
+                                    BlockPos targetOrigin = BlockPos.containing(
+                                            targetCenter.x, targetCenter.y, targetCenter.z);
+                                    float viewDistance = Math.max(16.0F,
+                                            minecraft.options.renderDistance().get() * 16.0F);
+                                    try (RemoteDimensionEnvironmentRenderer.EnvironmentScope environment = crossDimension
+                                            ? RemoteDimensionEnvironmentRenderer.activate(targetState, targetBlocks,
+                                                    targetOrigin, viewDistance)
+                                            : null) {
+                                        // nativeView = null: draw cached local/streamed columns rather than skipping sections
+                                        // Sodium built natively (native Sodium lists are not drawn in this placeholder).
+                                        RemoteTerrainRenderer.render(minecraft, targetDimension, targetState, mirrorTarget,
+                                                renderEye, view, projection, baseProjection, null);
+                                        PlotRenderer.draw(minecraft, targetDimension, targetState, renderEye, view, projection,
+                                                standardFrustum, partialTick, false);
+                                        RemoteEntityRenderer.renderIntoOffscreen(minecraft,
+                                                targetDimension.location().toString(), camera, view, projection,
+                                                minecraft.renderBuffers().bufferSource(), partialTick, standardFrustum);
+                                        minecraft.renderBuffers().bufferSource().endBatch();
+                                    }
+                                    portalFb.bindWrite(true);
+                                    if (crossDimension) {
+                                        crossDimensionFrames++;
+                                        crossDimensionDrawnChunks = RemoteTerrainRenderer.lastDrawnChunks();
+                                    }
+                                }
+                            }
+                            reentrantRenders++;
+                            cameraMovedRenders++;
+                            viewRendered = true;
+                        } else if (crossDimension) {
                             Vector3d targetCenter = new Vector3d(mirrorTarget.origin())
                                     .fma(mirrorTarget.width() * 0.5, mirrorTarget.axisW())
                                     .fma(mirrorTarget.height() * 0.5, mirrorTarget.axisH());
@@ -1332,12 +1531,26 @@ public final class PortalRenderHook {
                             supplementOffscreenLocalPlayer(
                                     minecraft, portalFb, event.getPartialTick(), camera, ghost,
                                     virtual.position(), angles, poseExact, view, projection, isOuterDepth);
+                            if (IrisPortal.installed()) {
+                                renderChildViews(minecraft, event, link, camera, view, projection, standardFrustum);
+                            }
                             reentrantRenders++;
                             cameraMovedRenders++;
                             viewRendered = true;
                         }
+                        } finally {
+                            // 防嵌套层或外部钩子改 scissor 后漏出窗口：重申本层 scissor，外层 finally 再统一关闭。
+                            if (passFboScissor != null) {
+                                RenderSystem.enableScissor(passFboScissor.x(), passFboScissor.y(),
+                                        passFboScissor.width(), passFboScissor.height());
+                            }
+                        }
                     }
                 } finally {
+                    // 切回主目标与 restoreTarget 前先关离屏 scissor；restoreTarget 随后恢复父层 scissor。
+                    if (passFboScissor != null) {
+                        RenderSystem.disableScissor();
+                    }
                     // These mutations start before rendering (including shader setup and list collection).
                     // Unwind even when opening an inner scope fails.
                     try {
@@ -1382,15 +1595,90 @@ public final class PortalRenderHook {
                 withScissor(parentScissor, () -> PortalSurfaceRenderer.renderFramebufferQuad(
                         portal, savedCameraPos, drawnFb, fbShader, savedView, savedProjection));
             }
-            return viewRendered;
+            if (viewRendered) {
+                // A completed pass proves transient state recovered: reset consecutive-failure streak.
+                viewFailureStreak = 0;
+                viewFailureRetryAtNanos = 0L;
+            }
+            return viewRendered ? VIEW_RENDERED : VIEW_FAILED;
         } catch (Throwable t) {
-            reentrancySupported = false;
-            lastFailure = t.toString();
-            LOGGER.error("portal view render failed, disabling portal pass", t);
-            return false;
+            // Never permanently disable all portal views on one recoverable pass failure.
+            // Keep reentrancySupported=true; apply timed 5s->30s->120s backoff and retry automatically.
+            noteRenderViewFailure(t);
+            return VIEW_FAILED;
         } finally {
             renderDepth--;
         }
+    }
+
+    /** Feed snapshots and local chunks into the same child G-buffer, never into completed color. */
+    private static void renderShaderView(Minecraft mc, RenderLevelStageEvent event, IrisPortal pass, PortalLink link,
+            RemoteDimensionState state, PortalGeometry exit, Camera camera, Vector3d eye, Matrix4f view,
+            Matrix4f projection, Frustum frustum, float partial, SodiumView sodium, Vector3d parentEye) {
+        var target = link.dimB();
+        boolean remote = state != null;
+        var blocks = RemoteViewFactory.create(target);
+        var origin = BlockPos.containing(eye.x, eye.y, eye.z);
+        var biome = blocks.biomeAt(origin);
+        Vec3 sky = remote ? Vec3.fromRGB24(RemoteDimensionEnvironmentRenderer.colorsFor(state, biome.getSkyColor(), biome.getFogColor()).skyRgb())
+                : mc.level.getSkyColor(camera.getPosition(), partial);
+        pass.environment(blocks.getBrightness(LightLayer.BLOCK, origin), blocks.getBrightness(LightLayer.SKY, origin), sky);
+        boolean inside = sodium != null && sodium.built(origin.getX() >> 4, origin.getY() >> 4, origin.getZ() >> 4);
+        boolean drawTerrain = remote || (sodium != null && sodium.missingSections())
+                || RemoteTerrainRenderer.shouldDrawRemote(mc, exit, eye, parentEye, inside);
+        IrisPortal.ShadowLayer geometry = (passView, passProjection, passFrustum) -> {
+            // During a native stage LevelRenderer already has view on the stack. Snapshot renderers
+            // take an explicit view and push it themselves. Do not multiply by the camera twice.
+            Matrix4fStack matrices = RenderSystem.getModelViewStack();
+            matrices.pushMatrix();
+            try {
+                matrices.identity();
+                RenderSystem.applyModelViewMatrix();
+                if (drawTerrain) {
+                    RemoteTerrainRenderer.render(mc, target, state, exit, eye, passView, passProjection, passProjection, sodium);
+                }
+                PlotRenderer.draw(mc, target, state, eye, passView, passProjection, passFrustum, partial, !remote && sodium != null);
+                if (!IrisPortal.translucent()) {
+                    String previous = IrisPortal.phase();
+                    try {
+                        IrisPortal.phase("ENTITIES");
+                        RemoteEntityRenderer.renderIntoOffscreen(mc, target.location().toString(), camera, passView,
+                                passProjection, mc.renderBuffers().bufferSource(), partial, passFrustum);
+                    } finally { IrisPortal.phase(previous); }
+                }
+            } finally {
+                matrices.popMatrix();
+                RenderSystem.applyModelViewMatrix();
+            }
+        };
+        Runnable layer = () -> geometry.draw(view, projection, frustum);
+        pass.layers(layer, layer, geometry);
+        if (!remote && sodium != null) {
+            // The virtual camera's entity is the ghost ItemEntity, so Iris's hand pass is skipped.
+            mc.levelRenderer.renderLevel(event.getPartialTick(), false, camera, mc.gameRenderer,
+                    mc.gameRenderer.lightTexture(), view, projection);
+        } else {
+            try (var environment = remote ? RemoteDimensionEnvironmentRenderer.activate(state, blocks, origin,
+                    Math.max(16, mc.options.renderDistance().get() * 16)) : null) {
+                IrisPipelines.beginRemote(view, projection, partial);
+                IrisPortal.drawLayer(false);
+                IrisPipelines.translucentRemote();
+                IrisPortal.drawLayer(true);
+                IrisPipelines.finishRemote();
+            }
+            if (remote) {
+                crossDimensionFrames++;
+                crossDimensionDrawnChunks = RemoteTerrainRenderer.lastDrawnChunks();
+            }
+        }
+        renderChildViews(mc, event, link, camera, view, projection, frustum);
+    }
+
+    private static void renderChildViews(Minecraft mc, RenderLevelStageEvent event, PortalLink link,
+            Camera camera, Matrix4f view, Matrix4f projection, Frustum frustum) {
+        var child = new RenderLevelStageEvent(event.getStage(), mc.levelRenderer, new PoseStack(), view,
+                projection, event.getRenderTick(), event.getPartialTick(), camera, frustum);
+        renderViews(child, link.dimB());
     }
 
     /**
@@ -1419,18 +1707,23 @@ public final class PortalRenderHook {
         if (isOuterDepth) {
             probeLocalPlayerRenderedInPass = alreadyRendered;
         }
-        PortalRenderContext.LocalPlayerDecision decision = PortalRenderContext.evaluateCurrentLocalPlayer(player);
-        if (isOuterDepth && !PortalRenderContext.outerLocalPlayerProbe().sampled() && decision != null) {
+        PortalRenderContext.LocalPlayerDecision decision = PortalRenderContext.evaluateCurrentLocalPlayerCached(player);
+        if (isOuterDepth && PortalRenderDebugLogger.wantsSnapshot()
+                && !PortalRenderContext.outerLocalPlayerProbe().sampled() && decision != null) {
             boolean sectionCompiled = minecraft.level.isOutsideBuildHeight(player.blockPosition().getY())
                     || minecraft.levelRenderer.isSectionCompiled(player.blockPosition());
             PortalRenderContext.recordOuterLocalPlayerProbe(decision, sectionCompiled);
         }
 
+        if (!PortalRenderContext.shouldSupplementOffscreenLocalPlayer(alreadyRendered, decision)) {
+            // Same outcome as supplementOffscreenLocalPlayerStep returning false, with no lambda/scope allocations or camera.setup.
+            return;
+        }
+
         float partialTick = deltaTracker.getGameTimeDeltaPartialTick(
                 !minecraft.level.tickRateManager().isEntityFrozen(player));
         if (poseExact && virtualPosition != null && virtualAngles != null) {
-            // 再次确认共享 camera 对齐当前层虚拟相机坐标与朝向，防止子层或外部 Hook 残留主相机状态
-            camera.setup(minecraft.level, virtualCameraEntity, false, false, partialTick);
+            // 同一 ghost 实体与精确位姿已在入口 setup+apply 建立；内层重入已在各自 finally 恢复，直接重刷精确位姿。
             PortalCameraPose.apply(camera, new Vec3(virtualPosition.x, virtualPosition.y, virtualPosition.z), virtualAngles);
         }
 
@@ -1707,7 +2000,9 @@ public final class PortalRenderHook {
         Vector4f plane = ObliqueProjection.ensureForwardHalfSpace(rawPlane);
         // 诊断快照：内裁剪平面方程与实际前推量（确保 C < 0，掠射时跳过）
         if (recordProbe) {
-            probeClipPlane = PortalRenderDebug.plane(plane);
+            if (PortalRenderDebugLogger.wantsSnapshot()) {
+                probeClipPlane = PortalRenderDebug.plane(plane);
+            }
             probeClipOffset = effectiveOffset;
         }
         if (plane == null) {

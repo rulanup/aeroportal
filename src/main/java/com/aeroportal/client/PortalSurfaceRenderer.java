@@ -133,6 +133,10 @@ public final class PortalSurfaceRenderer {
                 || modelView == null || projection == null) {
             return;
         }
+        // 记录进入前 depthFunc 与 blend 开关（从 AT 开放的 GlStateManager 缓存读，无 glGet），
+        // 收尾恢复真实前值而不是写死 LESS + 开 blend，避免污染下一个兄弟门或主画面后续 stage。
+        int previousDepthFunc = GlStateManager.DEPTH.func;
+        boolean previousBlend = GlStateManager.BLEND.mode.enabled;
         GlStateManager._colorMask(true, true, true, true);
         GlStateManager._enableDepthTest();
         RenderSystem.depthFunc(GL11.GL_LESS);
@@ -164,8 +168,12 @@ public final class PortalSurfaceRenderer {
             }
         } finally {
             GL11.glDisable(GL32.GL_DEPTH_CLAMP);
-            RenderSystem.enableBlend();
-            RenderSystem.defaultBlendFunc();
+            RenderSystem.depthFunc(previousDepthFunc);
+            if (previousBlend) {
+                RenderSystem.enableBlend();
+            } else {
+                RenderSystem.disableBlend();
+            }
             GlStateManager._depthMask(true);
             GlStateManager._enableCull();
         }
@@ -195,23 +203,42 @@ public final class PortalSurfaceRenderer {
         }
         // Keep the fractional strip of a freely drawn portal. Do not expand it beyond
         // the aperture the player confirmed or use the block outside the last strip.
+        // 逐格开窗判定逻辑与方块状态读取完全不变（保护门洞内传动轴/齿轮可见性），
+        // 只把每格重复的 normal()/lift/Vector3d[] 分配提升为循环外一次计算与标量复用。
         int width = (int) Math.ceil(geometry.width() - 1.0e-9);
         int height = (int) Math.ceil(geometry.height() - 1.0e-9);
         double offset = apertureCapOffset(geometry);
+        Vector3d normal = geometry.normal();
+        double sampleDepth = PortalApertureCells.isCenteredOnBlockLayer(geometry) ? 0.0 : -0.5;
+        double[] cornerBuf = new double[12];
+        double[] centerBuf = new double[3];
+        net.minecraft.core.BlockPos.MutableBlockPos cellPos = new net.minecraft.core.BlockPos.MutableBlockPos();
         BufferBuilder builder = null;
         for (int u = 0; u < width; u++) {
             for (int v = 0; v < height; v++) {
-                net.minecraft.core.BlockPos cell = sampleCell(geometry, u, v);
-                if (level.isLoaded(cell)
-                        && level.getBlockState(cell).isSolidRender(level, cell)) {
+                writeSampleCellXYZ(geometry, u, v, sampleDepth, normal, centerBuf);
+                cellPos.set(centerBuf[0], centerBuf[1], centerBuf[2]);
+                if (level.isLoaded(cellPos)
+                        && level.getBlockState(cellPos).isSolidRender(level, cellPos)) {
                     continue;
                 }
                 if (builder == null) {
                     builder = RenderSystem.renderThreadTesselator()
                             .begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
                 }
-                appendSolidQuad(builder, cellCorners(geometry, u, v, offset), cameraPos,
-                        255, 255, 255, 255);
+                writeCellCornersScalar(geometry, u, v, offset, normal, cornerBuf);
+                double u0 = cornerBuf[0] - cameraPos.x, v0 = cornerBuf[1] - cameraPos.y, w0 = cornerBuf[2] - cameraPos.z;
+                double u1 = cornerBuf[3] - cameraPos.x, v1 = cornerBuf[4] - cameraPos.y, w1 = cornerBuf[5] - cameraPos.z;
+                double u2 = cornerBuf[6] - cameraPos.x, v2 = cornerBuf[7] - cameraPos.y, w2 = cornerBuf[8] - cameraPos.z;
+                double u3 = cornerBuf[9] - cameraPos.x, v3 = cornerBuf[10] - cameraPos.y, w3 = cornerBuf[11] - cameraPos.z;
+                // 与 appendSolidQuad 相同的绕序 (0,1,2, 0,2,3) 与浮点 cast：corner.x - cameraPos 先算 double 再转 float
+                // —— 注意这里 u0..w3 已是相减后的 double，直接转 float 与原 addRelativeColoredVertex 完全一致。
+                builder.addVertex((float) u0, (float) v0, (float) w0).setColor(255, 255, 255, 255);
+                builder.addVertex((float) u1, (float) v1, (float) w1).setColor(255, 255, 255, 255);
+                builder.addVertex((float) u2, (float) v2, (float) w2).setColor(255, 255, 255, 255);
+                builder.addVertex((float) u0, (float) v0, (float) w0).setColor(255, 255, 255, 255);
+                builder.addVertex((float) u2, (float) v2, (float) w2).setColor(255, 255, 255, 255);
+                builder.addVertex((float) u3, (float) v3, (float) w3).setColor(255, 255, 255, 255);
             }
         }
         if (builder != null) {
@@ -221,27 +248,83 @@ public final class PortalSurfaceRenderer {
 
     /** 单个内腔格子在门面上的四边形，绕序与 {@link #quadCorners} 一致。 */
     static net.minecraft.core.BlockPos sampleCell(PortalGeometry geometry, int u, int v) {
-        if (u + 1 <= geometry.width() && v + 1 <= geometry.height()) {
-            return PortalApertureCells.blockAt(geometry, u, v);
-        }
-        double depth = PortalApertureCells.isCenteredOnBlockLayer(geometry) ? 0 : -.5;
-        var p = geometry.fromLocal(new Vector3d((u + Math.min(u + 1, geometry.width())) / 2,
-                (v + Math.min(v + 1, geometry.height())) / 2, depth));
-        return net.minecraft.core.BlockPos.containing(p.x, p.y, p.z);
+        double sampleDepth = PortalApertureCells.isCenteredOnBlockLayer(geometry) ? 0.0 : -0.5;
+        double[] out = new double[3];
+        writeSampleCellXYZ(geometry, u, v, sampleDepth, geometry.normal(), out);
+        return net.minecraft.core.BlockPos.containing(out[0], out[1], out[2]);
     }
 
     static Vector3d[] cellCorners(PortalGeometry geometry, int u, int v, double normalOffset) {
+        Vector3d normal = geometry.normal();
+        double[] c = new double[12];
+        writeCellCornersScalar(geometry, u, v, normalOffset, normal, c);
+        return new Vector3d[]{
+                new Vector3d(c[0], c[1], c[2]),
+                new Vector3d(c[3], c[4], c[5]),
+                new Vector3d(c[6], c[7], c[8]),
+                new Vector3d(c[9], c[10], c[11])
+        };
+    }
+
+    /**
+     * 与 PortalApertureCells.blockAt / fromLocal 逐位相同的标量计算（JOML fma 与 dot/fromLocal 同序）：
+     * fromLocal 做 origin.fma(lx, w).fma(ly, h).fma(lz, normal())，对应两次嵌套 fma。
+     */
+    private static void writeSampleCellXYZ(PortalGeometry geometry, int u, int v, double sampleDepth,
+                                           Vector3d normal, double[] out) {
+        double lx;
+        double ly;
+        if (u + 1 <= geometry.width() && v + 1 <= geometry.height()) {
+            lx = u + 0.5;
+            ly = v + 0.5;
+        } else {
+            lx = (u + Math.min(u + 1, geometry.width())) / 2.0;
+            ly = (v + Math.min(v + 1, geometry.height())) / 2.0;
+        }
         Vector3d origin = geometry.origin();
         Vector3d w = geometry.axisW();
         Vector3d h = geometry.axisH();
-        Vector3d lift = new Vector3d(geometry.normal()).mul(normalOffset);
-        return new Vector3d[]{
-                new Vector3d(origin).fma(u, w).fma(v, h).add(lift),
-                new Vector3d(origin).fma(Math.min(u + 1, geometry.width()), w).fma(v, h).add(lift),
-                new Vector3d(origin).fma(Math.min(u + 1, geometry.width()), w)
-                        .fma(Math.min(v + 1, geometry.height()), h).add(lift),
-                new Vector3d(origin).fma(u, w).fma(Math.min(v + 1, geometry.height()), h).add(lift)
-        };
+        double x1 = org.joml.Math.fma(lx, w.x, origin.x);
+        double y1 = org.joml.Math.fma(lx, w.y, origin.y);
+        double z1 = org.joml.Math.fma(lx, w.z, origin.z);
+        double x2 = org.joml.Math.fma(ly, h.x, x1);
+        double y2 = org.joml.Math.fma(ly, h.y, y1);
+        double z2 = org.joml.Math.fma(ly, h.z, z1);
+        out[0] = org.joml.Math.fma(sampleDepth, normal.x, x2);
+        out[1] = org.joml.Math.fma(sampleDepth, normal.y, y2);
+        out[2] = org.joml.Math.fma(sampleDepth, normal.z, z2);
+    }
+
+    /** 与基线 cellCorners 的 fma/add(lift) 链逐位相同的纯标量写入（out 长度 >= 12，零 Vector3d 分配）。 */
+    private static void writeCellCornersScalar(PortalGeometry geometry, int u, int v, double normalOffset,
+                                               Vector3d normal, double[] out) {
+        double liftX = normal.x * normalOffset;
+        double liftY = normal.y * normalOffset;
+        double liftZ = normal.z * normalOffset;
+        Vector3d origin = geometry.origin();
+        Vector3d w = geometry.axisW();
+        Vector3d h = geometry.axisH();
+        double du = u;
+        double dv = v;
+        double u1 = Math.min(u + 1, geometry.width());
+        double v1 = Math.min(v + 1, geometry.height());
+        writeOneCorner(du, dv, origin, w, h, liftX, liftY, liftZ, out, 0);
+        writeOneCorner(u1, dv, origin, w, h, liftX, liftY, liftZ, out, 3);
+        writeOneCorner(u1, v1, origin, w, h, liftX, liftY, liftZ, out, 6);
+        writeOneCorner(du, v1, origin, w, h, liftX, liftY, liftZ, out, 9);
+    }
+
+    private static void writeOneCorner(double cu, double cv, Vector3d origin, Vector3d w, Vector3d h,
+                                       double liftX, double liftY, double liftZ, double[] out, int index) {
+        double x1 = org.joml.Math.fma(cu, w.x, origin.x);
+        double y1 = org.joml.Math.fma(cu, w.y, origin.y);
+        double z1 = org.joml.Math.fma(cu, w.z, origin.z);
+        double x2 = org.joml.Math.fma(cv, h.x, x1);
+        double y2 = org.joml.Math.fma(cv, h.y, y1);
+        double z2 = org.joml.Math.fma(cv, h.z, z1);
+        out[index] = x2 + liftX;
+        out[index + 1] = y2 + liftY;
+        out[index + 2] = z2 + liftZ;
     }
 
     /**
@@ -366,6 +449,95 @@ public final class PortalSurfaceRenderer {
             GlStateManager._depthMask(true);
             GlStateManager._enableCull();
         }
+    }
+
+    /**
+     * 一次 shader apply + 一个三角形缓冲提交绘制多扇纯黑虚空兜底四边形（替代逐门调用 {@link #renderVoidQuad}）。
+     * GL 状态进入设置与 finally 收尾与 {@link #renderVoidQuad} 完全一致；跳过 null 几何；全空时零 draw call。
+     */
+    public static void renderVoidQuads(java.util.List<PortalGeometry> geometries,
+                                       Vec3 cameraPos,
+                                       Matrix4f modelView,
+                                       Matrix4f projection) {
+        if (geometries == null || geometries.isEmpty() || cameraPos == null
+                || modelView == null || projection == null) {
+            return;
+        }
+        ShaderInstance shader = GameRenderer.getPositionColorShader();
+        if (shader == null) {
+            return;
+        }
+        GlStateManager._colorMask(true, true, true, true);
+        GlStateManager._enableDepthTest();
+        RenderSystem.depthFunc(GL11.GL_LEQUAL);
+        GlStateManager._depthMask(true);
+        RenderSystem.disableBlend();
+        GlStateManager._enableCull();
+        GL11.glEnable(GL32.GL_DEPTH_CLAMP);
+        try {
+            if (shader.MODEL_VIEW_MATRIX != null) {
+                shader.MODEL_VIEW_MATRIX.set(modelView);
+            }
+            if (shader.PROJECTION_MATRIX != null) {
+                shader.PROJECTION_MATRIX.set(projection);
+            }
+            shader.apply();
+            try {
+                BufferBuilder builder = null;
+                double[] cornerBuf = new double[12];
+                for (PortalGeometry geometry : geometries) {
+                    if (geometry == null) {
+                        continue;
+                    }
+                    if (builder == null) {
+                        builder = RenderSystem.renderThreadTesselator()
+                                .begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
+                    }
+                    // 与 renderVoidQuad 完全一致：quadCornersWithMarginAndOffset(geometry, PORTAL_QUAD_EDGE_MARGIN, 0.0)。
+                    writeVoidQuadCorners(geometry, cornerBuf);
+                    emitSolidQuad6(builder, cornerBuf, cameraPos);
+                }
+                if (builder != null) {
+                    BufferUploader.draw(builder.buildOrThrow());
+                }
+            } finally {
+                shader.clear();
+            }
+        } finally {
+            GL11.glDisable(GL32.GL_DEPTH_CLAMP);
+            RenderSystem.enableBlend();
+            RenderSystem.defaultBlendFunc();
+            GlStateManager._depthMask(true);
+            GlStateManager._enableCull();
+        }
+    }
+
+    private static void writeVoidQuadCorners(PortalGeometry geometry, double[] out) {
+        Vector3d origin = geometry.origin();
+        Vector3d w = geometry.axisW();
+        Vector3d h = geometry.axisH();
+        double margin = PORTAL_QUAD_EDGE_MARGIN;
+        double u0 = -margin;
+        double v0 = -margin;
+        double u1 = geometry.width() + margin;
+        double v1 = geometry.height() + margin;
+        writeOneCorner(u0, v0, origin, w, h, 0.0, 0.0, 0.0, out, 0);
+        writeOneCorner(u1, v0, origin, w, h, 0.0, 0.0, 0.0, out, 3);
+        writeOneCorner(u1, v1, origin, w, h, 0.0, 0.0, 0.0, out, 6);
+        writeOneCorner(u0, v1, origin, w, h, 0.0, 0.0, 0.0, out, 9);
+    }
+
+    private static void emitSolidQuad6(BufferBuilder builder, double[] c, Vec3 cameraPos) {
+        double x0 = c[0] - cameraPos.x, y0 = c[1] - cameraPos.y, z0 = c[2] - cameraPos.z;
+        double x1 = c[3] - cameraPos.x, y1 = c[4] - cameraPos.y, z1 = c[5] - cameraPos.z;
+        double x2 = c[6] - cameraPos.x, y2 = c[7] - cameraPos.y, z2 = c[8] - cameraPos.z;
+        double x3 = c[9] - cameraPos.x, y3 = c[10] - cameraPos.y, z3 = c[11] - cameraPos.z;
+        builder.addVertex((float) x0, (float) y0, (float) z0).setColor(0, 0, 0, 255);
+        builder.addVertex((float) x1, (float) y1, (float) z1).setColor(0, 0, 0, 255);
+        builder.addVertex((float) x2, (float) y2, (float) z2).setColor(0, 0, 0, 255);
+        builder.addVertex((float) x0, (float) y0, (float) z0).setColor(0, 0, 0, 255);
+        builder.addVertex((float) x2, (float) y2, (float) z2).setColor(0, 0, 0, 255);
+        builder.addVertex((float) x3, (float) y3, (float) z3).setColor(0, 0, 0, 255);
     }
 
     private static void emitSolidQuad(Vector3d[] corners, Vec3 cameraPos, int r, int g, int b, int a) {

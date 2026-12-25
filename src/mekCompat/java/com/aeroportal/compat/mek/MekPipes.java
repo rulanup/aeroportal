@@ -61,6 +61,11 @@ public final class MekPipes implements PipeLinks.Adapter {
 
     public static boolean compatible(Transmitter<?, ?, ?> tx, Direction side) {
         var other = PipeLinks.peer(tx.getLevel(), tx.getBlockPos(), side);
+        return compatible(tx, other);
+    }
+
+    /** 已由调用方查到 peer 时直接复用，避免 getAcceptor 每侧重复两次 PipeLinks.peer 与 valid() 校验。 */
+    public static boolean compatible(Transmitter<?, ?, ?> tx, PipeLinks.End other) {
         if (other == null) return false;
         if (tx instanceof LogisticalTransporterBase source && other.tile() instanceof TileEntityTransmitter target
                 && target.getTransmitter() instanceof LogisticalTransporterBase sink) {
@@ -117,8 +122,55 @@ public final class MekPipes implements PipeLinks.Adapter {
             if (link.forward && (!link.reverse || a > b)) transfer(link.a, link.b, false);
             else if (link.reverse && (!link.forward || b > a)) transfer(link.b, link.a, false);
             else {
-                transfer(link.a, link.b, true);
-                transfer(link.b, link.a, true);
+                balanceOnce(link.a, link.b);
+            }
+        }
+    }
+
+    /**
+     * 双向均衡只按当前库存差计算一次净盈余，并最多向一个方向搬运一次。
+     * 原实现先 a→b 再 b→a，第一方向搬完后第二方向立刻按新库存反向搬回，
+     * 同一 tick 内两个网络都产生无意义 shrink/insert（Mek 内部 markDirty）甚至负数回搬截断。
+     * 仅当对应方向兼容且净盈余 &gt; 0 时才执行该方向，与原 amount(balance=true) 数值口径完全一致。
+     */
+    private static void balanceOnce(DynamicNetwork<?, ?, ?> a, DynamicNetwork<?, ?, ?> b) {
+        if (a instanceof FluidNetwork fa && b instanceof FluidNetwork fb) {
+            var sa = fa.fluidTank;
+            var sb = fb.fluidTank;
+            long ab = amount(true, sa.getFluidAmount(), sa.getCapacity(), sb.getFluidAmount(), sb.getCapacity());
+            long ba = amount(true, sb.getFluidAmount(), sb.getCapacity(), sa.getFluidAmount(), sa.getCapacity());
+            if (ab >= ba && ab > 0 && fb.isCompatibleWith(fa)) {
+                int n = (int) ab;
+                int left = sb.insert(sa.getFluid().copyWithAmount(n), Action.EXECUTE, AutomationType.INTERNAL).getAmount();
+                sa.shrinkStack(n - left, Action.EXECUTE);
+            } else if (ba > 0 && fa.isCompatibleWith(fb)) {
+                int n = (int) ba;
+                int left = sa.insert(sb.getFluid().copyWithAmount(n), Action.EXECUTE, AutomationType.INTERNAL).getAmount();
+                sb.shrinkStack(n - left, Action.EXECUTE);
+            }
+        } else if (a instanceof ChemicalNetwork ca && b instanceof ChemicalNetwork cb) {
+            var sa = ca.chemicalTank;
+            var sb = cb.chemicalTank;
+            long ab = amount(true, sa.getStored(), sa.getCapacity(), sb.getStored(), sb.getCapacity());
+            long ba = amount(true, sb.getStored(), sb.getCapacity(), sa.getStored(), sa.getCapacity());
+            if (ab >= ba && ab > 0 && cb.isCompatibleWith(ca)) {
+                long left = sb.insert(sa.getStack().copyWithAmount(ab), Action.EXECUTE, AutomationType.INTERNAL).getAmount();
+                sa.shrinkStack(ab - left, Action.EXECUTE);
+            } else if (ba > 0 && ca.isCompatibleWith(cb)) {
+                long left = sa.insert(sb.getStack().copyWithAmount(ba), Action.EXECUTE, AutomationType.INTERNAL).getAmount();
+                sb.shrinkStack(ba - left, Action.EXECUTE);
+            }
+        } else if (a instanceof EnergyNetwork ea && b instanceof EnergyNetwork eb) {
+            var sa = ea.energyContainer;
+            var sb = eb.energyContainer;
+            long ab = amount(true, sa.getEnergy(), sa.getMaxEnergy(), sb.getEnergy(), sb.getMaxEnergy());
+            long ba = amount(true, sb.getEnergy(), sb.getMaxEnergy(), sa.getEnergy(), sa.getMaxEnergy());
+            if (ab >= ba && ab > 0) {
+                long left = sb.insert(ab, Action.EXECUTE, AutomationType.INTERNAL);
+                sa.extract(ab - left, Action.EXECUTE, AutomationType.INTERNAL);
+            } else if (ba > 0) {
+                long left = sa.insert(ba, Action.EXECUTE, AutomationType.INTERNAL);
+                sb.extract(ba - left, Action.EXECUTE, AutomationType.INTERNAL);
             }
         }
     }

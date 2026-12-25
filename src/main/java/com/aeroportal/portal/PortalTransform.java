@@ -83,8 +83,19 @@ public final class PortalTransform {
      * 玩家过门后左右手互换，而且 {@code rotationBetween} 的 R 再也解释不了位置映射。
      */
     public static Vector3d mapPosition(PortalGeometry src, PortalGeometry dst, Vector3d p) {
-        Vector3d local = src.toLocal(p);
-        return dst.fromLocal(new Vector3d(dst.width() - local.x, local.y, -local.z));
+        Vector3d so = src.origin(), sw = src.axisW(), sh = src.axisH(), sn = src.normalRef();
+        double dx = p.x - so.x, dy = p.y - so.y, dz = p.z - so.z;
+        double u = sw.dot(dx, dy, dz), v = sh.dot(dx, dy, dz), w = sn.dot(dx, dy, dz);
+        Vector3d out = new Vector3d(dst.origin());
+        return out.fma(dst.width() - u, dst.axisW()).fma(v, dst.axisH()).fma(-w, dst.normalRef());
+    }
+
+    /** 批量映射重载：写入调用方 dest，零分配；数学表达式与 3 参版本逐位一致。 */
+    public static Vector3d mapPosition(PortalGeometry src, PortalGeometry dst, Vector3d p, Vector3d dest) {
+        Vector3d so = src.origin(), sw = src.axisW(), sh = src.axisH(), sn = src.normalRef();
+        double dx = p.x - so.x, dy = p.y - so.y, dz = p.z - so.z;
+        double u = sw.dot(dx, dy, dz), v = sh.dot(dx, dy, dz), w = sn.dot(dx, dy, dz);
+        return dest.set(dst.origin()).fma(dst.width() - u, dst.axisW()).fma(v, dst.axisH()).fma(-w, dst.normalRef());
     }
 
     /**

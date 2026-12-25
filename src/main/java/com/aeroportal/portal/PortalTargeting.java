@@ -134,7 +134,7 @@ public final class PortalTargeting {
             return -1.0;
         }
         Vector3d direction = new Vector3d(look).div(length);
-        Vector3d normal = geometry.normal();
+        Vector3d normal = geometry.normalRef();
         double denominator = direction.dot(normal);
         // 视线与门面平行：要么永远打不到，要么整条射线都在平面内——两种都不该判成命中
         if (Math.abs(denominator) < 1e-7) {

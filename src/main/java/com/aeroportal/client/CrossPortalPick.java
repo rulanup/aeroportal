@@ -254,6 +254,7 @@ public final class CrossPortalPick {
             // 连接已断但 level 字段还没清：这时候发出去的包没有去处。
             return;
         }
+        if (!minecraft.getConnection().hasChannel(PortalViewSubscribePayload.TYPE)) return;
         // 先记节流戳再发：发送失败也不该让下一个 tick 立刻重试。
         UUID previous = lastRequestPortalId;
         lastRequestTick = tickCounter;

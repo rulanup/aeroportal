@@ -44,14 +44,11 @@ public final class CavityMirror {
     /** 防重入：镜像写入本身会再次触发 {@code LevelChunk#setBlockState}。 */
     private static final ThreadLocal<Boolean> APPLYING = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
-    /**
-     * 开关：镜像子系统尚未通过 GameTest 验收（见 docs），默认关闭，避免半成品改动玩家世界。
-     * 打开方式：{@code -Daeroportal.cavityMirror=true}。
-     */
+    /** 可用 {@code -Daeroportal.cavityMirror=false} 同时关闭镜像和拆门清理。 */
     private static final boolean ENABLED =
             Boolean.parseBoolean(System.getProperty("aeroportal.cavityMirror", "true"));
 
-
+    static boolean enabled() { return ENABLED; }
 
     private CavityMirror() {
     }
@@ -62,7 +59,15 @@ public final class CavityMirror {
      * <p>热路径：绝大多数方块都不在门洞里，第一次 {@code lookup} 就是一次哈希查表。
      */
     public static void onBlockChanged(ServerLevel level, BlockPos pos, BlockState newState) {
-        if (!ENABLED || APPLYING.get()) {
+        if (!ENABLED) {
+            return;
+        }
+        // 零门时 PortalKineticIndex 不可能有任何配对格（索引完全由 manager.all() 派生），O(1) 直接退出。
+        PortalLinkManager manager = com.aeroportal.AeroPortals.links();
+        if (manager == null || manager.isEmpty()) {
+            return;
+        }
+        if (APPLYING.get()) {
             return;
         }
         PortalKineticIndex.Coupling coupling = PortalKineticIndex.lookup(level, pos);

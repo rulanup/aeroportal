@@ -1,6 +1,7 @@
 package com.aeroportal.compat.create.bridge;
 
 import com.aeroportal.AeroPortals;
+import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.compat.create.PortalLiftRoute;
 import com.simibubi.create.content.contraptions.ControlledContraptionEntity;
 import com.simibubi.create.content.contraptions.elevator.ElevatorContraption;
@@ -11,6 +12,7 @@ import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.registration.PayloadRegistrar;
@@ -68,10 +70,13 @@ record LiftPose(int id, UUID uuid, Vec3 pos, float angle, int floor, int rise, b
     }
 
     static void send(ControlledContraptionEntity car, PortalLiftRoute.Shaft shaft) {
+        if (!(car.level() instanceof ServerLevel level)) return;
         var cab = car.getContraption() instanceof ElevatorContraption ec ? ec : null;
         Integer floor = cab == null ? null : cab.getCurrentTargetY(car.level());
-        PacketDistributor.sendToPlayersTrackingEntity(car, new LiftPose(car.getId(), car.getUUID(), car.position(),
-                shaft.angle(), floor == null ? Integer.MIN_VALUE : floor,
-                shaft.rise(), cab != null && cab.arrived));
+        var pose = new LiftPose(car.getId(), car.getUUID(), car.position(), shaft.angle(),
+                floor == null ? Integer.MIN_VALUE : floor, shaft.rise(), cab != null && cab.arrived);
+        for (var viewer : level.getChunkSource().chunkMap.getPlayersWatching(car)) {
+            if (AeroPortalsNetwork.accepts(viewer, TYPE)) PacketDistributor.sendToPlayer(viewer, pose);
+        }
     }
 }

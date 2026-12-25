@@ -2,11 +2,13 @@ package com.aeroportal.portal;
 
 import com.aeroportal.AeroPortalsNetwork;
 import com.aeroportal.compat.create.CreateCompat;
-import com.aeroportal.portal.CavityMirror;
 import com.aeroportal.data.PortalSavedData;
 import com.aeroportal.teleport.PortalChunkWarmer;
 import java.util.Collection;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -51,7 +53,12 @@ public final class PortalLinkManager {
     }
 
     public Collection<PortalLink> all() {
-        return data().links().values();
+        return data().linkValues();
+    }
+
+    /** O(1) 无分配判空：供碰撞/镜像/音效等零门热路径在遍历前快速退出。 */
+    public boolean isEmpty() {
+        return data().isEmpty();
     }
 
     public Optional<PortalLink> get(UUID id) {
@@ -85,26 +92,17 @@ public final class PortalLinkManager {
         return new PortalPair(pairId, forward, reverse);
     }
 
-    /** Install all original IDs and owners before exposing the group to any bridge or client. */
+    /** Install all original IDs, owners and names before exposing the group to any bridge or client. */
     public boolean restore(java.util.List<PortalSavedData.OwnedLink> batch) {
         PortalSavedData store = data();
-        var ids = new java.util.HashSet<UUID>();
-        if (batch.isEmpty()) return false;
-        for (var entry : batch) {
-            UUID id = entry.link().id();
-            if (!ids.add(id) || store.links().containsKey(id)) return false;
-        }
+        if (!store.restore(batch)) return false;
         try {
-            for (var entry : batch) {
-                store.put(entry.link());
-                store.setOwner(entry.link().id(), entry.owner());
-            }
             CreateCompat.onLinksChanged(server);
             syncClients();
             return true;
         } catch (RuntimeException failure) {
             // Do not use removeLinks here: rollback must never clear real blocks.
-            ids.forEach(store::remove);
+            batch.forEach(entry -> store.remove(entry.link().id()));
             try {
                 CreateCompat.onLinksChanged(server);
                 syncClients();
@@ -220,7 +218,6 @@ public final class PortalLinkManager {
         return new PortalLink(link.id(), link.pairId(), a, b, link.dimA(), link.dimB());
     }
 
-    /** 把即将消失的门两侧内腔清空（静默，不掉落）。 */
     /** Move only the chosen entrance and the matching return, keeping IDs and ownership stable. */
     public boolean moveEntrance(PortalLink expected, PortalEndpoint next) {
         PortalSavedData store = data();
@@ -237,34 +234,37 @@ public final class PortalLinkManager {
         return true;
     }
 
-    private void clearCavities(Collection<PortalLink> doomed) {
-        if (doomed.isEmpty()) return;
+    public record Aperture(ResourceKey<Level> dimension, PortalEndpoint endpoint) {}
+
+    /** Shared by preview and removal. This only identifies potential sites, without touching any chunks. */
+    public static Set<Aperture> cavityTargets(Collection<PortalLink> doomed, Collection<PortalLink> all) {
+        if (doomed.isEmpty() || !CavityMirror.enabled()) return Set.of();
         // A one-way copy shares its exit. Never clear a different live pair's aperture.
-        record Location(ResourceKey<Level> dimension, PortalEndpoint endpoint) {}
-        var removing = new java.util.HashSet<UUID>();
-        for (PortalLink link : doomed) removing.add(link.id());
-        var shared = new java.util.HashSet<Location>();
-        for (PortalLink other : all()) {
-            if (removing.contains(other.id())) continue;
-            shared.add(new Location(other.dimA(), other.a()));
-            shared.add(new Location(other.dimB(), other.b()));
-        }
+        var removing = new HashSet<UUID>();
+        var sites = new LinkedHashSet<Aperture>();
         for (PortalLink link : doomed) {
+            removing.add(link.id());
             if (!link.dimA().equals(link.dimB())
                     || !(link.a().space() instanceof FrameSpace.World)
                     || !(link.b().space() instanceof FrameSpace.World)) {
                 continue;
             }
-            ServerLevel level = server.getLevel(link.dimA());
-            if (level == null) {
-                continue;
-            }
-            if (!shared.contains(new Location(link.dimA(), link.a()))) {
-                CavityMirror.clearCavity(level, link.a().resolve(frameProvider));
-            }
-            if (!shared.contains(new Location(link.dimB(), link.b()))) {
-                CavityMirror.clearCavity(level, link.b().resolve(frameProvider));
-            }
+            sites.add(new Aperture(link.dimA(), link.a()));
+            sites.add(new Aperture(link.dimB(), link.b()));
+        }
+        for (PortalLink other : all) {
+            if (sites.isEmpty()) break;
+            if (removing.contains(other.id())) continue;
+            sites.remove(new Aperture(other.dimA(), other.a()));
+            sites.remove(new Aperture(other.dimB(), other.b()));
+        }
+        return sites;
+    }
+
+    private void clearCavities(Collection<PortalLink> doomed) {
+        for (Aperture site : cavityTargets(doomed, all())) {
+            ServerLevel level = server.getLevel(site.dimension());
+            if (level != null) CavityMirror.clearCavity(level, site.endpoint().resolve(frameProvider));
         }
     }
 

@@ -1,8 +1,11 @@
 package com.aeroportal.data;
 
+import com.aeroportal.manager.PortalNames;
 import com.aeroportal.portal.PortalLink;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import net.minecraft.core.HolderLookup;
@@ -16,11 +19,19 @@ public final class PortalSavedData extends SavedData {
 
     public static final String NAME = "aeroportal_links";
 
+    private static final SavedData.Factory<PortalSavedData> FACTORY =
+            new SavedData.Factory<>(PortalSavedData::new, PortalSavedData::load);
+
     private final Map<UUID, PortalLink> links = new LinkedHashMap<>();
+    // links 只在原地增删、实例不替换引用：缓存不可变视图后每次读取零包装分配，且实时反映全部修改。
+    private final Map<UUID, PortalLink> unmodifiableLinks = Collections.unmodifiableMap(links);
+    private final java.util.Collection<PortalLink> linkValuesView = unmodifiableLinks.values();
     private final Map<UUID, UUID> owners = new LinkedHashMap<>();
+    // Keep private labels out of PortalLink, whose geometry is broadcast to all renderers.
+    private final Map<UUID, String> names = new LinkedHashMap<>();
 
     public static SavedData.Factory<PortalSavedData> factory() {
-        return new SavedData.Factory<>(PortalSavedData::new, PortalSavedData::load);
+        return FACTORY;
     }
 
     public static PortalSavedData load(CompoundTag tag, HolderLookup.Provider provider) {
@@ -31,10 +42,14 @@ public final class PortalSavedData extends SavedData {
             // 单条损坏不能拖垮整表：读档路径没有别的补救机会，
             // 一条坏记录抛异常就等于玩家的所有门一起消失（缺 id 会 NPE、id 长度错会 IAE）。
             try {
-                PortalLink link = PortalLink.fromTag(list.getCompound(i));
-                data.links.put(link.id(), link);
                 CompoundTag entry = list.getCompound(i);
+                PortalLink link = PortalLink.fromTag(entry);
+                data.links.put(link.id(), link);
                 if (entry.hasUUID("anchorOwner")) data.owners.put(link.id(), entry.getUUID("anchorOwner"));
+                else data.owners.remove(link.id());
+                String name = entry.getString("portalName");
+                if (PortalNames.valid(name)) data.names.put(link.id(), name);
+                else data.names.remove(link.id());
             } catch (RuntimeException broken) {
                 skipped++;
                 com.aeroportal.AeroPortals.LOGGER.warn(
@@ -55,6 +70,8 @@ public final class PortalSavedData extends SavedData {
             CompoundTag entry = link.toTag();
             UUID owner = owners.get(link.id());
             if (owner != null) entry.putUUID("anchorOwner", owner);
+            String name = names.get(link.id());
+            if (name != null) entry.putString("portalName", name);
             list.add(entry);
         }
         tag.put("links", list);
@@ -62,14 +79,61 @@ public final class PortalSavedData extends SavedData {
     }
 
     public Map<UUID, PortalLink> links() {
-        return Collections.unmodifiableMap(links);
+        return unmodifiableLinks;
+    }
+
+    /** 只读实时 values 视图（与 {@code links().values()} 同一内容，缓存一次避免热路径重复建包装）。 */
+    public java.util.Collection<PortalLink> linkValues() {
+        return linkValuesView;
+    }
+
+    public boolean isEmpty() {
+        return links.isEmpty();
+    }
+
+    public int size() {
+        return links.size();
     }
 
     /** A null owner denotes an operator-only legacy link. */
-    public record OwnedLink(PortalLink link, UUID owner) {}
+    public record OwnedLink(PortalLink link, UUID owner, String name) {
+        public OwnedLink(PortalLink link, UUID owner) { this(link, owner, ""); }
+    }
 
     public OwnedLink snapshot(PortalLink link) {
-        return new OwnedLink(link, owners.get(link.id()));
+        return new OwnedLink(link, owners.get(link.id()), name(link.id()));
+    }
+
+    public String name(UUID id) {
+        return names.getOrDefault(id, "");
+    }
+
+    /** The server checks editable() for the requesting player before calling this. */
+    public boolean rename(UUID id, String name) {
+        if (!links.containsKey(id) || !PortalNames.valid(name)) return false;
+        if (name.equals(names.get(id))) return true;
+        names.put(id, name);
+        setDirty();
+        return true;
+    }
+
+    /** Validate the entire undo batch before installing any links or their private metadata. */
+    public boolean restore(List<OwnedLink> batch) {
+        if (batch.isEmpty()) return false;
+        var ids = new HashSet<UUID>();
+        for (var entry : batch) {
+            UUID id = entry.link().id();
+            if (!ids.add(id) || links.containsKey(id)) return false;
+            if (!"".equals(entry.name()) && !PortalNames.valid(entry.name())) return false;
+        }
+        for (var entry : batch) {
+            UUID id = entry.link().id();
+            links.put(id, entry.link());
+            if (entry.owner() != null) owners.put(id, entry.owner());
+            if (!entry.name().isEmpty()) names.put(id, entry.name());
+        }
+        setDirty();
+        return true;
     }
 
     public void put(PortalLink link) {
@@ -80,6 +144,7 @@ public final class PortalSavedData extends SavedData {
     public boolean remove(UUID id) {
         if (links.remove(id) != null) {
             owners.remove(id);
+            names.remove(id);
             setDirty();
             return true;
         }
@@ -97,6 +162,7 @@ public final class PortalSavedData extends SavedData {
             PortalLink entry = iterator.next();
             if (pairId.equals(entry.pairId())) {
                 owners.remove(entry.id());
+                names.remove(entry.id());
                 iterator.remove();
                 removed++;
             }

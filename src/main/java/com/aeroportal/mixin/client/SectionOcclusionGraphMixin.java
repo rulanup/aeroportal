@@ -1,6 +1,7 @@
 package com.aeroportal.mixin.client;
 
 import com.aeroportal.client.PortalRenderContext;
+import com.aeroportal.client.PortalRenderDebugLogger;
 import com.aeroportal.client.PortalRenderHook;
 import com.aeroportal.client.PortalSectionProbe;
 import com.aeroportal.client.SectionListLock;
@@ -130,12 +131,15 @@ public abstract class SectionOcclusionGraphMixin {
                 ? PortalRenderContext.virtualCameraPos()
                 : Minecraft.getInstance().gameRenderer.getMainCamera().getPosition();
         boolean outerDepth = PortalRenderHook.currentRenderDepth() == 1;
+        boolean diag = portalPass && PortalRenderDebugLogger.wantsSnapshot();
         if (this.viewArea == null || this.viewArea.sections == null || effectiveFrustum == null) {
             if (outerDepth) {
                 PortalRenderHook.probeViewAreaSections = 0;
                 PortalRenderHook.probeSectionsInFrustum = 0;
             }
-            PortalSectionProbe.recordCollection(PortalRenderHook.currentRenderDepth(), 0, 0, 0, 0);
+            if (diag) {
+                PortalSectionProbe.recordCollection(PortalRenderHook.currentRenderDepth(), 0, 0, 0, 0);
+            }
             return;
         }
         // 与 LevelRendererMixin#aeroportal$collectPortalSections 同一个盲区：这是实际驱动
@@ -156,7 +160,9 @@ public abstract class SectionOcclusionGraphMixin {
                     PortalRenderHook.probeViewAreaSections = this.viewArea.sections.length;
                     PortalRenderHook.probeSectionsInFrustum = 0;
                 }
-                PortalSectionProbe.recordCollection(depth, 0, 0, 0, 0);
+                if (diag) {
+                    PortalSectionProbe.recordCollection(depth, 0, 0, 0, 0);
+                }
                 SectionListLock.markForcedEmpty(depth);
                 return;
             }
@@ -172,7 +178,8 @@ public abstract class SectionOcclusionGraphMixin {
             total++;
             if (effectiveFrustum.isVisible(section.getBoundingBox())) {
                 visibleSections.add(section);
-                if (!portalPass) {
+                // compiled/drawable* 只供 wantsSnapshot() 快照诊断使用，正常渲染帧不查 getCompiled()/HashSet。
+                if (!diag) {
                     continue;
                 }
                 // compiled = 非脏；drawable = 真有实体层网格。
@@ -210,9 +217,7 @@ public abstract class SectionOcclusionGraphMixin {
             PortalRenderHook.probeViewAreaSections = total;
             PortalRenderHook.probeSectionsInFrustum = visibleSections.size();
         }
-        // 按递归深度隔离写入：最外层（depth=1）与嵌套子通道各占一个槽位，
-        // 不会再出现"最外层的 inFrustum 配最内层的 visibleAtDraw"这种假读数。
-        if (PortalRenderHook.isRenderingPortalView()) {
+        if (diag) {
             PortalSectionProbe.recordCollection(PortalRenderHook.currentRenderDepth(),
                     visibleSections.size(), compiled, drawableSolid, drawableAny);
         }
@@ -232,12 +237,16 @@ public abstract class SectionOcclusionGraphMixin {
                 return Double.compare(dxa * dxa + dya * dya + dza * dza, dxb * dxb + dyb * dyb + dzb * dzb);
             });
         }
-        SectionListLock.captureSnapshot(PortalRenderHook.isRenderingPortalView(),
-                PortalRenderHook.currentRenderDepth(), visibleSections);
-        if (PortalRenderHook.isRenderingPortalView()) {
-            // 本次是正常收集（走完了完整视锥扫描，哪怕结果本身是空），清掉可能残留的
-            // "显式空"标记——同一层下一次若换回正常路径，不该被上一次的空判定误伤。
-            SectionListLock.clearForcedEmpty(PortalRenderHook.currentRenderDepth());
+        if (portalPass) {
+            int depth = PortalRenderHook.currentRenderDepth();
+            if (visibleSections.isEmpty()) {
+                // 非空才进快照的契约保持不动；0 命中时用 forcedEmpty 标记本次扫描结果为空，
+                // 防止同一层在 update / applyFrustum 路径中重复全表扫描。离屏退出 clearDepth 必清。
+                SectionListLock.markForcedEmpty(depth);
+            } else {
+                SectionListLock.captureSnapshot(true, depth, visibleSections);
+                SectionListLock.clearForcedEmpty(depth);
+            }
         }
     }
 }

@@ -1,6 +1,8 @@
 package com.aeroportal;
 
 import com.aeroportal.client.ClientPortalCache;
+import com.aeroportal.manager.ManagerProtocol;
+import com.aeroportal.manager.ManagerServer;
 import com.aeroportal.client.ClientPortalSubscription;
 import com.aeroportal.client.LoadingScreenSuppression;
 import com.aeroportal.client.RemoteDimensionState;
@@ -31,13 +33,27 @@ import com.aeroportal.net.PortalPredictSweepPayload;
 import com.aeroportal.net.PortalPredictPreflightAbortPayload;
 import com.aeroportal.net.PortalPredictionResultPayload;
 import com.aeroportal.teleport.PortalTeleportService;
+import com.aeroportal.teleport.PortalViewStreamer;
+import com.aeroportal.portal.CrossPortalRay;
+import com.aeroportal.portal.CrossPortalReach;
+import com.aeroportal.portal.PortalFrameProvider;
+import com.aeroportal.portal.PortalGeometry;
+import com.aeroportal.portal.PortalLink;
+import com.aeroportal.portal.PortalEndpoint;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import com.aeroportal.net.PortalViewSubscribePayload;
 import com.aeroportal.client.RemoteChunkStorage;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.util.Mth;
 import net.minecraft.server.level.ServerLevel;
 import org.joml.Vector3d;
 import net.minecraft.world.level.ChunkPos;
@@ -114,43 +130,44 @@ public final class AeroPortalsNetwork {
     @SubscribeEvent
     public static void register(RegisterPayloadHandlersEvent event) {
         PayloadRegistrar registrar = event.registrar("1").optional();
+        registrar.playToServer(ManagerProtocol.Request.TYPE, ManagerProtocol.Request.CODEC, (payload, context) -> {
+            if (context.player() instanceof ServerPlayer player) ManagerServer.handle(player, payload);
+        });
+        registrar.playToClient(ManagerProtocol.Reply.TYPE, ManagerProtocol.Reply.CODEC,
+                (payload, context) -> com.aeroportal.client.manager.ManagerClient.accept(payload));
         com.aeroportal.compat.create.CreateCompat.registerTrainPackets(registrar);
         registrar.playToClient(com.aeroportal.net.FrameGlow.TYPE, com.aeroportal.net.FrameGlow.CODEC,
-                (payload, context) -> context.enqueueWork(() -> com.aeroportal.client.FrameLight.glow(payload)));
+                (payload, context) -> com.aeroportal.client.FrameLight.glow(payload));
         registrar.playToClient(com.aeroportal.net.FramePulse.TYPE, com.aeroportal.net.FramePulse.CODEC,
-                (payload, context) -> context.enqueueWork(() -> com.aeroportal.client.FrameLight.flash(payload.pair())));
+                (payload, context) -> com.aeroportal.client.FrameLight.flash(payload.pair()));
         registrar.playToClient(AnchorPulsePayload.TYPE, AnchorPulsePayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(
-                        () -> com.aeroportal.client.anchor.AnchorAnimations.accept(payload)));
+                (payload, context) -> com.aeroportal.client.anchor.AnchorAnimations.accept(payload));
         registrar.playToClient(com.aeroportal.net.PlotDrive.TYPE, com.aeroportal.net.PlotDrive.CODEC,
-                (payload, context) -> context.enqueueWork(() -> com.aeroportal.client.PlotRenderer.drive(payload)));
+                (payload, context) -> com.aeroportal.client.PlotRenderer.drive(payload));
         registrar.playToClient(com.aeroportal.net.PlotPayload.TYPE, com.aeroportal.net.PlotPayload.CODEC,
-                (payload, context) -> context.enqueueWork(() -> com.aeroportal.client.PlotRenderer.accept(payload)));
+                (payload, context) -> com.aeroportal.client.PlotRenderer.accept(payload));
         registrar.playToClient(PortalPosePayload.TYPE, PortalPosePayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(
-                        () -> com.aeroportal.client.ClientPortalTeleportPrediction.onPortalPoses(payload)));
+                (payload, context) -> com.aeroportal.client.ClientPortalTeleportPrediction.onPortalPoses(payload));
         registrar.playToClient(PortalLinkSyncPayload.TYPE, PortalLinkSyncPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(
-                        () -> ClientPortalCache.setSynced(payload.links())));
+                (payload, context) -> ClientPortalCache.setSynced(payload.links()));
 
         // 门被移除：客户端摘列表 + 按引用计数释放远端区块/网格/维度状态 + 作废渲染宽限期。
         // 与全量列表同步包并存，理由见 PortalRemovalPayload 的类注释。
         registrar.playToClient(PortalRemovalPayload.TYPE, PortalRemovalPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> {
+                (payload, context) -> {
                     // 顺序不能反：RemoteEntityStore 的清理要读"被删的那扇门的 dimB"，
                     // 而 PortalRemovalCleanup.apply 一执行，客户端缓存里就再没有这些门了。
                     // 口径与 PortalRemovalCleanup 完全一致（只按 dimB 收集维度 + 剩余门仍引用就不清），
                     // 理由见 ClientPortalSubscription#onPortalsRemoved 的注释。
                     ClientPortalSubscription.onPortalsRemoved(payload.linkIds());
                     PortalRemovalCleanup.apply(payload.linkIds());
-                }));
+                });
 
         registrar.playToClient(PortalSuppressLoadingPayload.TYPE, PortalSuppressLoadingPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(
-                        () -> LoadingScreenSuppression.GLOBAL.activate(payload.durationTicks())));
+                (payload, context) -> LoadingScreenSuppression.GLOBAL.activate(payload.durationTicks()));
 
         registrar.playToClient(PortalChunkPayload.TYPE, PortalChunkPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> {
+                (payload, context) -> {
                     ResourceKey<Level> dimension = dimensionKey(payload.dimension());
                     RemoteChunkStorage.put(dimension, payload.chunkX(), payload.chunkZ(), payload.data());
                     // 区块一落缓存就把"比区块先到"的方块更新补上。两条包走同一条连接，
@@ -159,20 +176,20 @@ public final class AeroPortalsNetwork {
                     // 就会一直停在改动前，直到整区块重发（可能几分钟）。理由见 RemoteBlockUpdates 的类注释。
                     com.aeroportal.client.RemoteBlockUpdates.onChunkArrived(
                             dimension, payload.chunkX(), payload.chunkZ());
-                }));
+                });
 
         registrar.playToClient(PortalChunkUnloadPayload.TYPE, PortalChunkUnloadPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> {
+                (payload, context) -> {
                     ResourceKey<Level> dimension = dimensionKey(payload.dimension());
                     RemoteChunkStorage.clearRegion(dimension, payload.centerChunkX(),
                             payload.centerChunkZ(), payload.radiusChunks());
                     clearEntitiesForUnload(payload, dimension);
-                }));
+                });
         registrar.playToClient(PortalTerrainPayload.TYPE, PortalTerrainPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> RemoteTerrainCache.put(payload)));
+                (payload, context) -> RemoteTerrainCache.put(payload));
         registrar.playToClient(PortalDimensionStatePayload.TYPE, PortalDimensionStatePayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() ->
-                        RemoteDimensionStateCache.put(RemoteDimensionState.fromPayload(payload))));
+                (payload, context) ->
+                        RemoteDimensionStateCache.put(RemoteDimensionState.fromPayload(payload)));
 
         // 跨门音效：服务端在**目标维度**播的声音（挖掘敲击、放置、拉杆/按钮/箱子/门）由
         // PlayerList#broadcast 按维度过滤且排除施放者本人，源维度玩家永远收不到；
@@ -184,8 +201,7 @@ public final class AeroPortalsNetwork {
         // 而 StreamCodec<ByteBuf, T> 里的 ByteBuf 正是 RegistryFriendlyByteBuf 的父类型，
         // 因此两种编解码器都能填进同一个类型参数。
         registrar.playToClient(CrossPortalSoundPayload.TYPE, CrossPortalSoundPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(
-                        () -> com.aeroportal.client.CrossPortalSoundClient.play(payload)));
+                (payload, context) -> com.aeroportal.client.CrossPortalSoundClient.play(payload));
 
         // 远端实体：门内可见的对侧生物。三条包与远端区块/方块同一条口径——服务端权威，
         // 客户端只把它们放进 RemoteEntityStore，绝不写回原版实体表（那是玩家真正所在维度的）。
@@ -195,49 +211,49 @@ public final class AeroPortalsNetwork {
         // 而 spawn 包的解码要过实体类型查表 + 装备物品栈反序列化，白做一次不便宜。
         // 丢掉是安全的：服务端按 tick 差分重发，下一 tick 就会补上。
         registrar.playToClient(RemoteEntitySpawnPayload.TYPE, RemoteEntitySpawnPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> {
+                (payload, context) -> {
                     if (context.player() == null || !validDimension(payload.dimension())) {
                         return;
                     }
                     RemoteEntityStore.onSpawn(payload);
-                }));
+                });
 
         registrar.playToClient(RemoteEntityUpdatePayload.TYPE, RemoteEntityUpdatePayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> {
+                (payload, context) -> {
                     if (context.player() == null || !validDimension(payload.dimension())) {
                         return;
                     }
                     RemoteEntityStore.onUpdate(payload);
-                }));
+                });
 
         registrar.playToClient(RemoteEntityRemovePayload.TYPE, RemoteEntityRemovePayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> {
+                (payload, context) -> {
                     if (context.player() == null || !validDimension(payload.dimension())) {
                         return;
                     }
                     RemoteEntityStore.onRemove(payload);
-                }));
+                });
 
         // 跨门交互：客户端把"透过门看到的对侧方块 + 命中点"报给服务端，由服务端用自己的
         // 门几何再校验一次（不信任客户端坐标）。place 区分"使用方块"与"贴面放置"。
         registrar.playToServer(CrossPortalInteractPayload.TYPE, CrossPortalInteractPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> {
+                (payload, context) -> {
                     if (context.player() instanceof ServerPlayer sp) {
                         com.aeroportal.server.CrossPortalInteractionService.handle(sp, payload);
                     }
-                }));
+                });
 
         // 跨门挖掘：START/PROGRESS/ABORT/FINISH 四阶段，sequence 用于丢弃乱序的旧进度包。
         registrar.playToServer(CrossPortalDigPayload.TYPE, CrossPortalDigPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> {
+                (payload, context) -> {
                     if (context.player() instanceof ServerPlayer sp) {
                         com.aeroportal.server.CrossPortalDiggingService.handle(sp, payload);
                     }
-                }));
+                });
 
         // 远端方块更新：只改客户端缓存里"另一个维度"的状态，不碰当前 ClientLevel。
         registrar.playToClient(RemoteBlockUpdatePayload.TYPE, RemoteBlockUpdatePayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> {
+                (payload, context) -> {
                     // 维度串来自网络，必须当作不可信输入：null 哨兵会编码成空串，
                     // 而 ResourceLocation.parse(空串) 抛的是 RuntimeException。
                     // 让它在 enqueueWork 的任务里冒出去，轻则这一包丢失，重则打断客户端 tick。
@@ -253,29 +269,28 @@ public final class AeroPortalsNetwork {
                         AeroPortals.LOGGER.debug("dropping remote block update with bad dimension '{}': {}",
                                 payload.dimension(), malformed.toString());
                     }
-                }));
+                });
 
         registrar.playToServer(PortalViewSubscribePayload.TYPE, PortalViewSubscribePayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> {
+                (payload, context) -> {
                     if (context.player() instanceof net.minecraft.server.level.ServerPlayer serverPlayer) {
                         handleSubscribe(payload, serverPlayer);
                     }
-                }));
+                });
 
         // Slot + revision checked by the server. Do not also accept legacy coordinate-only writes.
-        registrar.playToServer(AnchorRequest.TYPE, AnchorRequest.CODEC, (request, context) ->
-                context.enqueueWork(() -> {
-                    if (context.player() instanceof ServerPlayer player) AnchorServer.handle(player, request);
-                }));
+        registrar.playToServer(AnchorRequest.TYPE, AnchorRequest.CODEC, (request, context) -> {
+            if (context.player() instanceof ServerPlayer player) AnchorServer.handle(player, request);
+        });
         registrar.playToClient(AnchorRequest.Reply.TYPE, AnchorRequest.Reply.CODEC, (reply, context) ->
-                context.enqueueWork(() -> com.aeroportal.client.anchor.AnchorInput.reply(reply)));
+                com.aeroportal.client.anchor.AnchorInput.reply(reply));
 
         // Version 2 is isolated to prediction: older peers do not negotiate this codec and retain
         // the server-authoritative crossing path. PayloadRegistrar defaults handlers to MAIN;
         // its MainThreadPayloadHandler runs enqueueWork inline when already on the server thread.
         PayloadRegistrar sweepRegistrar = event.registrar("3").optional();
         sweepRegistrar.playToServer(PortalPredictSweepPayload.TYPE, PortalPredictSweepPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> {
+                (payload, context) -> {
                     if (context.player() instanceof ServerPlayer player) {
                         PortalTeleportService service = PortalTeleportService.instance();
                         if (service != null && player.connection.hasChannel(PortalPredictionResultPayload.TYPE)) {
@@ -283,18 +298,18 @@ public final class AeroPortalsNetwork {
                             PacketDistributor.sendToPlayer(player,result);
                         }
                     }
-                }));
+                });
         sweepRegistrar.playToClient(PortalPredictionResultPayload.TYPE, PortalPredictionResultPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() ->
-                        com.aeroportal.client.ClientPortalTeleportPrediction.acceptPredictionResult(payload)));
+                (payload, context) ->
+                        com.aeroportal.client.ClientPortalTeleportPrediction.acceptPredictionResult(payload));
         sweepRegistrar.playToServer(PortalPredictPreflightAbortPayload.TYPE,
                 PortalPredictPreflightAbortPayload.STREAM_CODEC,
-                (payload, context) -> context.enqueueWork(() -> {
+                (payload, context) -> {
                     if (context.player() instanceof ServerPlayer player) {
                         PortalTeleportService service = PortalTeleportService.instance();
                         if (service != null) service.handleClientPreflightAbort(player, payload);
                     }
-                }));
+                });
 
         PayloadRegistrar predictionRegistrar = event.registrar("2").optional();
         predictionRegistrar.playToServer(PortalPredictTeleportPayload.TYPE, PortalPredictTeleportPayload.STREAM_CODEC,
@@ -343,98 +358,179 @@ public final class AeroPortalsNetwork {
      * 而 {@code CrossPortalInteraction} 在远端命中数据未就绪时会把右键整个吞掉，
      * 早退的实机表现就是"准星无框 + 右键全废"直到票据与区块都就位。
      */
+    private static final long SUBSCRIBE_DEBOUNCE_TICKS = 10L;
+    private static final int SYNC_CORE_RADIUS_CHUNKS = 2;
+    private static final double SUBSCRIBE_MAX_DISTANCE = 64.0;
+    private static final double SUBSCRIBE_MAX_DISTANCE_SQR = SUBSCRIBE_MAX_DISTANCE * SUBSCRIBE_MAX_DISTANCE;
+
+    record SubscribeKey(UUID playerId, UUID linkId) { }
+
+    private static final Map<SubscribeKey, Long> LAST_SUBSCRIBE_TICKS = new HashMap<>();
+
+    static boolean isSubscribeDebounced(Map<SubscribeKey, Long> lastTicks, SubscribeKey key,
+                                        long nowTick, long windowTicks) {
+        Long previous = lastTicks.get(key);
+        return previous != null && nowTick >= previous && nowTick - previous < windowTicks;
+    }
+
+    /** 玩家登出/切维度时清理订阅去抖记录（供 AeroPortals 事件钩子调用，避免持有跨维度旧戳）。 */
+    static void forgetPlayerSubscribe(UUID playerId) {
+        if (playerId != null && !LAST_SUBSCRIBE_TICKS.isEmpty()) {
+            LAST_SUBSCRIBE_TICKS.keySet().removeIf(key -> key.playerId().equals(playerId));
+        }
+    }
+
+    /** 关服时清空订阅去抖静态表（集成服务器重开世界不残留上一局 tick 戳）。 */
+    static void resetServerState() {
+        LAST_SUBSCRIBE_TICKS.clear();
+    }
+
+    /**
+     * 求本次订阅应以哪一侧为入口（true = 玩家在 link.a 侧，远端是 link.b，与 CrossPortalPick 的
+     * {@code fromSideA} / {@code remoteDimension} 口径一致）。
+     *
+     * <p>跨维门：玩家当前维度唯一决定站在哪一侧；同维门：优先用与客户端 CrossPortalRay.nearest
+     * 完全相同的纯几何射线判定玩家正从哪一侧穿看，避免同维下 dimA==dimB 恒判成 link.b 的问题。
+     */
+    static boolean resolveSubscribeFromSideA(PortalLink link, ResourceKey<Level> playerDim,
+                                             Vector3d eye, Vector3d look, double reach,
+                                             PortalFrameProvider frames) {
+        if (!link.dimA().equals(link.dimB())) {
+            return link.dimA().equals(playerDim);
+        }
+        try {
+            PortalGeometry a = link.a().resolve(frames);
+            PortalGeometry b = link.b().resolve(frames);
+            double safeReach = CrossPortalReach.clampLimit(reach);
+            CrossPortalRay.Hit fromA = CrossPortalRay.find(link, true, a, b, eye, look, safeReach).orElse(null);
+            CrossPortalRay.Hit fromB = CrossPortalRay.find(link, false, b, a, eye, look, safeReach).orElse(null);
+            if (fromA != null && fromB == null) return true;
+            if (fromB != null && fromA == null) return false;
+            if (fromA != null) {
+                // 与 CrossPortalRay.closer 同序：距离小者胜，等距时偏 fromSideA=true。
+                return fromA.entryDistance() <= fromB.entryDistance() + 1.0e-9;
+            }
+            if (!link.pairId().equals(link.id())) {
+                // 成对双向门未命中射线时保持原有 link.b() 远端口径，避免破坏成对门现有行为。
+                return true;
+            }
+            if (eye != null) {
+                // 单向门未命中射线：远端取离玩家较远的一端。
+                return b.origin().distanceSquared(eye) >= a.origin().distanceSquared(eye);
+            }
+        } catch (RuntimeException broken) {
+            AeroPortals.LOGGER.debug("subscribe side ray probe failed for link {}: {}", link.id(), broken.toString());
+        }
+        return true;
+    }
+
     private static void handleSubscribe(PortalViewSubscribePayload payload, net.minecraft.server.level.ServerPlayer player) {
         var links = AeroPortals.links();
-        if (links == null) {
+        if (links == null || !accepts(player, PortalChunkPayload.TYPE)) {
             return;
         }
         var maybeLink = links.get(payload.portalId());
         if (maybeLink.isEmpty()) {
             return;
         }
-        var link = maybeLink.get();
-        // **远端必须按玩家自己所在的维度反推，不能写死 dimB。**
-        //
-        // 一对门有两条有向记录（A→B 与 B→A），玩家可能站在任一侧。写死 dimB 时：
-        // 站在 B 侧的玩家一订阅，target 就是他自己所在的维度 → sameDimension=true →
-        // 把本维度区块塞进远端缓存、真正需要的 dimA 一个都不加载 → CrossPortalPick 永远
-        // remote-data-pending → 准星无框、右键全被吞。这与 PortalViewStreamer#collectSide
-        // 的口径必须一致（那边就是按 nearDim 反推 farDim）。
-        boolean fromSideA = link.dimA().equals(player.level().dimension());
+        PortalLink link = maybeLink.get();
+        ResourceKey<Level> playerDim = player.level().dimension();
+        // 玩家必须处在该门的两端维度之一：拒绝从无关维度拉取远端区块（防任意伪造跨世界订阅）。
+        if (!link.dimA().equals(playerDim) && !link.dimB().equals(playerDim)) {
+            return;
+        }
+        net.minecraft.world.phys.Vec3 eyeVec = player.getEyePosition();
+        net.minecraft.world.phys.Vec3 lookVec = player.getLookAngle();
+        boolean fromSideA = resolveSubscribeFromSideA(link, playerDim,
+                new Vector3d(eyeVec.x, eyeVec.y, eyeVec.z),
+                new Vector3d(lookVec.x, lookVec.y, lookVec.z),
+                player.blockInteractionRange(), links.frameProvider());
+        PortalEndpoint nearEndpoint = fromSideA ? link.a() : link.b();
+        PortalGeometry nearGeometry = nearEndpoint.resolve(links.frameProvider());
+        // 近端距离门禁：正常 CrossPortalPick 触及上限 ≤8 格，64 格留了充足余量；超远伪造请求直接丢弃。
+        Vector3d nearOrigin = nearGeometry.origin();
+        double nearCenterX = nearOrigin.x + nearGeometry.axisW().x * (nearGeometry.width() * 0.5)
+                + nearGeometry.axisH().x * (nearGeometry.height() * 0.5);
+        double nearCenterY = nearOrigin.y + nearGeometry.axisW().y * (nearGeometry.width() * 0.5)
+                + nearGeometry.axisH().y * (nearGeometry.height() * 0.5);
+        double nearCenterZ = nearOrigin.z + nearGeometry.axisW().z * (nearGeometry.width() * 0.5)
+                + nearGeometry.axisH().z * (nearGeometry.height() * 0.5);
+        double distX = player.getX() - nearCenterX, distY = player.getY() - nearCenterY, distZ = player.getZ() - nearCenterZ;
+        if (distX * distX + distY * distY + distZ * distZ > SUBSCRIBE_MAX_DISTANCE_SQR) {
+            return;
+        }
         net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> farDim =
                 fromSideA ? link.dimB() : link.dimA();
         ServerLevel target = player.server.getLevel(farDim);
         if (target == null) {
             return;
         }
+        // 首次请求立即响应；10 tick 内同一 (玩家, link) 的重复同步直发去抖（小于客户端 20 tick 重试间隔），
+        // 去抖期间由 PortalViewStreamer 正常流式继续推，不重复同步序列化。
+        SubscribeKey subscribeKey = new SubscribeKey(player.getUUID(), link.id());
+        long nowTick = player.server.getTickCount();
+        if (isSubscribeDebounced(LAST_SUBSCRIBE_TICKS, subscribeKey, nowTick, SUBSCRIBE_DEBOUNCE_TICKS)) {
+            return;
+        }
+        LAST_SUBSCRIBE_TICKS.put(subscribeKey, nowTick);
+        if (LAST_SUBSCRIBE_TICKS.size() > 256) {
+            LAST_SUBSCRIBE_TICKS.entrySet().removeIf(e -> nowTick < e.getValue() || nowTick - e.getValue() > 200L);
+        }
         // 目标端点的中心位置。
         // 必须 resolve 成**世界几何**再取区块：localOrigin 是端点自己坐标系里的值，
         // 对世界门恰好等价，但对船载门（SubLevel）它是船体局部坐标——
         // 直接拿它算 ChunkPos 会去几百万格外找区块，高度场也会全 0。
-        var endpoint = fromSideA ? link.b() : link.a();
+        PortalEndpoint endpoint = fromSideA ? link.b() : link.a();
         var origin = endpoint.resolve(links.frameProvider()).origin();
         ChunkPos center = new ChunkPos(
-                net.minecraft.util.Mth.floor(origin.x) >> 4,
-                net.minecraft.util.Mth.floor(origin.z) >> 4);
-        // 半径一律夹到 STREAM_RADIUS_CHUNKS，**两个分支都夹**：
-        // 这段代码在服务端主线程同步 getChunk(FULL,true) + ChunkSerializer.write，
-        // 客户端给的 16 会变成 33×33=1089 个区块在同一 tick 内生成并序列化，足以把主线程钉住。
-        // 跨维度没有原版同步兜底更危险，同维度也没有理由放大——streamer 本来就按这个半径推。
+                Mth.floor(origin.x) >> 4,
+                Mth.floor(origin.z) >> 4);
+        // 半径一律夹到 STREAM_RADIUS_CHUNKS。
         int radius = Math.max(1, Math.min(
                 com.aeroportal.teleport.PortalViewStreamer.STREAM_RADIUS_CHUNKS,
                 Math.min(16, payload.radiusChunks())));
         boolean sameDimension = farDim.equals(player.level().dimension());
-        if (!sameDimension) {
-            // 跨维度**不再早退**。客户端是在"准星刚对上门口"那一刻发订阅的，而
-            // PortalViewStreamer 要等下一 tick 才建立订阅、还要几 tick 才把区块发完；
-            // 这段窗口里 CrossPortalInteraction 拿不到远端命中，会把右键整个吞掉。
-            //
-            // 这里同步强加载并直接下发，走的是与 streamer 完全相同的 PortalChunkPayload 通道，
-            // 客户端侧天然幂等（RemoteChunkStorage 按区块键覆写，RemoteMeshCache 按身份失效）。
-            // 维度状态包（PortalDimensionStatePayload）仍只由 streamer 的定时路径发：
-            // 它自带 20 tick 去抖，这里再发一次只会白占带宽，而没有它客户端也能按默认高度范围解码。
-            //
-            // 半径收紧到 STREAM_RADIUS_CHUNKS：跨维度没有原版同步兜底，每个区块都是
-            // 冷生成 + ChunkSerializer.write；按上面的 16 会变成 33×33=1089 个区块同步生成，
-            // 足以把主线程钉住（配置项 VIEW_RADIUS_CHUNKS 默认 8 也有 17×17）。
-        }
         int sent = 0;
+        List<ChunkPos> sentPositions = new ArrayList<>();
         for (int dx = -radius; dx <= radius; dx++) {
             for (int dz = -radius; dz <= radius; dz++) {
-                // getChunk(..., true) 就是"强制加载"：跨维度的目标格平时只靠 PortalChunkWarmer
-                // 的票据撑着，票据空窗时 !target.isLoaded(pos) 会让下游的落点/命中校验直接拒绝，
-                // 所以订阅这条路径不能依赖"区块已经在内存里"。
-                ChunkAccess chunk = target.getChunk(center.x + dx, center.z + dz, ChunkStatus.FULL, true);
+                // 核心 5×5（围绕 center 半径 2，保证覆盖 origin 周围 ±32 格内的出口命中块）始终立即加载下发，
+                // 保住 CrossPortalPick 出口区块就绪判据与准星右键即时性；外圈只发已驻留区块，
+                // 未驻留的交给 PortalViewStreamer 按预算流式推送，避免单 tick 81 次同步强生成。
+                boolean inCore = Math.abs(dx) <= SYNC_CORE_RADIUS_CHUNKS && Math.abs(dz) <= SYNC_CORE_RADIUS_CHUNKS;
+                ChunkAccess chunk = inCore
+                        ? target.getChunk(center.x + dx, center.z + dz, ChunkStatus.FULL, true)
+                        : target.getChunkSource().getChunkNow(center.x + dx, center.z + dz);
                 if (chunk == null) {
                     continue;
                 }
                 CompoundTag tag = ChunkSerializer.write(target, chunk);
                 PacketDistributor.sendToPlayer(player, new PortalChunkPayload(
                         farDim.location().toString(), center.x + dx, center.z + dz, tag));
+                sentPositions.add(new ChunkPos(center.x + dx, center.z + dz));
                 sent++;
             }
         }
+        if (!sentPositions.isEmpty()) {
+            PortalViewStreamer.markExternallySent(player, farDim, sentPositions);
+        }
         if (!sameDimension) {
             // 跨维度到此为止：不发高度场。
-            // heights 的语义是"相对门 B 的 Y 偏移"，只有同维度的地形桥（PortalTerrainBridge）会用它；
-            // 跨维度客户端画的是远端区块网格（RemoteTerrainRenderer），没有 ClientLevel 也用不上这张表。
-            // 而 surfaceYAt 会为 16×16 列各强加载一次区块——跨维度下那是纯白烧主线程。
-            com.aeroportal.AeroPortals.LOGGER.info("sent {} chunks for cross-dimension portal {} in {}",
+            AeroPortals.LOGGER.debug("sent {} chunks for cross-dimension portal {} in {}",
                     sent, link.id(), farDim.location());
             return;
         }
+        if (!accepts(player, PortalTerrainPayload.TYPE)) return;
         // 高度场：客户端用它把对侧地形画成网格（没有 ClientLevel 也能出画面）
         int size = 16;
         int baseX = (int) Math.floor(origin.x) - size / 2;
         int baseZ = (int) Math.floor(origin.z) - size / 2;
-        // 先把整片地形的原始高度采下来，再以**中位数**为基准居中。
-        // 只做"相对门 Y + 夹到 ±16"是不够的：若整片地形都比门低 20 格，夹完全落在 -16，
-        // 于是整片地形贴在门框下沿、只有一丝重叠，画面里几乎看不见。
-        // 减去中位数能让地形跨在门平面上（一半在上、一半在下），高度差也原样保留。
+        // 先把整片地形的原始高度采下来，再以**中位数**为基准居中（算法与数值逐字节不变，仅复用坐标对象）。
         int[] raw = new int[size * size];
+        BlockPos.MutableBlockPos scratch = new BlockPos.MutableBlockPos();
         for (int i = 0; i < size; i++) {
             for (int j = 0; j < size; j++) {
-                raw[i * size + j] = surfaceYAt(target, baseX + i, baseZ + j);
+                raw[i * size + j] = surfaceYAt(target, baseX + i, baseZ + j, scratch);
             }
         }
         int[] sorted = raw.clone();
@@ -451,7 +547,7 @@ public final class AeroPortalsNetwork {
         PacketDistributor.sendToPlayer(player, new PortalTerrainPayload(
                 farDim.location().toString(), baseX, (int) Math.floor(origin.y), baseZ, size, heights));
 
-        com.aeroportal.AeroPortals.LOGGER.info("sent {} chunks + terrain for portal {} in {}",
+        AeroPortals.LOGGER.debug("sent {} chunks + terrain for portal {} in {}",
                 sent, link.id(), farDim.location());
     }
 
@@ -463,9 +559,9 @@ public final class AeroPortalsNetwork {
      * 于是整片"地形"其实是屋顶，映射到主世界后必然落在门框之外。这里从 {@code y=70}
      * 往下扫第一块非空气方块——下界的洞穴地面基本都在 70 以下，而洞顶岩架在 70 以上。
      */
-    private static int surfaceYAt(ServerLevel level, int x, int z) {
+    private static int surfaceYAt(ServerLevel level, int x, int z, BlockPos.MutableBlockPos scratch) {
         for (int y = 70; y > 0; y--) {
-            if (!level.getBlockState(new net.minecraft.core.BlockPos(x, y, z)).isAir()) {
+            if (!level.getBlockState(scratch.set(x, y, z)).isAir()) {
                 return y + 1;
             }
         }
@@ -474,19 +570,20 @@ public final class AeroPortalsNetwork {
 
     /** 通知客户端在接下来的 {@code durationTicks} 内隐藏跨维度加载界面。 */
     public static void sendSuppressLoading(ServerPlayer player, int durationTicks) {
-        if (player == null || player.connection == null) {
+        if (!accepts(player, PortalSuppressLoadingPayload.TYPE)) {
             return;
         }
         PacketDistributor.sendToPlayer(player, new PortalSuppressLoadingPayload(durationTicks));
     }
 
-    /** 把当前所有门同步给一名玩家。 */
-    private static boolean accepts(ServerPlayer player,
+    /** 可选通道逐个协商。NeoForge 会在服务端发送未协商的包时抛出异常。 */
+    public static boolean accepts(ServerPlayer player,
             net.minecraft.network.protocol.common.custom.CustomPacketPayload.Type<?> type) {
-        return player.connection != null && player.connection.getConnection().isConnected()
+        return player != null && player.connection != null && player.connection.getConnection().isConnected()
                 && player.connection.hasChannel(type);
     }
 
+    /** 把当前所有门同步给一名玩家。 */
     public static void syncTo(ServerPlayer player) {
         var links = AeroPortals.links();
         if (links == null || !accepts(player, PortalLinkSyncPayload.TYPE)) {
@@ -506,10 +603,30 @@ public final class AeroPortalsNetwork {
         if (server == null || linkIds == null || linkIds.isEmpty()) {
             return;
         }
-        PortalRemovalPayload payload = new PortalRemovalPayload(java.util.List.copyOf(linkIds));
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            if (accepts(player, payload.type())) PacketDistributor.sendToPlayer(player, payload);
+        // PortalRemovalPayload.decode 上限为 4096 个 ID，发送端必须按 ≤4096 分批，
+        // 保证每个包 count == 实际写入 UUID 数、decode 后恰好消费完全部字节，不掉门也不断连。
+        for (List<UUID> batch : partitionRemovalIds(linkIds)) {
+            PortalRemovalPayload payload = new PortalRemovalPayload(batch);
+            for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+                if (accepts(player, payload.type())) PacketDistributor.sendToPlayer(player, payload);
+            }
         }
+    }
+
+    static final int REMOVAL_BATCH_SIZE = 4096;
+
+    /** 按顺序把移除 ID 切分为每批最多 {@value #REMOVAL_BATCH_SIZE} 个的不可变小批（纯函数，供测试直接钉住）。 */
+    static List<List<UUID>> partitionRemovalIds(Collection<UUID> linkIds) {
+        if (linkIds == null || linkIds.isEmpty()) {
+            return List.of();
+        }
+        List<UUID> all = List.copyOf(linkIds);
+        List<List<UUID>> batches = new ArrayList<>((all.size() + REMOVAL_BATCH_SIZE - 1) / REMOVAL_BATCH_SIZE);
+        for (int from = 0; from < all.size(); from += REMOVAL_BATCH_SIZE) {
+            int to = Math.min(from + REMOVAL_BATCH_SIZE, all.size());
+            batches.add(List.copyOf(all.subList(from, to)));
+        }
+        return List.copyOf(batches);
     }
 
     /** 把当前所有门广播给全部玩家。 */

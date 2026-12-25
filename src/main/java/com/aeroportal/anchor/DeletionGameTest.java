@@ -3,6 +3,8 @@ package com.aeroportal.anchor;
 import com.aeroportal.AeroPortals;
 import com.aeroportal.anchor.AnchorMath.Issue;
 import com.aeroportal.anchor.AnchorPlan.Side;
+import com.aeroportal.manager.ManagerProtocol;
+import com.aeroportal.manager.ManagerServer;
 import com.aeroportal.net.AnchorRequest;
 import com.aeroportal.net.AnchorRequest.Action;
 import com.aeroportal.net.AnchorRequest.Aim;
@@ -26,6 +28,8 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.gametest.GameTestHolder;
 import net.neoforged.neoforge.gametest.PrefixGameTestTemplate;
+
+import static com.aeroportal.manager.ManagerProtocol.Action.*;
 
 @GameTestHolder(AeroPortals.MODID)
 @PrefixGameTestTemplate(false)
@@ -80,6 +84,103 @@ public final class DeletionGameTest {
         h.assertTrue(AeroPortals.links().get(link.id()).isPresent(),"deleted without confirmation");
         act(h,p,link,action,Issue.OK);
         h.assertTrue(AeroPortals.links().get(link.id()).isEmpty(),"selected entrance survived");
+    }
+
+    private static ManagerProtocol.Reply manage(ServerPlayer player, ManagerProtocol.Action action, UUID id,
+                                                String name, UUID token) {
+        return ManagerServer.apply(player, new ManagerProtocol.Request(++sequence, action, id, name, token,
+                "", ManagerProtocol.Filter.ALL, 0, 6));
+    }
+
+    @GameTest(template = SITE, batch = "anchor_delete")
+    public static void managerEnforcesOwnershipAndPreview(GameTestHelper h) {
+        var owner = user(h);
+        var stranger = user(h);
+        var pair = pair(owner, false);
+        var links = AeroPortals.links();
+        var id = pair.forward().id();
+        var peer = pair.reverse().id();
+        try {
+            var named = manage(owner, RENAME, id, "码头", null);
+            h.assertTrue(named.total() == 2 && named.entries().getFirst().name().equals("码头"), "rename missing");
+            for (var action : java.util.List.of(LIST, LOCATE, RENAME, PREVIEW_ONE, PREVIEW_PAIR)) {
+                var reply = manage(stranger, action, id, "Other", null);
+                h.assertTrue(reply.total() == 0 && reply.entries().isEmpty() && reply.target() == null
+                        && reply.token() == null, "private information in " + action);
+            }
+            h.assertTrue(links.data().name(id).equals("码头"), "stranger renamed entrance");
+            var preview = manage(owner, PREVIEW_PAIR, id, "", null);
+            h.assertTrue(preview.token() != null && peer.equals(preview.target().peer()), "missing pair preview");
+            manage(stranger, CONFIRM, id, "", preview.token());
+            h.assertTrue(links.get(id).isPresent(), "confirmation crossed users");
+            links.data().setOwner(peer, stranger.getUUID());
+            var refused = manage(owner, CONFIRM, id, "", preview.token());
+            h.assertTrue(refused.total() == 0 && links.get(id).isPresent() && links.get(peer).isPresent(),
+                    "stale preview modified a mixed-owner group");
+            links.data().setOwner(peer, owner.getUUID());
+            manage(owner, CONFIRM, id, "", preview.token());
+            h.assertTrue(links.get(id).isPresent(), "previously rejected preview replayed");
+            var one = manage(owner, PREVIEW_ONE, id, "", null);
+            var deleted = manage(owner, CONFIRM, id, "", one.token());
+            h.assertTrue(deleted.canUndo() && deleted.total() == 1 && deleted.entries().getFirst().peer() == null,
+                    "expected a single return direction");
+            manage(stranger, UNDO, null, "", null);
+            h.assertTrue(links.get(id).isEmpty(), "stranger restored a private deletion");
+            var restored = manage(owner, UNDO, null, "", null);
+            h.assertTrue(!restored.canUndo() && restored.total() == 2 && links.data().name(id).equals("码头"),
+                    "manager did not restore original pair and label");
+        } finally { links.removePair(pair.pairId()); }
+        h.succeed();
+    }
+
+    @GameTest(template = SITE, batch = "anchor_delete")
+    public static void managerRechecksImpactWhenSharedExitChanges(GameTestHelper h) {
+        var p = user(h);
+        var pair = pair(p, false);
+        var links = AeroPortals.links();
+        var target = pair.forward();
+        var entrance = Side.start(target.dimA(), null, p.position().add(5, 0, 2))
+                .shape(new Vec3(2, 0, 0), new Vec3(0, 2, 0));
+        var copy = links.create(entrance.endpoint(), target.b(), target.dimA(), target.dimB());
+        links.data().setOwner(copy.id(), p.getUUID());
+        try {
+            var preview = manage(p, PREVIEW_PAIR, target.id(), "", null);
+            h.assertTrue(preview.cavities() == ManagerProtocol.Cavities.SOURCE, "shared exit should be protected");
+            links.removeLinks(java.util.List.of(copy.id()));
+            var stale = manage(p, CONFIRM, target.id(), "", preview.token());
+            h.assertTrue(stale.message().equals(Issue.STALE.key()) && links.get(target.id()).isPresent(),
+                    "deletion went ahead after exposure of a previously shared exit");
+            var latest = manage(p, PREVIEW_PAIR, target.id(), "", null);
+            h.assertTrue(latest.cavities() == ManagerProtocol.Cavities.BOTH, "both openings now at risk");
+        } finally {
+            links.removePair(copy.id());
+            links.removePair(pair.pairId());
+        }
+        h.succeed();
+    }
+
+    @GameTest(template = SITE, batch = "anchor_delete")
+    public static void managerAndAnchorShareUndoAcrossDimensions(GameTestHelper h) {
+        var p = user(h);
+        var pair = pair(p, true);
+        var links = AeroPortals.links();
+        var id = pair.forward().id();
+        try {
+            var before = p.position();
+            var here = manage(p, LOCATE, id, "", null);
+            var far = manage(p, LOCATE, pair.reverse().id(), "", null);
+            h.assertTrue(here.target() != null && far.target() == null && p.position().equals(before)
+                    && p.level() == h.getLevel(), "locator must stay in the player's dimension");
+            var preview = manage(p, PREVIEW_PAIR, id, "", null);
+            var removed = manage(p, CONFIRM, id, "", preview.token());
+            h.assertTrue(removed.total() == 0 && removed.canUndo(), "pair survived confirmed removal");
+            act(h, p, null, Action.RESTORE, Issue.OK);
+            manage(p, CONFIRM, id, "", preview.token());
+            h.assertTrue(links.get(id).isPresent(), "confirmation survived an undo");
+            remove(h, p, pair.forward(), Action.CONFIRM);
+            h.assertTrue(manage(p, UNDO, null, "", null).total() == 2, "anchor undo inaccessible in manager");
+        } finally { links.removePair(pair.pairId()); }
+        h.succeed();
     }
 
     /** Shared by optional bridge fixtures. Use the same server transaction as the editor. */

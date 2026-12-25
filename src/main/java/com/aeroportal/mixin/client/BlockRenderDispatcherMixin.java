@@ -61,6 +61,6 @@ public abstract class BlockRenderDispatcherMixin {
                                                 VertexConsumer consumer, boolean checkSides,
                                                 RandomSource random, ModelData modelData,
                                                 RenderType renderType, CallbackInfo ci) {
-        PortalApertureClipContext.endBlock();
+        PortalApertureClipContext.endBlock(position);
     }
 }

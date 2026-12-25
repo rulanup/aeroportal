@@ -1,6 +1,7 @@
 package com.aeroportal.compat.create.bridge.mixin;
 
 import com.aeroportal.compat.create.bridge.CarriageSlots;
+import com.aeroportal.compat.create.bridge.CreateRailPortals;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
@@ -25,7 +26,8 @@ abstract class TrainCouplingPortalMixin {
             Operation<Carriage.DimensionalCarriageEntity> original) {
         Train train = (Train) (Object) this;
         int index = train.carriages.indexOf(previous);
-        if (index >= 0 && index < train.carriageSpacing.size() && CarriageSlots.between(train.graph,
+        if (CreateRailPortals.INSTANCE.hasCrossings()
+                && index >= 0 && index < train.carriageSpacing.size() && CarriageSlots.between(train.graph,
                 train.carriages.get(index + 1).getLeadingPoint(), previous.getTrailingPoint(),
                 train.carriageSpacing.get(index) + 2) != null) {
             return null;
@@ -50,8 +52,9 @@ abstract class TrainCouplingPortalMixin {
             return true;
         }
         Carriage previous = other.train.carriages.get(index - 1);
-        return !CarriageSlots.split(previous) && CarriageSlots.between(other.train.graph,
-                other.getLeadingPoint(), previous.getTrailingPoint(), other.train.carriageSpacing.get(index - 1) + 2) == null;
+        return !CarriageSlots.split(previous) && (!CreateRailPortals.INSTANCE.hasCrossings()
+                || CarriageSlots.between(other.train.graph,
+                other.getLeadingPoint(), previous.getTrailingPoint(), other.train.carriageSpacing.get(index - 1) + 2) == null);
     }
 
     // Vanilla Create also skips collision rays spanning two dimensions.

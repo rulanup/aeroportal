@@ -37,7 +37,8 @@ public final class CarriageSlots {
             return true;
         }
         double limit = train.carriageSpacing.get(index) + 2;
-        if (between(train.graph, second.getLeadingPoint(), first.getTrailingPoint(), limit) != null) {
+        if (CreateRailPortals.INSTANCE.hasCrossings()
+                && between(train.graph, second.getLeadingPoint(), first.getTrailingPoint(), limit) != null) {
             return false;
         }
         // A hidden bogey can still write its sibling's anchor in the previous render pass.
@@ -176,7 +177,10 @@ public final class CarriageSlots {
         }
         TrackGraph graph = carriage.train.graph;
         ResourceKey<Level> world = front.node1.getLocation().dimension;
-        TrackEdge gate = between(graph, back, front, carriage.bogeySpacing + 10);
+        // 没有任何门轨/弯轨 crossing 时不可能存在虚拟门边，跳过最多 256 步的图遍历；
+        // gate == null 分支的退休侧清理逻辑保持原样执行。
+        TrackEdge gate = CreateRailPortals.INSTANCE.hasCrossings()
+                ? between(graph, back, front, carriage.bogeySpacing + 10) : null;
         var rear = sides.get(REAR);
         if (gate == null) {
             // The two wheels now share a continuous segment. Promote the side that the train
